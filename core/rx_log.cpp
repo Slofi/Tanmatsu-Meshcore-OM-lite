@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "mc_dm.h"     // kTypeTxtMsg/kTypeAck/kTypePath
+#include "mc_wire.h"   // the other PAYLOAD_TYPE_* names
+
 namespace om {
 namespace mc {
 namespace {
@@ -191,6 +194,29 @@ int rxLogSelIndexForFp(const uint32_t* fps, int count, uint32_t fp, int prev_ind
     if (prev_index < 0) return 0;
     if (prev_index >= count) return count - 1;
     return prev_index;
+}
+
+void rxTypeTag(uint8_t type, char out[8]) {
+    if (out == nullptr) return;
+    const char* tag = nullptr;
+    switch (type) {
+        case meshcore::kTypeReq: tag = "REQ"; break;
+        case meshcore::kTypeResponse: tag = "RESP"; break;
+        case meshcore::kTypeTxtMsg: tag = "DM"; break;
+        case meshcore::kTypeAck: tag = "ACK"; break;
+        case meshcore::kTypeAdvert: tag = "ADV"; break;
+        case meshcore::kTypeGrpTxt: tag = "MSG"; break;
+        case meshcore::kTypeGrpData: tag = "GDATA"; break;
+        case meshcore::kTypeAnonReq: tag = "ANON"; break;
+        case meshcore::kTypePath: tag = "PATH"; break;
+        case meshcore::kTypeTrace: tag = "TRACE"; break;
+        case meshcore::kTypeMultipart: tag = "MULTI"; break;
+        case meshcore::kTypeControl: tag = "CTRL"; break;
+        case meshcore::kTypeRawCustom: tag = "RAW"; break;
+        default: break;
+    }
+    if (tag != nullptr) snprintf(out, 8, "%s", tag);
+    else snprintf(out, 8, "%02X", (unsigned)type);
 }
 
 }  // namespace mc

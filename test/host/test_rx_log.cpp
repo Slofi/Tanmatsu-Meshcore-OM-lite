@@ -6,6 +6,9 @@
 
 #include "rx_log.h"
 
+#include "mc_dm.h"
+#include "mc_wire.h"
+
 namespace {
 
 int g_checks = 0;
@@ -139,6 +142,32 @@ void testViewSelectionKeepsTheTransmission() {
     CHECK_EQ(om::mc::rxLogSelIndexForFp(fps, 0, 303, 1), 0);
 }
 
+// S524 r7: the HEARD row's TYPE tag. Every PAYLOAD_TYPE_* the panel names, and the two-hex fallback for the
+// values MeshCore leaves unnamed (0x0C..0x0E today).
+void checkTag(uint8_t type, const char* want) {
+    char tag[8] = {0};
+    om::mc::rxTypeTag(type, tag);
+    CHECK(std::string(tag) == std::string(want));
+}
+
+void testTypeTags() {
+    checkTag(meshcore::kTypeReq, "REQ");
+    checkTag(meshcore::kTypeResponse, "RESP");
+    checkTag(meshcore::kTypeTxtMsg, "DM");
+    checkTag(meshcore::kTypeAck, "ACK");
+    checkTag(meshcore::kTypeAdvert, "ADV");
+    checkTag(meshcore::kTypeGrpTxt, "MSG");
+    checkTag(meshcore::kTypeGrpData, "GDATA");
+    checkTag(meshcore::kTypeAnonReq, "ANON");
+    checkTag(meshcore::kTypePath, "PATH");
+    checkTag(meshcore::kTypeTrace, "TRACE");
+    checkTag(meshcore::kTypeMultipart, "MULTI");
+    checkTag(meshcore::kTypeControl, "CTRL");
+    checkTag(meshcore::kTypeRawCustom, "RAW");
+    checkTag(0x0C, "0C");
+    checkTag(0x0E, "0E");
+}
+
 }  // namespace
 
 int main() {
@@ -147,6 +176,7 @@ int main() {
     testAgeAndCap();
     testAnnotateAndRemoveOwnEcho();
     testViewSelectionKeepsTheTransmission();
+    testTypeTags();
     if (g_failures == 0) printf("rx_log: %d checks OK\n", g_checks);
     return g_failures == 0 ? 0 : 1;
 }

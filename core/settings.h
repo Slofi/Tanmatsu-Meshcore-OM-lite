@@ -711,6 +711,6 @@ constexpr bool advertScheduleDue(uint32_t interval_s, uint32_t elapsed_s, bool e
 }
 
 // The image's version, shown in General > DEVICE. One constant: the next ticket bumps this line.
-constexpr const char* kAppVersion = "86";   // S524 r6 (DeepSeek): selection box scrolls to stay visible, composer focus ring
+constexpr const char* kAppVersion = "87";   // S524 r7 (DeepSeek): T/A notices, HEARD row TYPE tags
 
 }  // namespace tm

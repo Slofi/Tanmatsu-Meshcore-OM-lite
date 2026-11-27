@@ -103,5 +103,10 @@ int rxLogSelIndexForFp(const uint32_t* fps, int count, uint32_t fp, int prev_ind
 
 size_t rxLogBytes();
 
+// S524 r7: the HEARD panel's short name for a MeshCore payload type (Packet.h): REQ, RESP, DM, ACK, ADV, MSG,
+// GDATA, ANON, PATH, TRACE, MULTI, CTRL, RAW. Any other value is its two uppercase hex digits (e.g. "0E").
+// `out` must hold at least 6 bytes ("TRACE" plus NUL). Pure, so every listed type is a host test.
+void rxTypeTag(uint8_t type, char out[8]);
+
 }  // namespace mc
 }  // namespace om

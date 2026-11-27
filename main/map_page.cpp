@@ -351,8 +351,18 @@ void drawPanel(Screen& s, const MapView& v, int drawW) {
         char time[8];
         if (r->local_ts != 0) om::time_source::hhmmOf(r->local_ts, time, sizeof(time));
         else snprintf(time, sizeof(time), "--:--");
-        const int bl = textBaseline(s, Face::Hint, ry, kHeardRowH - 2);
+        const int    bl = textBaseline(s, Face::Hint, ry, kHeardRowH - 2);
+        const Font*  hf = fontFor(Face::Hint);
+        const int    time_w = (hf != nullptr && hf->ready()) ? hf->textWidth(time) : 32;
         drawText(s, Face::Hint, x0 + 7, bl, time, kDim);
+
+        // S524 r7: the payload type's tag, in the row's own kind colour, between the time and the label. An
+        // unknown type is two hex digits, so every heard row is named even when the app has no branch for it.
+        char tag[8];
+        mc::rxTypeTag(r->type, tag);
+        const int tag_x = x0 + 7 + time_w + 4;
+        const int tag_w = (hf != nullptr && hf->ready()) ? hf->textWidth(tag) : 14;
+        drawText(s, Face::Hint, tag_x, bl, tag, kindColour(r->kind));
 
         // Right column, drawn right to left: ! then +n then the hop badge. This keeps the label's width honest.
         int cursor = x0 + kMapPanelW - 6;
@@ -390,9 +400,10 @@ void drawPanel(Screen& s, const MapView& v, int drawW) {
         drawText(s, Face::Hint, cursor - bw, bl, badge, kindColour(r->kind));
         cursor -= bw + 4;
 
-        const int label_x = x0 + 41;
+        const int label_x = tag_x + tag_w + 4;
         const int label_w = cursor - label_x;
-        if (label_w > 4) drawTextClipped(s, Face::Hint, label_x, bl, label_w, r->label, kindColour(r->kind));
+        if (r->label[0] != '\0' && label_w > 4)
+            drawTextClipped(s, Face::Hint, label_x, bl, label_w, r->label, kindColour(r->kind));
     }
 }
 
@@ -511,9 +522,9 @@ void drawMap(Screen& s, const MapView& v) {
     }
 
     if (v.panel_open) {
-        static const HintItem hints[] = {{"up/dn", "pick"}, {"Enter", "path"}, {"a", "all"},
-                                         {"d", "close"}, {"esc", "back"}};
-        drawHintBar(s, tm::Page::Map, hints, 5);
+        static const HintItem hints[] = {{"up/dn", "pick"}, {"Enter", "path"}, {"t", "traces"},
+                                         {"a", "all"}, {"d", "close"}, {"esc", "back"}};
+        drawHintBar(s, tm::Page::Map, hints, 6);
     } else {
         static const HintItem hints[] = {{"dpad", "pan"}, {"+/-", "zoom"}, {"t", "traces"}, {"d", "heard"}};
         drawHintBar(s, tm::Page::Map, hints, 4);

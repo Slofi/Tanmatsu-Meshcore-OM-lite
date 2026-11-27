@@ -45,10 +45,17 @@ constexpr uint8_t kFloodPathHashSize = 2;
 
 constexpr uint8_t kRouteTransportFlood = 0x00;   // flood + two transport codes (Packet.h:14)
 constexpr uint8_t kRouteFlood     = 0x01;
-constexpr uint8_t kTypeGrpTxt     = 0x05;
-constexpr uint8_t kTypeAdvert     = 0x04;
+constexpr uint8_t kTypeReq        = 0x00;   // Packet.h:17 (request)
 constexpr uint8_t kTypeResponse   = 0x01;   // Packet.h:20 (an answer to REQ or ANON_REQ)
+constexpr uint8_t kTypeAdvert     = 0x04;
+constexpr uint8_t kTypeGrpTxt     = 0x05;
+constexpr uint8_t kTypeGrpData    = 0x06;   // Packet.h:25 (group datagram)
+constexpr uint8_t kTypeAnonReq    = 0x07;   // Packet.h:26 (generic request)
+constexpr uint8_t kTypeTrace      = 0x09;   // Packet.h:28 (path trace)
+constexpr uint8_t kTypeMultipart  = 0x0A;   // Packet.h:29 (one of a set)
 constexpr uint8_t kTypeControl    = 0x0B;   // Packet.h:30 (discovery / control data)
+constexpr uint8_t kTypeRawCustom  = 0x0F;   // Packet.h:32 (custom raw bytes)
+// TXT_MSG (0x02), ACK (0x03) and PATH (0x08) are named in mc_dm.h, their first user.
 constexpr uint8_t kTxtTypePlain   = 0x00;
 
 // A MeshCore group channel. `secret` is the 32-byte buffer MeshCore keeps; `hash` is the 1-byte

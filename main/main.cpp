@@ -4663,6 +4663,14 @@ extern "C" void app_main(void) {
                             map_panel_scroll = 0;
                             map_panel_fp     = 0;   // the filter changed: adopt the first row of the new view
                             map_pin_fp       = 0;   // the row it named may not be in the new filter
+                            // S524 r7: the filter is not visible in the hint bar, so the one notice says it.
+                            om::ui::noticeSet(map_show_all ? "All packets" : "Messages + adverts", 1500);
+                            handled = true;
+                            dirty   = true;
+                        } else if (is_ch && (ch == 't' || ch == 'T')) {
+                            // S524 r7b: `t` also answers while the panel is open; the traces keep drawing beside it.
+                            map_traces = !map_traces;
+                            om::ui::noticeSet(map_traces ? "Traces on" : "Traces off", 1500);
                             handled = true;
                             dirty   = true;
                         } else if (ch == 'd' || ch == 'D') {
@@ -4701,6 +4709,8 @@ extern "C" void app_main(void) {
                             dirty   = true;
                         } else if (is_ch && (ch == 't' || ch == 'T')) {
                             map_traces = !map_traces;
+                            // S524 r7: the same one notice as A, so both toggles answer on the Map page.
+                            om::ui::noticeSet(map_traces ? "Traces on" : "Traces off", 1500);
                             handled = true;
                             dirty   = true;
                         } else if (is_ch && (ch == 'd' || ch == 'D')) {
