@@ -207,14 +207,14 @@ g++ -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
     ../../core/chat_meta.cpp ../../core/mc_store.cpp \
     -o "$META"
 "$META"
-
 # Selecting a chat message (S515/EST-469): the box's index rules (enter at the newest, move, Down past the newest
-# leaves, the frame stays on the SAME message by seq when one arrives), the menu rows per message kind, the
-# name-to-node rule (a unique full-key match only), the MeshCore reply prefix, and the Info sheet's lines — with
-# "not kept after a restart" for what a restored record does not carry.
+# leaves, the frame stays on the SAME message by seq when one arrives), the S524 r6 scroll that keeps the box
+# visible and moves the view only at its edge, the menu rows per message kind, the name-to-node rule (a unique
+# full-key match only), the MeshCore reply prefix, and the Info sheet's lines — with "not kept after a restart"
+# for what a restored record does not carry.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
     test_chat_select.cpp \
-    ../../core/chat_select.cpp ../../core/chat_meta.cpp ../../core/chat_mentions.cpp ../../core/mc_store.cpp \
+    ../../core/chat_select.cpp ../../core/chat_layout.cpp ../../core/chat_meta.cpp ../../core/chat_mentions.cpp ../../core/mc_store.cpp \
     -o "$SELECT"
 "$SELECT"
 

@@ -120,6 +120,25 @@ void testAnnotateAndRemoveOwnEcho() {
     CHECK(!om::mc::rxLogRemove(l, 5));
 }
 
+// S524 r6: the HEARD panel's box is kept by the TRANSMISSION's fingerprint, so a packet arriving at the top of
+// the newest-first view must not move it onto a different row. When that row leaves the ring, clamp to nearest.
+void testViewSelectionKeepsTheTransmission() {
+    const uint32_t fps[4] = {404, 303, 202, 101};   // newest first
+    CHECK_EQ(om::mc::rxLogSelIndexForFp(fps, 4, 303, 99), 1);
+    CHECK_EQ(om::mc::rxLogSelIndexForFp(fps, 4, 101, 0), 3);
+
+    // A new row at the top shifts every index by one; the SAME transmission is now index 2, and the box follows.
+    const uint32_t after[5] = {505, 404, 303, 202, 101};
+    CHECK_EQ(om::mc::rxLogSelIndexForFp(after, 5, 303, 1), 2);
+
+    // Gone from the ring: the nearest slot (the clamped previous index), never a stale or out-of-range value.
+    CHECK_EQ(om::mc::rxLogSelIndexForFp(fps, 4, 999, 3), 3);
+    CHECK_EQ(om::mc::rxLogSelIndexForFp(fps, 4, 999, 9), 3);
+    CHECK_EQ(om::mc::rxLogSelIndexForFp(fps, 4, 0, 2), 2);   // no fingerprint yet: the current slot
+    CHECK_EQ(om::mc::rxLogSelIndexForFp(nullptr, 4, 303, 1), 1);
+    CHECK_EQ(om::mc::rxLogSelIndexForFp(fps, 0, 303, 1), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -127,6 +146,7 @@ int main() {
     testDuplicateKeepsTheRow();
     testAgeAndCap();
     testAnnotateAndRemoveOwnEcho();
+    testViewSelectionKeepsTheTransmission();
     if (g_failures == 0) printf("rx_log: %d checks OK\n", g_checks);
     return g_failures == 0 ? 0 : 1;
 }

@@ -95,6 +95,12 @@ bool rxLogFind(const RxLog& l, uint32_t fp, size_t* out_index);
 size_t rxLogViewCount(const RxLog& l, bool all);
 int    rxLogViewIndex(const RxLog& l, bool all, size_t n);   // logical index of the nth match, -1 = none
 
+// S524 r6: keep the HEARD panel's box on a TRANSMISSION, not on a view slot. `fps` is the current newest-first
+// view's fingerprints; `fp` is the selected transmission's. Returns its index when it is still in the view,
+// otherwise the previous index clamped into 0..count-1 (the nearest row when the ring evicted it). Pure, so the
+// "a packet arriving must not move the box" rule is a host test.
+int rxLogSelIndexForFp(const uint32_t* fps, int count, uint32_t fp, int prev_index);
+
 size_t rxLogBytes();
 
 }  // namespace mc

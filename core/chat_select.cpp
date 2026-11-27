@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "chat_layout.h"     // S524 r6: chatWindowAt, the window chatSelScrollKeep keeps the box inside
 #include "chat_meta.h"       // pathHopLabel: a hop's hash -> a name only when exactly one node matches
 #include "chat_mentions.h"   // S516/EST-481: the MeshCore "@[Name] " reply form (cleaning lives there)
 
@@ -122,6 +123,40 @@ ChatSelMove chatSelMove(int index, int delta, int count) {
 int chatSelScroll(int index, int count) {
     if (count <= 0 || index < 0) return 0;
     if (index >= count) index = count - 1;
+    return count - 1 - index;
+}
+
+int chatSelScrollKeep(const int* lines, int count, int line_h, int gap_h, int height, int prev_scroll, int index) {
+    if (count <= 0 || index < 0) return 0;
+    if (index >= count) index = count - 1;
+    if (prev_scroll < 0) prev_scroll = 0;
+    if (prev_scroll > count - 1) prev_scroll = count - 1;
+    if (lines == nullptr) return prev_scroll;
+
+    const om::mc::Window w = om::mc::chatWindowAt(lines, count, line_h, gap_h, height, prev_scroll);
+    if (index >= w.first && index <= w.last) return prev_scroll;   // already on screen: the view does not move
+
+    if (index < w.first) {
+        // The selected message is ABOVE the window. The smallest increase is the one that makes it the TOP
+        // message: walk forward from it while the window still fits, then scroll so that message is `last`'s
+        // oldest visible neighbour. (With a very tall message the loop stops at it, which is its own top.)
+        if (line_h <= 0) line_h = 1;
+        if (gap_h < 0) gap_h = 0;
+        int last = index;
+        int used = 0;
+        for (int i = index; i < count; ++i) {
+            const int n     = (lines[i] > 0) ? lines[i] : 1;
+            const int block = n * line_h + gap_h;
+            if (i != index && used + block > height) break;
+            used += block;
+            last = i;
+        }
+        int s = count - 1 - last;
+        if (s < prev_scroll) s = prev_scroll;   // defensive: never move the window the wrong way
+        return s;
+    }
+
+    // BELOW the window: the smallest decrease puts it at the bottom (last = index).
     return count - 1 - index;
 }
 

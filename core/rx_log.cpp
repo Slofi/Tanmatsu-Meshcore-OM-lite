@@ -180,5 +180,18 @@ int rxLogViewIndex(const RxLog& l, bool all, size_t n) {
     return -1;
 }
 
+int rxLogSelIndexForFp(const uint32_t* fps, int count, uint32_t fp, int prev_index) {
+    if (count <= 0) return 0;
+    if (fps != nullptr && fp != 0) {
+        for (int i = 0; i < count; ++i) {
+            if (fps[i] == fp) return i;   // the same TRANSMISSION, wherever the newest-first order put it now
+        }
+    }
+    // The row left the ring (or there is no selection yet): the nearest slot, never a value the panel would clamp.
+    if (prev_index < 0) return 0;
+    if (prev_index >= count) return count - 1;
+    return prev_index;
+}
+
 }  // namespace mc
 }  // namespace om

@@ -477,9 +477,13 @@ void drawMap(Screen& s, const MapView& v) {
     }
 
     // The panel is composed in the same measured frame; the log line below is the page's existing cost line.
+    // S524 r6: the row count the log prints is read UNDER THE SAME LOCK as the panel it describes, not later
+    // outside it (a packet arriving in between made the two numbers disagree).
+    int panel_count = 0;
     if (v.panel_open) {
         om::mc::StoreLock l;
         drawPanel(s, v, drawW);
+        if (v.rx != nullptr) panel_count = (int)mc::rxLogViewCount(*v.rx, v.show_all);
     }
 
     {
@@ -503,8 +507,7 @@ void drawMap(Screen& s, const MapView& v) {
                  "view z%d %dx%d tiles: %d drawn, %d of %d visible, %d queued, traces %d, panel %d, composed in "
                  "%ld ms",
                  v.z, vt_cols, vt_rows, drawn, drawn + placeheld, vt_count, queued, traces_drawn,
-                 (v.panel_open && v.rx != nullptr) ? (int)mc::rxLogViewCount(*v.rx, v.show_all) : 0,
-                 composed_us / 1000);
+                 panel_count, composed_us / 1000);
     }
 
     if (v.panel_open) {

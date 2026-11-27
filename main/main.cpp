@@ -1758,6 +1758,9 @@ extern "C" void app_main(void) {
     bool     map_show_all     = false;
     int      map_panel_sel    = 0;
     int      map_panel_scroll = 0;
+    // S524 r6: the box follows the selected TRANSMISSION by fingerprint, not this newest-first index (which moves
+    // whenever a packet arrives). map_panel_sel is re-found from this on every draw and key.
+    uint32_t map_panel_fp     = 0;
     uint32_t map_pin_fp       = 0;
     // S515/EST-469: the message selection, its menu, and the Info sheet. The shell keeps only the SELECTED
     // message's identity (its seq) and the sheets' focus: everything else is read from the store on demand under
@@ -2479,6 +2482,7 @@ extern "C" void app_main(void) {
         chat_sel        = false;
         chat_sel_seq    = 0;
         chat_sel_index  = -1;
+        chat_scroll     = 0;   // S524 r6: the next box opens at the newest message, with the view at the bottom
         chat_menu_open  = false;
         chat_menu_focus = 0;
         chat_info_open  = false;
@@ -2925,17 +2929,15 @@ extern "C" void app_main(void) {
                 }
 
                 // S515/EST-469: the selection box, kept by SEQ. A message that arrives while the box is up does not
-                // move it — the frame stays on the same line and the window grows above it. Scrolling WITHOUT
-                // selecting is gone (that was S503's Up/Down): the scroll only ever follows the box, so with no box
-                // this chat is always pinned to the newest message.
+                // move it — the frame stays on the same line. S524 r6: the scroll now KEEPS THE BOX VISIBLE
+                // (chatSelScrollKeep) instead of pinning it to the bottom; with no box this chat is pinned to the
+                // newest message.
                 if (chat_sel) {
                     static uint32_t seqs[om::mc::kMaxDms];
                     for (size_t i = 0; i < n; i++) seqs[i] = srcs[i].seq;
                     chat_sel_index = om::ui::chatSelIndexForSeq(seqs, (int)n, chat_sel_seq);
                     if (chat_sel_index < 0) {
                         chatCloseSelection();   // the ring evicted it: there is nothing left to frame
-                    } else {
-                        chat_scroll = om::ui::chatSelScroll(chat_sel_index, (int)n);
                     }
                 } else {
                     chat_scroll    = 0;
@@ -2954,6 +2956,14 @@ extern "C" void app_main(void) {
                     om::ui::mentionDrawn(srcs[i].text != nullptr ? srcs[i].text : "", drawn, sizeof(drawn), nullptr, 0);
                     wraps[i] = om::mc::wrapText(drawn, om::ui::kTmChatBodyW, measureBody, (void*)body);
                     line_counts[i] = 1 + (int)(wraps[i].count ? wraps[i].count : 1);
+                }
+                // S524 r6: the box no longer sits at the bottom of every window. Its scroll is the previous
+                // frame's, moved only as far as needed to bring the selected message into the window (see
+                // chatSelScrollKeep). `chat_scroll` lives between draws; it is reset to 0 when the box closes.
+                if (chat_sel && chat_sel_index >= 0) {
+                    chat_scroll = om::ui::chatSelScrollKeep(line_counts, (int)n, om::ui::kTmChatLineH,
+                                                            om::ui::kTmChatGapH, om::ui::kTmChatHeight,
+                                                            chat_scroll, chat_sel_index);
                 }
                 // chatWindow clamps the scroll to the topmost FULL window (a plain Up must never hide the newest
                 // message); the box must reach every message, the oldest included, so in selection mode the
@@ -3059,8 +3069,37 @@ extern "C" void app_main(void) {
         }
     };
 
+    // S524 r6: the HEARD panel's box follows a TRANSMISSION (its fingerprint), not a newest-first index. A packet
+    // arriving inserts a row at the top and shifts every index by one; this re-finds the selected row by fp on
+    // every draw/key, then moves the scroll only as far as needed to keep it visible.
+    static uint32_t map_panel_view_fp[om::mc::kRxLogCap];
+    auto mapPanelResync = [&]() -> int {
+        om::mc::StoreLock l;
+        const int count = (int)om::mc::rxLogViewCount(om::mc::rxLog(), map_show_all);
+        const int n     = count < (int)om::mc::kRxLogCap ? count : (int)om::mc::kRxLogCap;
+        for (int i = 0; i < n; ++i) {
+            const int            live = om::mc::rxLogViewIndex(om::mc::rxLog(), map_show_all, (size_t)i);
+            const om::mc::RxRow* r    = om::mc::rxLogAt(om::mc::rxLog(), (size_t)live);
+            map_panel_view_fp[i]      = (r != nullptr) ? r->fp : 0;
+        }
+        map_panel_sel = om::mc::rxLogSelIndexForFp(map_panel_view_fp, n, map_panel_fp, map_panel_sel);
+        if (n > 0) {
+            map_panel_fp = map_panel_view_fp[map_panel_sel];   // own the row at this slot (nearest when one left)
+        } else {
+            map_panel_fp     = 0;
+            map_panel_sel    = 0;
+            map_panel_scroll = 0;
+        }
+        if (map_panel_sel < map_panel_scroll) map_panel_scroll = map_panel_sel;
+        if (map_panel_sel >= map_panel_scroll + om::ui::kHeardRows)
+            map_panel_scroll = map_panel_sel - om::ui::kHeardRows + 1;
+        if (map_panel_scroll < 0) map_panel_scroll = 0;
+        return n;
+    };
+
     // ---- the Map page (step 6): the offline tiles from the card, pan with the arrows, zoom with +/-.
     auto drawMapPage = [&]() {
+        if (map_panel_open) mapPanelResync();
         om::ui::MapView mv;
         mv.clock       = clockText();
         mv.battery_pct = view.battery_pct;
@@ -4571,12 +4610,14 @@ extern "C" void app_main(void) {
                     if (map_panel_open) {
                         // Panel keys. Up/Down own the list; Left/Right still pan so the pinned path can be read.
                         if (k == tm::Key::Up || k == tm::Key::Down) {
-                            om::mc::StoreLock l;
-                            const int count = (int)om::mc::rxLogViewCount(om::mc::rxLog(), map_show_all);
+                            // First re-find the row the box is ON by fingerprint (an arrival shifted the view),
+                            // then move one row and take ownership of the new row's fingerprint.
+                            const int count = mapPanelResync();
                             if (count > 0) {
                                 map_panel_sel += (k == tm::Key::Down) ? 1 : -1;
                                 if (map_panel_sel < 0) map_panel_sel = 0;
                                 if (map_panel_sel >= count) map_panel_sel = count - 1;
+                                map_panel_fp = map_panel_view_fp[map_panel_sel];
                                 if (map_panel_sel < map_panel_scroll) map_panel_scroll = map_panel_sel;
                                 if (map_panel_sel >= map_panel_scroll + om::ui::kHeardRows)
                                     map_panel_scroll = map_panel_sel - om::ui::kHeardRows + 1;
@@ -4620,11 +4661,13 @@ extern "C" void app_main(void) {
                             map_show_all     = !map_show_all;
                             map_panel_sel    = 0;
                             map_panel_scroll = 0;
+                            map_panel_fp     = 0;   // the filter changed: adopt the first row of the new view
                             map_pin_fp       = 0;   // the row it named may not be in the new filter
                             handled = true;
                             dirty   = true;
                         } else if (ch == 'd' || ch == 'D') {
                             map_panel_open = false;
+                            map_panel_fp   = 0;
                             map_pin_fp     = 0;
                             handled = true;
                             dirty   = true;
@@ -4633,6 +4676,7 @@ extern "C" void app_main(void) {
                                 map_pin_fp = 0;   // first Esc: unpin, the panel stays
                             } else {
                                 map_panel_open = false;   // second: close the panel
+                                map_panel_fp   = 0;
                             }
                             handled = true;
                             dirty   = true;
@@ -4663,6 +4707,7 @@ extern "C" void app_main(void) {
                             map_panel_open   = true;
                             map_panel_sel    = 0;
                             map_panel_scroll = 0;
+                            map_panel_fp     = 0;   // open on the newest row; the first resync adopts its fingerprint
                             map_pin_fp       = 0;
                             handled = true;
                             dirty   = true;

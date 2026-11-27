@@ -364,9 +364,15 @@ void drawChat(Screen& s, const ChatView& v) {
 
         // ---- composer: one line, a caret, and the Send key hint. S513/EST-439: a DM thread gets the SAME
         // composer as a channel (Enter sends, a full queue keeps the text and the head says why).
+        // S524 r6 (Filip): the composer's border says WHERE THE FOCUS IS. While the composer has it (no message
+        // selected, no menu/Info sheet) the frame is the selection box's own ring — kTmRingW in kAcc; while a
+        // message is selected it goes back to the plain 1 px kLine, so the two states cannot be confused. The fill
+        // stays kPanel and the text/caret start 12 px in, clear of the 2 px ring.
+        const bool composer_focus = v.sel < 0 && !v.menu_open && !v.info_open;
         const int cy0 = work_bot - kTmChatComposerH - 4;
         s.fillRect(kTmPad, cy0, W - 2 * kTmPad, kTmChatComposerH, kPanel);
-        s.frame(kTmPad, cy0, W - 2 * kTmPad, kTmChatComposerH, 1, kLine);
+        s.frame(kTmPad, cy0, W - 2 * kTmPad, kTmChatComposerH, composer_focus ? kTmRingW : 1,
+                composer_focus ? (uint16_t)kAcc : (uint16_t)kLine);
         const int  bl    = textBaseline(s, Face::Body, cy0, kTmChatComposerH);
         const bool empty = (v.composer == nullptr || v.composer[0] == '\0');
         // S516 (Claude, review of EST-481): in mention mode the draft ends in the auto ']' and the caret sits

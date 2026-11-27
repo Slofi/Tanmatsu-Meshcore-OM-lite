@@ -102,6 +102,17 @@ ChatSelMove chatSelMove(int index, int delta, int count);
 // arrives above it moves neither. 0 = nothing selected or the newest is selected.
 int chatSelScroll(int index, int count);
 
+// S524 r6: the scroll that KEEPS THE BOX VISIBLE instead of pinning the selected message to the bottom. `lines`,
+// `line_h`, `gap_h`, `height` are exactly chatWindowAt()'s (core/chat_layout.h). The rule:
+//   · the selected message is already fully inside chatWindowAt(prev_scroll)  -> keep prev_scroll, the view
+//     does not move (this is why Up from the composer puts the box on the newest message and nothing scrolls);
+//   · it is ABOVE the window  -> increase the scroll by the smallest amount that brings it in, so it becomes the
+//     top message (older messages may still share the window when they fit);
+//   · it is BELOW the window  -> decrease the scroll by the smallest amount that brings it in, so it becomes the
+//     bottom message;
+//   · prev_scroll and the result are clamped to 0..count-1 like chatWindowAt. index < 0 or count <= 0 = 0.
+int chatSelScrollKeep(const int* lines, int count, int line_h, int gap_h, int height, int prev_scroll, int index);
+
 // --------------------------------------------------------------------------------------------- reply
 // "@[<sender>] " — the MeshCore apps' reply form (S516/EST-481; OverMesh's replyToMc writes exactly this, and
 // 1,044 of the 4,811 messages it stored carry it). A channel text has no reply field on the wire, so the mention

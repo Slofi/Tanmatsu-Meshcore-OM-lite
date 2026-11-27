@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "chat_layout.h"
 #include "chat_select.h"
 #include "mc_store.h"
 
@@ -121,6 +122,65 @@ void test_selection_stays_on_the_message_by_seq() {
     CHECK_EQ(om::ui::chatSelScroll(0, 5), 4);   // the oldest message must be reachable
     CHECK_EQ(om::ui::chatSelScroll(-1, 5), 0);
     CHECK_EQ(om::ui::chatSelScroll(0, 0), 0);
+}
+
+// S524 r6: the box MOVES through the visible messages; the window scrolls only when the box reaches its edge.
+// The pane is five one-line messages (5 * (20 + 6) = 130 px), the channel has eight.
+void test_selection_scroll_keeps_the_box_visible() {
+    constexpr int line_h = 20, gap_h = 6, height = 130;
+    int           lines[8];
+    for (int i = 0; i < 8; ++i) lines[i] = 1;
+
+    // Up from the composer: the box appears on the NEWEST message and the window does not move.
+    int scroll = om::ui::chatSelScrollKeep(lines, 8, line_h, gap_h, height, 0, 7);
+    CHECK_EQ(scroll, 0);
+    // Up through the four messages above it: all still visible, scroll stays 0.
+    for (int i = 6; i >= 3; --i) {
+        scroll = om::ui::chatSelScrollKeep(lines, 8, line_h, gap_h, height, scroll, i);
+        CHECK_EQ(scroll, 0);
+    }
+    // The next Up reaches the message just above the window: scroll by EXACTLY one, and it is now the top row.
+    scroll = om::ui::chatSelScrollKeep(lines, 8, line_h, gap_h, height, scroll, 2);
+    CHECK_EQ(scroll, 1);
+    om::mc::Window w = om::mc::chatWindowAt(lines, 8, line_h, gap_h, height, scroll);
+    CHECK_EQ(w.first, 2);
+    CHECK_EQ(w.last, 6);
+
+    // Down from there: the box moves down inside the window without scrolling...
+    for (int i = 3; i <= 6; ++i) {
+        scroll = om::ui::chatSelScrollKeep(lines, 8, line_h, gap_h, height, scroll, i);
+        CHECK_EQ(scroll, 1);
+    }
+    // ...until it reaches the newest below the window: one smallest step back to the bottom.
+    scroll = om::ui::chatSelScrollKeep(lines, 8, line_h, gap_h, height, scroll, 7);
+    CHECK_EQ(scroll, 0);
+
+    // Wrapped messages of different heights: same rule, the window still reaches the box.
+    const int mixed[6] = {1, 3, 1, 3, 1, 3};
+    scroll             = om::ui::chatSelScrollKeep(mixed, 6, line_h, gap_h, height, 0, 5);
+    CHECK_EQ(scroll, 0);
+    scroll = om::ui::chatSelScrollKeep(mixed, 6, line_h, gap_h, height, scroll, 4);
+    CHECK_EQ(scroll, 0);
+    scroll = om::ui::chatSelScrollKeep(mixed, 6, line_h, gap_h, height, scroll, 3);
+    CHECK_EQ(scroll, 1);
+    w = om::mc::chatWindowAt(mixed, 6, line_h, gap_h, height, scroll);
+    CHECK(w.first <= 3 && 3 <= w.last);
+    scroll = om::ui::chatSelScrollKeep(mixed, 6, line_h, gap_h, height, scroll, 0);
+    CHECK_EQ(scroll, 3);
+    w = om::mc::chatWindowAt(mixed, 6, line_h, gap_h, height, scroll);
+    CHECK(w.first <= 0 && 0 <= w.last);
+
+    // A channel that fits entirely never scrolls, whichever message the box is on.
+    const int short_chat[3] = {1, 1, 1};
+    for (int i = 0; i < 3; ++i)
+        CHECK_EQ(om::ui::chatSelScrollKeep(short_chat, 3, line_h, gap_h, 200, 0, i), 0);
+
+    // Defensive clamps, like chatWindowAt.
+    CHECK_EQ(om::ui::chatSelScrollKeep(lines, 8, line_h, gap_h, height, 99, 2), 5);
+    CHECK_EQ(om::ui::chatSelScrollKeep(lines, 8, line_h, gap_h, height, -4, 7), 0);
+    CHECK_EQ(om::ui::chatSelScrollKeep(lines, 8, line_h, gap_h, height, 0, -1), 0);
+    CHECK_EQ(om::ui::chatSelScrollKeep(lines, 8, line_h, gap_h, height, 0, 99), 0);
+    CHECK_EQ(om::ui::chatSelScrollKeep(lines, 0, line_h, gap_h, height, 0, 2), 0);
 }
 
 // ---- the menu, per message kind ----------------------------------------------------------------------------
@@ -486,6 +546,7 @@ void test_copy_keeps_a_mention_token_as_stored() {
 int main() {
     test_selection_enter_and_move();
     test_selection_stays_on_the_message_by_seq();
+    test_selection_scroll_keeps_the_box_visible();
     test_menu_incoming_channel();
     test_menu_incoming_dm();
     test_menu_own_message();
