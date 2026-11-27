@@ -39,6 +39,8 @@ const char* hhmm();
 // two cannot live in one file (see core/clock.h). One place knows the time, every page asks it.
 uint32_t epochNow();
 void     hhmmOf(uint32_t epoch, char* out, size_t n);
+// "HH:MM:SS" for the Map page's transmission Details sheet.
+void     hhmmssOf(uint32_t epoch, char* out, size_t n);
 
 // Is the clock plausible (i.e. worth showing and worth stamping a message with)?
 bool haveTime();

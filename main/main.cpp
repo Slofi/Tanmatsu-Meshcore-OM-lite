@@ -57,6 +57,8 @@ extern "C" {
 #include <unistd.h>
 #include "map_link.h"            // step 6: the map pack on the card
 #include "map_page.h"            // step 6: the Map page
+#include "map_focus.h"           // S524 r8: the Map focus/key routing (pure, host-tested)
+#include "rx_menu.h"             // S524 r8: the transmission menu / hop list / Details sheet text
 #include "map_pack.h"            // step 6: tile coordinates for the default view
 #include "map_nodes.h"           // S515/EST-466: centreOnNode (the node menu's Map item)
 #include "map_view.h"            // step 6: view tiles, pan, zoom
@@ -1353,6 +1355,9 @@ tm::Key mapKey(const bsp_input_event_t& ev) {
                 return tm::Key::Enter;
             case 0x08:
             case 0x7F: return tm::Key::Backspace;
+            // S524 r8: Tab comes as BOTH a navigation event (key 17) and keyboard ASCII 9, in one press. Keep
+            // the keyboard copy only (the Backspace rule above), so one press toggles the Map focus once.
+            case 0x09: return tm::Key::Tab;
             default: return (ev.args_keyboard.ascii >= 32) ? tm::Key::Char : tm::Key::None;
         }
     }
@@ -1370,6 +1375,8 @@ tm::Key mapKey(const bsp_input_event_t& ev) {
         // v74/v80/v82 console logs came as that exact pair — and both were mapped to Backspace. The keyboard
         // event (the typing path, like every letter) is the one we keep; the navigation copy is ignored.
         case BSP_INPUT_NAVIGATION_KEY_BACKSPACE: return tm::Key::None;
+        // S524 r8: the navigation copy of Tab; the keyboard event (ASCII 9) is the one that acts.
+        case BSP_INPUT_NAVIGATION_KEY_TAB: return tm::Key::None;
         default:
             // Everything else goes through the ONE key table, which now holds the codes read off this
             // board's glass (S499): the five symbol keys are nav keys 21..25. An unlogged code resolves
@@ -1751,17 +1758,34 @@ extern "C" void app_main(void) {
     // write can move a row but never a key.
     uint8_t  map_highlight_pub[32] = {0};
     bool     map_highlight         = false;
-    // S524 r5: the HEARD panel. `d` opens it, Up/Down pick, Enter pins a path (by fingerprint) and centres on the
-    // sender, `a` switches all/messages+adverts, Esc unpins then closes. `t` is the static trace overlay.
+    // S524 r5/r8: the HEARD panel. `d` opens it ON THE MAP, Tab moves the focus to the LIST, Up/Down pick,
+    // Enter opens the transmission menu, `a` switches all/messages+adverts, Esc steps back, `t` is the trace
+    // overlay. The selected row's path is drawn whenever the panel is open (there is no separate pin state).
     bool     map_panel_open   = false;
     bool     map_traces       = false;
     bool     map_show_all     = false;
     int      map_panel_sel    = 0;
     int      map_panel_scroll = 0;
     // S524 r6: the box follows the selected TRANSMISSION by fingerprint, not this newest-first index (which moves
-    // whenever a packet arrives). map_panel_sel is re-found from this on every draw and key.
+    // whenever a packet arrives). map_panel_sel is re-found from this on every draw and key. The fingerprint is
+    // also what the map draws the selected path from.
     uint32_t map_panel_fp     = 0;
-    uint32_t map_pin_fp       = 0;
+    // S524 r8: the two focus places and the transmission menu / sheets. All line buffers are `static` so the
+    // main task's 16 KB stack only ever holds the small view struct.
+    bool     map_panel_list   = false;   // false = MAP has the keys, true = LIST
+    bool     map_menu_open    = false;
+    int      map_menu_focus   = 0;
+    int      map_menu_count   = 0;
+    int      map_sheet        = 0;       // 0 = none, 1 = hop list, 2 = Details
+    int      map_sheet_count  = 0;
+    uint32_t map_menu_fp      = 0;
+    int      map_menu_sender  = -1;      // the unique positioned sender, -1 = none
+    static om::ui::RxMenuRow  map_menu_rows[om::ui::kMaxRxMenuRows];
+    static om::ui::RxSheetLine map_sheet_lines[om::ui::kRxSheetMaxRows];
+    char     map_menu_title[40] = "";
+    char     map_menu_sub[48]   = "";
+    char     map_sheet_title[40] = "";
+    char     map_sheet_sub[48]   = "";
     // S515/EST-469: the message selection, its menu, and the Info sheet. The shell keeps only the SELECTED
     // message's identity (its seq) and the sheets' focus: everything else is read from the store on demand under
     // its lock, so a message evicted while a sheet is open cannot leave a stale copy on the screen.
@@ -3144,7 +3168,20 @@ extern "C" void app_main(void) {
         mv.show_all      = map_show_all;
         mv.panel_sel     = map_panel_sel;
         mv.panel_scroll  = map_panel_scroll;
-        mv.pin_fp        = map_pin_fp;
+        // S524 r8: the two focus places, the selected row's path fingerprint, and the menu / sheet state.
+        mv.list_focus    = map_panel_list;
+        mv.sel_fp        = map_panel_fp;
+        mv.menu_open     = map_menu_open;
+        mv.menu_focus    = map_menu_focus;
+        mv.menu_count    = map_menu_open ? map_menu_count : 0;
+        mv.menu_rows     = map_menu_rows;
+        snprintf(mv.menu_title, sizeof(mv.menu_title), "%s", map_menu_title);
+        snprintf(mv.menu_sub, sizeof(mv.menu_sub), "%s", map_menu_sub);
+        mv.sheet         = map_sheet;
+        mv.sheet_count   = map_sheet == 0 ? 0 : map_sheet_count;
+        mv.sheet_lines   = map_sheet_lines;
+        snprintf(mv.sheet_title, sizeof(mv.sheet_title), "%s", map_sheet_title);
+        snprintf(mv.sheet_sub, sizeof(mv.sheet_sub), "%s", map_sheet_sub);
         om::ui::drawMap(g_screen, mv);
     };
 
@@ -4607,120 +4644,275 @@ extern "C" void app_main(void) {
                         map_view_changed = true;
                     };
 
-                    if (map_panel_open) {
-                        // Panel keys. Up/Down own the list; Left/Right still pan so the pinned path can be read.
-                        if (k == tm::Key::Up || k == tm::Key::Down) {
-                            // First re-find the row the box is ON by fingerprint (an arrival shifted the view),
-                            // then move one row and take ownership of the new row's fingerprint.
-                            const int count = mapPanelResync();
-                            if (count > 0) {
-                                map_panel_sel += (k == tm::Key::Down) ? 1 : -1;
-                                if (map_panel_sel < 0) map_panel_sel = 0;
-                                if (map_panel_sel >= count) map_panel_sel = count - 1;
-                                map_panel_fp = map_panel_view_fp[map_panel_sel];
-                                if (map_panel_sel < map_panel_scroll) map_panel_scroll = map_panel_sel;
-                                if (map_panel_sel >= map_panel_scroll + om::ui::kHeardRows)
-                                    map_panel_scroll = map_panel_sel - om::ui::kHeardRows + 1;
+                    // S524 r8: helpers for the transmission menu and its two sheets. Everything is read under
+                    // the store lock at the moment a sheet is opened; the fingerprint names the transmission.
+                    auto mapOpenMenu = [&]() {
+                        om::mc::StoreLock l;
+                        const int live = om::mc::rxLogViewIndex(om::mc::rxLog(), map_show_all,
+                                                                (size_t)map_panel_sel);
+                        const om::mc::RxRow* r = om::mc::rxLogAt(om::mc::rxLog(), (size_t)live);
+                        if (r == nullptr || r->fp == 0) return;
+                        map_menu_fp     = r->fp;
+                        map_menu_sender = -1;
+                        const int sn = om::mc::rxPathSenderNode(om::mc::contacts(), r->label);
+                        if (sn >= 0) {
+                            const om::mc::Contact& c = om::mc::contacts().c[sn];
+                            if (om::map::positionDrawable(c.has_position, c.lat_e6, c.lon_e6))
+                                map_menu_sender = sn;
+                        }
+                        map_menu_count = om::ui::rxMenuRows(map_menu_sender >= 0, map_menu_rows,
+                                                            om::ui::kMaxRxMenuRows);
+                        char hhmmss[12];
+                        if (r->local_ts != 0) om::time_source::hhmmssOf(r->local_ts, hhmmss, sizeof(hhmmss));
+                        else snprintf(hhmmss, sizeof(hhmmss), "--:--:--");
+                        snprintf(map_menu_title, sizeof(map_menu_title), "Transmission");
+                        snprintf(map_menu_sub, sizeof(map_menu_sub), "%s \xC2\xB7 %s", hhmmss,
+                                 r->label[0] != '\0' ? r->label : "unknown");
+                        map_menu_open  = true;
+                        map_menu_focus = 0;
+                        map_sheet      = 0;
+                    };
+
+                    auto mapBuildHopSheet = [&]() -> bool {
+                        om::mc::StoreLock l;
+                        size_t live = 0;
+                        if (!om::mc::rxLogFind(om::mc::rxLog(), map_menu_fp, &live)) return false;
+                        const om::mc::RxRow* r = om::mc::rxLogAt(om::mc::rxLog(), live);
+                        if (r == nullptr) return false;
+                        om::ui::RxHopPath hp;
+                        if (r->hops > 0) {
+                            om::mc::RxPathResult p;
+                            if (!om::mc::resolveRxPath(om::mc::contacts(), r->path, r->hops, r->hash_size, &p))
+                                return false;
+                            hp.count = p.count > om::ui::kRxSheetMaxRows ? om::ui::kRxSheetMaxRows : p.count;
+                            for (int i = 0; i < hp.count; ++i) {
+                                om::ui::RxHopInfo& h = hp.hop[i];
+                                h.len = p.hop[i].len;
+                                memcpy(h.hash, p.hop[i].hash, 3);
+                                int matches = 0;
+                                for (size_t k2 = 0; k2 < om::mc::contacts().count; ++k2) {
+                                    const om::mc::Contact& c = om::mc::contacts().c[k2];
+                                    if (om::mc::contactKeyIncomplete(c.pub)) continue;
+                                    if (memcmp(c.pub, h.hash, h.len) != 0) continue;
+                                    ++matches;
+                                    if (matches == 1) snprintf(h.name, sizeof(h.name), "%s", c.name);
+                                }
+                                h.matches = matches;
+                                if (p.hop[i].node >= 0) {
+                                    const om::mc::Contact& c = om::mc::contacts().c[p.hop[i].node];
+                                    h.positioned = om::map::positionDrawable(c.has_position, c.lat_e6, c.lon_e6);
+                                    h.lat_e6     = c.lat_e6;
+                                    h.lon_e6     = c.lon_e6;
+                                }
                             }
+                        }
+                        const int sn = om::mc::rxPathSenderNode(om::mc::contacts(), r->label);
+                        if (sn >= 0) {
+                            const om::mc::Contact& c = om::mc::contacts().c[sn];
+                            if (om::map::positionDrawable(c.has_position, c.lat_e6, c.lon_e6)) {
+                                hp.sender_positioned = true;
+                                hp.sender_lat_e6     = c.lat_e6;
+                                hp.sender_lon_e6     = c.lon_e6;
+                            }
+                        }
+                        map_sheet_count = om::ui::rxHopSheetLines(hp, map_sheet_lines, om::ui::kRxSheetMaxRows);
+                        snprintf(map_sheet_title, sizeof(map_sheet_title), "Hop list");
+                        if (hp.count == 0) snprintf(map_sheet_sub, sizeof(map_sheet_sub), "Direct packet");
+                        else snprintf(map_sheet_sub, sizeof(map_sheet_sub), "%d hops, nearest sender first",
+                                      (int)hp.count);
+                        map_sheet = 1;
+                        return true;
+                    };
+
+                    auto mapBuildDetailSheet = [&]() -> bool {
+                        om::mc::StoreLock l;
+                        size_t live = 0;
+                        if (!om::mc::rxLogFind(om::mc::rxLog(), map_menu_fp, &live)) return false;
+                        const om::mc::RxRow* r = om::mc::rxLogAt(om::mc::rxLog(), live);
+                        if (r == nullptr) return false;
+                        om::ui::RxDetailInfo d;
+                        d.type       = r->type;
+                        d.hops       = r->hops;
+                        d.hash_size  = r->hash_size;
+                        d.signal_dbm = r->signal_dbm;
+                        d.copies     = r->copies;
+                        d.route      = r->route;
+                        snprintf(d.from, sizeof(d.from), "%s", r->label);
+                        if (r->local_ts != 0) om::time_source::hhmmssOf(r->local_ts, d.heard, sizeof(d.heard));
+                        else snprintf(d.heard, sizeof(d.heard), "unknown");
+                        map_sheet_count = om::ui::rxDetailSheetLines(d, map_sheet_lines, om::ui::kRxSheetMaxRows);
+                        snprintf(map_sheet_title, sizeof(map_sheet_title), "Details");
+                        snprintf(map_sheet_sub, sizeof(map_sheet_sub), "%s \xC2\xB7 %s", d.heard,
+                                 d.from[0] != '\0' ? d.from : "unknown");
+                        map_sheet = 2;
+                        return true;
+                    };
+
+                    if (map_sheet != 0) {
+                        // S524 r8: a sheet closes back to the menu, never straight to the list.
+                        if (k == tm::Key::Esc) {
+                            map_sheet = 0;
+                            map_menu_open = true;
                             handled = true;
                             dirty   = true;
-                        } else if (k == tm::Key::Left || k == tm::Key::Right) {
-                            const int dx = (k == tm::Key::Left) ? -step : step;
-                            om::map::panBy(map_z, &map_wx, &map_wy, dx, 0, map_w, om::ui::kMapAreaH);
-                            map_highlight    = false;
-                            map_view_changed = true;
+                        } else {
+                            handled = true;
+                        }
+                    } else if (map_menu_open) {
+                        // S524 r8: the transmission menu owns the keys. Up/Down move (clamped), Enter chooses a
+                        // row that is not dim, Esc goes back to the LIST.
+                        if (k == tm::Key::Up || k == tm::Key::Down) {
+                            map_menu_focus = om::ui::nodeMenuFocusMove(map_menu_focus,
+                                                                        k == tm::Key::Down ? 1 : -1,
+                                                                        map_menu_count);
                             handled = true;
                             dirty   = true;
                         } else if (k == tm::Key::Enter) {
-                            // Pin the selected row's path (by fingerprint: the list shifts as traffic arrives) and
-                            // centre on its sender when the store can prove which contact that is.
-                            om::mc::StoreLock l;
-                            const int live = om::mc::rxLogViewIndex(om::mc::rxLog(), map_show_all,
-                                                                    (size_t)map_panel_sel);
-                            const om::mc::RxRow* r = om::mc::rxLogAt(om::mc::rxLog(), (size_t)live);
-                            if (r != nullptr && r->fp != 0) {
-                                map_pin_fp = r->fp;
-                                const int sn = om::mc::rxPathSenderNode(om::mc::contacts(), r->label);
-                                if (sn >= 0) {
-                                    const om::mc::Contact& c = om::mc::contacts().c[sn];
-                                    int nz = map_z;
-                                    int64_t nwx = map_wx, nwy = map_wy;
-                                    if (om::map::centreOnNode(c.lat_e6, c.lon_e6, map_z, map_w,
-                                                              om::ui::kMapAreaH, &nz, &nwx, &nwy)) {
-                                        map_z            = nz;
-                                        map_wx           = nwx;
-                                        map_wy           = nwy;
-                                        map_highlight    = false;
-                                        map_view_changed = true;
-                                    }
+                            if (map_menu_focus >= 0 && map_menu_focus < map_menu_count &&
+                                !map_menu_rows[map_menu_focus].dim) {
+                                switch (map_menu_rows[map_menu_focus].action) {
+                                    case om::ui::RxMenuAction::CentreSender:
+                                        if (map_menu_sender >= 0) {
+                                            const om::mc::Contact& c =
+                                                om::mc::contacts().c[map_menu_sender];
+                                            int     nz  = map_z;
+                                            int64_t nwx = map_wx, nwy = map_wy;
+                                            if (om::map::centreOnNode(c.lat_e6, c.lon_e6, map_z, map_w,
+                                                                      om::ui::kMapAreaH, &nz, &nwx, &nwy)) {
+                                                map_z            = nz;
+                                                map_wx           = nwx;
+                                                map_wy           = nwy;
+                                                map_highlight    = false;
+                                                map_view_changed = true;
+                                            }
+                                        }
+                                        map_menu_open = false;
+                                        break;
+                                    case om::ui::RxMenuAction::HopList:
+                                        if (!mapBuildHopSheet())
+                                            om::ui::noticeSet("Path unavailable", 1500);
+                                        break;
+                                    case om::ui::RxMenuAction::Details:
+                                        if (!mapBuildDetailSheet())
+                                            om::ui::noticeSet("Transmission gone", 1500);
+                                        break;
                                 }
                             }
                             handled = true;
                             dirty   = true;
-                        } else if (ch == 'a' || ch == 'A') {
-                            map_show_all     = !map_show_all;
-                            map_panel_sel    = 0;
-                            map_panel_scroll = 0;
-                            map_panel_fp     = 0;   // the filter changed: adopt the first row of the new view
-                            map_pin_fp       = 0;   // the row it named may not be in the new filter
-                            // S524 r7: the filter is not visible in the hint bar, so the one notice says it.
-                            om::ui::noticeSet(map_show_all ? "All packets" : "Messages + adverts", 1500);
-                            handled = true;
-                            dirty   = true;
-                        } else if (is_ch && (ch == 't' || ch == 'T')) {
-                            // S524 r7b: `t` also answers while the panel is open; the traces keep drawing beside it.
-                            map_traces = !map_traces;
-                            om::ui::noticeSet(map_traces ? "Traces on" : "Traces off", 1500);
-                            handled = true;
-                            dirty   = true;
-                        } else if (ch == 'd' || ch == 'D') {
-                            map_panel_open = false;
-                            map_panel_fp   = 0;
-                            map_pin_fp     = 0;
-                            handled = true;
-                            dirty   = true;
                         } else if (k == tm::Key::Esc) {
-                            if (map_pin_fp != 0) {
-                                map_pin_fp = 0;   // first Esc: unpin, the panel stays
-                            } else {
-                                map_panel_open = false;   // second: close the panel
-                                map_panel_fp   = 0;
-                            }
+                            map_menu_open = false;   // back to the LIST
+                            map_sheet     = 0;
                             handled = true;
                             dirty   = true;
-                        } else if (is_ch && (ch == '+' || ch == '=' || ch == '-')) {
-                            mapZoom(ch == '-' ? map_z - 1 : map_z + 1);
-                            handled = true;
-                            dirty   = true;
+                        } else {
+                            handled = true;   // a sheet is modal: no other key acts on the page
                         }
                     } else {
-                        // Panel closed: every key works exactly as today, plus `t` and `d`.
-                        if (k == tm::Key::Up || k == tm::Key::Down || k == tm::Key::Left || k == tm::Key::Right) {
-                            const int dx = (k == tm::Key::Left) ? -step : (k == tm::Key::Right) ? step : 0;
-                            const int dy = (k == tm::Key::Up) ? -step : (k == tm::Key::Down) ? step : 0;
-                            om::map::panBy(map_z, &map_wx, &map_wy, dx, dy, map_w, om::ui::kMapAreaH);
-                            map_highlight    = false;
-                            map_view_changed = true;
-                            handled = true;
-                            dirty   = true;
-                        } else if (is_ch && (ch == '+' || ch == '=' || ch == '-')) {
-                            mapZoom(ch == '-' ? map_z - 1 : map_z + 1);
-                            handled = true;
-                            dirty   = true;
-                        } else if (is_ch && (ch == 't' || ch == 'T')) {
-                            map_traces = !map_traces;
-                            // S524 r7: the same one notice as A, so both toggles answer on the Map page.
-                            om::ui::noticeSet(map_traces ? "Traces on" : "Traces off", 1500);
-                            handled = true;
-                            dirty   = true;
-                        } else if (is_ch && (ch == 'd' || ch == 'D')) {
-                            map_panel_open   = true;
-                            map_panel_sel    = 0;
-                            map_panel_scroll = 0;
-                            map_panel_fp     = 0;   // open on the newest row; the first resync adopts its fingerprint
-                            map_pin_fp       = 0;
-                            handled = true;
-                            dirty   = true;
+                        using om::ui::MapAction;
+                        const MapAction act = om::ui::mapKeyAction(
+                            map_panel_open, map_panel_list ? om::ui::MapFocus::List : om::ui::MapFocus::Map, k, ch);
+                        switch (act) {
+                            case MapAction::OpenPanel:
+                                map_panel_open   = true;
+                                map_panel_list   = false;   // D opens it ON THE MAP
+                                map_panel_sel    = 0;
+                                map_panel_scroll = 0;
+                                map_panel_fp     = 0;
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            case MapAction::ClosePanel:
+                                map_panel_open = false;
+                                map_panel_list = false;
+                                map_panel_fp   = 0;   // closing removes the drawn path
+                                map_menu_open  = false;
+                                map_sheet      = 0;
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            case MapAction::LeavePage:
+                                handled = false;   // the core's Esc route leaves the page
+                                break;
+                            case MapAction::FocusList: {
+                                map_panel_list = true;
+                                const int count = mapPanelResync();
+                                if (count > 0 && map_panel_fp == 0)
+                                    map_panel_fp = map_panel_view_fp[map_panel_sel];
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            }
+                            case MapAction::FocusMap:
+                                map_panel_list = false;
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            case MapAction::SelUp:
+                            case MapAction::SelDown: {
+                                const int count = mapPanelResync();
+                                if (count > 0) {
+                                    map_panel_sel += (act == MapAction::SelDown) ? 1 : -1;
+                                    if (map_panel_sel < 0) map_panel_sel = 0;
+                                    if (map_panel_sel >= count) map_panel_sel = count - 1;
+                                    map_panel_fp = map_panel_view_fp[map_panel_sel];
+                                    if (map_panel_sel < map_panel_scroll) map_panel_scroll = map_panel_sel;
+                                    if (map_panel_sel >= map_panel_scroll + om::ui::kHeardRows)
+                                        map_panel_scroll = map_panel_sel - om::ui::kHeardRows + 1;
+                                }
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            }
+                            case MapAction::OpenMenu:
+                                mapOpenMenu();
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            case MapAction::PanUp:
+                            case MapAction::PanDown:
+                            case MapAction::PanLeft:
+                            case MapAction::PanRight: {
+                                const int dx = (act == MapAction::PanLeft) ? -step
+                                               : (act == MapAction::PanRight) ? step : 0;
+                                const int dy = (act == MapAction::PanUp) ? -step
+                                               : (act == MapAction::PanDown) ? step : 0;
+                                om::map::panBy(map_z, &map_wx, &map_wy, dx, dy, map_w, om::ui::kMapAreaH);
+                                map_highlight    = false;
+                                map_view_changed = true;
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            }
+                            case MapAction::ZoomIn:
+                                mapZoom(map_z + 1);
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            case MapAction::ZoomOut:
+                                mapZoom(map_z - 1);
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            case MapAction::ToggleTraces:
+                                map_traces = !map_traces;
+                                om::ui::noticeSet(map_traces ? "Traces on" : "Traces off", 1500);
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            case MapAction::ToggleAll:
+                                map_show_all     = !map_show_all;
+                                map_panel_sel    = 0;
+                                map_panel_scroll = 0;
+                                map_panel_fp     = 0;
+                                om::ui::noticeSet(map_show_all ? "All packets" : "Messages + adverts", 1500);
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            case MapAction::None:
+                            default:
+                                handled = false;
+                                break;
                         }
                     }
                 } else if (page_now == tm::Page::Nodes) {

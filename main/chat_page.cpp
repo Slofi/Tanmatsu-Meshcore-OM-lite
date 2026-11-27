@@ -105,12 +105,9 @@ void drawMsgLine(Screen& s, Face face, int x, int baseline, int max_w, const cha
 // ONE bottom sheet, the node menu's house style: a dither scrim (Screen has no alpha blend), a panel with the gold
 // 2 px outline, a two-line head, then one row per line. The message menu draws its rows focusable; the Info sheet
 // passes no focus at all. One implementation, so the app cannot grow two menu looks.
-struct SheetLine {
-    const char* label   = "";
-    const char* value   = "";
-    bool        dim     = false;
-    bool        focused = false;
-};
+// S524 r8: `SheetLine` and `drawChatSheet` are exported through chat_page.h, because the Map page's transmission
+// menu and its two sheets use the same look.
+}  // namespace
 
 void drawChatSheet(Screen& s, const char* title, const char* sub, const SheetLine* rows, int count, int pad,
                    int head_h, int row_h) {
@@ -151,6 +148,8 @@ void drawChatSheet(Screen& s, const char* title, const char* sub, const SheetLin
         ry += row_h;
     }
 }
+
+namespace {
 
 // --------------------------------------------------------------------- the name picker (S516/EST-481)
 // The suggestion pop-up sits just ABOVE the composer (Filip: "suggestion is a pop-up window with nodes matching

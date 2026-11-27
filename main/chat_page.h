@@ -160,5 +160,17 @@ struct ChatView {
 
 void drawChat(Screen& s, const ChatView& v);
 
+// S524 r8: the app's ONE bottom-sheet look (dither scrim, panel with the gold 2 px outline, a two-line
+// head, then one row per line). The Chat page's message menu / Info sheet and the Map page's transmission
+// menu / hop list / Details sheet all draw through this, so the app cannot grow two menu looks.
+struct SheetLine {
+    const char* label   = "";
+    const char* value   = "";
+    bool        dim     = false;
+    bool        focused = false;
+};
+void drawChatSheet(Screen& s, const char* title, const char* sub, const SheetLine* rows, int count, int pad,
+                   int head_h, int row_h);
+
 }  // namespace ui
 }  // namespace om

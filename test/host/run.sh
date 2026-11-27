@@ -54,6 +54,7 @@ MSGPOPUP="$(mktemp /tmp/tm-msg-popup.XXXXXX)"
 MSGLED="$(mktemp /tmp/tm-message-led.XXXXXX)"
 WIFIBOOT="$(mktemp /tmp/tm-wifi-boot.XXXXXX)"
 RXLOG="$(mktemp /tmp/tm-rx-log.XXXXXX)"
+MAPFOCUS="$(mktemp /tmp/tm-map-focus.XXXXXX)"
 RXPATH="$(mktemp /tmp/tm-rx-path.XXXXXX)"
 RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
@@ -565,3 +566,11 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
     -lm \
     -o "$RXPATH"
 "$RXPATH"
+
+# S524 round 8: the Map page's MAP/LIST focus routing (incl. the Tab double-event rule) and the transmission
+# menu / hop list / Details sheet wording. Pure header logic; rx_log.cpp provides the ONE type tag.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_map_focus.cpp \
+    ../../core/rx_log.cpp \
+    -o "$MAPFOCUS"
+"$MAPFOCUS"

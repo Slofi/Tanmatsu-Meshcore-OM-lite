@@ -9,6 +9,7 @@
 
 #include "mc_store.h"
 #include "rx_log.h"   // S524 r5: the HEARD panel view
+#include "rx_menu.h"  // S524 r8: the transmission menu / hop list / Details sheet text
 #include "screen.h"
 
 namespace om {
@@ -42,7 +43,25 @@ struct MapView {
     bool     show_all     = false;   // A: every decoded packet, not only messages + DMs + adverts
     int      panel_sel    = 0;       // index into the newest-first filtered view
     int      panel_scroll = 0;
-    uint32_t pin_fp       = 0;       // 0 = nothing pinned
+    // S524 r8: WHICH focus place has the keys. D opens the panel on the MAP; Tab moves to the LIST.
+    bool     list_focus = false;
+    // The selected transmission's fingerprint: its path is drawn whenever the panel is open (on the MAP
+    // focus too), so the old separate "pin" state is gone. 0 = nothing drawn.
+    uint32_t sel_fp = 0;
+
+    // The transmission menu and its two sheets. The rows/lines are file-scope buffers in main.cpp (no large
+    // object on a task stack); this view only points at them.
+    bool                menu_open = false;
+    int                 menu_focus = 0;
+    int                 menu_count = 0;
+    const RxMenuRow*    menu_rows = nullptr;
+    char                menu_title[40] = "";
+    char                menu_sub[48] = "";
+    int                 sheet = 0;   // 0 = none, 1 = hop list, 2 = Details
+    int                 sheet_count = 0;
+    const RxSheetLine*  sheet_lines = nullptr;
+    char                sheet_title[40] = "";
+    char                sheet_sub[48] = "";
 };
 
 void drawMap(Screen& s, const MapView& v);

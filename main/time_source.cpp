@@ -124,6 +124,14 @@ void localHhmm(char* out, size_t n, uint32_t epoch) {
     snprintf(out, n, "%02d:%02d", tm_local.tm_hour, tm_local.tm_min);
 }
 
+// S524 r8: the HEARD Details sheet's "heard at" line.
+void localHhmmss(char* out, size_t n, uint32_t epoch) {
+    time_t    t = (time_t)epoch;
+    struct tm tm_local;
+    localtime_r(&t, &tm_local);
+    snprintf(out, n, "%02d:%02d:%02d", tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec);
+}
+
 }  // namespace
 
 void begin() {
@@ -280,6 +288,7 @@ const char* hhmm() {
 uint32_t epochNow() { return systemNow(); }
 
 void hhmmOf(uint32_t epoch, char* out, size_t n) { localHhmm(out, n, epoch); }
+void hhmmssOf(uint32_t epoch, char* out, size_t n) { localHhmmss(out, n, epoch); }
 
 bool haveTime() { return om::clock::plausible(systemNow()); }
 

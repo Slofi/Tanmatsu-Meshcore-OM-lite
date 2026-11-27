@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "chrome.h"
+#include "chat_page.h"   // S524 r8: drawChatSheet / SheetLine, the app's ONE sheet look
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "launcher_page.h"
@@ -113,6 +114,11 @@ constexpr uint32_t kMarkerLogMs = 3000;
 
 om::map::LabelCandidate g_label_cand[kLabelCap];
 om::map::MapLabel       g_labels[kLabelCap];
+
+// S524 r8: the transmission menu / sheet rows, converted to the shared sheet's view. File-scope on purpose:
+// drawMap already lives on the 16 KB main task stack, so nothing this large is put there.
+SheetLine g_menu_lines[om::ui::kMaxRxMenuRows];
+SheetLine g_sheet_lines[om::ui::kRxSheetMaxRows];
 
 int measureLabel(void* ctx, const char* utf8) {
     const Font* f = static_cast<const Font*>(ctx);
@@ -315,6 +321,9 @@ void drawPanel(Screen& s, const MapView& v, int drawW) {
     s.vline(x0, kMapAreaY, kMapAreaY + kMapAreaH, kLine);
     s.fillRect(x0 + 1, kMapAreaY, kMapPanelW - 1, kHeardHeaderH, (uint16_t)kBar);
     s.hline(x0 + 1, x0 + kMapPanelW, kMapAreaY + kHeardHeaderH - 1, kLine);
+    // S524 r8: with the LIST focused the header carries a 2 px gold underline, so the gold ring on a row and
+    // the keys that work there are one visible state.
+    if (v.list_focus) s.fillRect(x0 + 1, kMapAreaY + kHeardHeaderH - 2, kMapPanelW - 1, 2, kAcc);
 
     const size_t count = (v.rx != nullptr) ? mc::rxLogViewCount(*v.rx, v.show_all) : 0;
 
@@ -345,7 +354,9 @@ void drawPanel(Screen& s, const MapView& v, int drawW) {
         const int ry = kMapAreaY + kHeardHeaderH + row * kHeardRowH;
         if (n == sel) {
             s.fillRect(x0 + 2, ry, kMapPanelW - 4, kHeardRowH - 2, (uint16_t)kSelBg);
-            s.frame(x0 + 2, ry, kMapPanelW - 4, kHeardRowH - 2, kTmRingW, kAcc);
+            // S524 r8: the gold ring means "the LIST has the keys". With the MAP focused the selected row keeps
+            // only the plain highlight, so nothing gold suggests Up/Down would pick a transmission.
+            if (v.list_focus) s.frame(x0 + 2, ry, kMapPanelW - 4, kHeardRowH - 2, kTmRingW, kAcc);
         }
 
         char time[8];
@@ -407,6 +418,32 @@ void drawPanel(Screen& s, const MapView& v, int drawW) {
     }
 }
 
+// S524 r8: the transmission menu and its two sheets, in the app's ONE sheet look (drawChatSheet). The rows are
+// copied into file-scope SheetLine buffers so the page's stack cost does not grow with the sheet.
+void drawTransmissionOverlay(Screen& s, const MapView& v) {
+    // A sheet sits ON the menu: while it is open the menu is still the state Esc returns to, but only the
+    // sheet may be drawn (one plate at a time).
+    if (v.sheet != 0 && v.sheet_lines != nullptr && v.sheet_count > 0) {
+        int n = v.sheet_count > om::ui::kRxSheetMaxRows ? om::ui::kRxSheetMaxRows : v.sheet_count;
+        for (int i = 0; i < n; ++i) {
+            g_sheet_lines[i].label   = v.sheet_lines[i].label;
+            g_sheet_lines[i].value   = v.sheet_lines[i].value;
+            g_sheet_lines[i].dim     = v.sheet_lines[i].dim;
+            g_sheet_lines[i].focused = false;
+        }
+        drawChatSheet(s, v.sheet_title, v.sheet_sub, g_sheet_lines, n, 12, 56, 26);
+    } else if (v.menu_open && v.menu_rows != nullptr && v.menu_count > 0) {
+        int n = v.menu_count > om::ui::kMaxRxMenuRows ? om::ui::kMaxRxMenuRows : v.menu_count;
+        for (int i = 0; i < n; ++i) {
+            g_menu_lines[i].label   = v.menu_rows[i].label != nullptr ? v.menu_rows[i].label : "";
+            g_menu_lines[i].value   = v.menu_rows[i].value != nullptr ? v.menu_rows[i].value : "";
+            g_menu_lines[i].dim     = v.menu_rows[i].dim;
+            g_menu_lines[i].focused = (i == v.menu_focus);
+        }
+        drawChatSheet(s, v.menu_title, v.menu_sub, g_menu_lines, n, 16, 64, 42);
+    }
+}
+
 const char* attribution() { return "Esri, HERE, Garmin, OSM"; }
 
 }  // namespace
@@ -463,9 +500,12 @@ void drawMap(Screen& s, const MapView& v) {
             // S524 r5: traces are drawn AFTER the tiles and BEFORE the node markers, so a marker is never hidden.
             if (v.traces) traces_drawn = drawTraceOverlay(s, v, drawW);
 
-            if (v.pin_fp != 0 && v.rx != nullptr && v.store != nullptr) {
+            // S524 r8: the SELECTED row's path, drawn whenever the panel is open. With the LIST focused it
+            // follows Up/Down at once; with the MAP focused it stays so the view can be panned around it.
+            // Closing the panel clears sel_fp, which is what removes it.
+            if (v.panel_open && v.sel_fp != 0 && v.rx != nullptr && v.store != nullptr) {
                 size_t live = 0;
-                if (mc::rxLogFind(*v.rx, v.pin_fp, &live)) {
+                if (mc::rxLogFind(*v.rx, v.sel_fp, &live)) {
                     const mc::RxRow* r = mc::rxLogAt(*v.rx, live);
                     if (r != nullptr) {
                         mc::RxPathResult p;
@@ -513,6 +553,9 @@ void drawMap(Screen& s, const MapView& v) {
 
     drawTextRight(s, Face::Hint, kMapAreaX + drawW - 6, kMapAreaY + kMapAreaH - 6, attribution(), kWhite);
 
+    // S524 r8: the transmission menu / hop list / Details sheet sit above the page, under the hint bar.
+    drawTransmissionOverlay(s, v);
+
     if (composed_us > 0) {
         ESP_LOGI("tm/map",
                  "view z%d %dx%d tiles: %d drawn, %d of %d visible, %d queued, traces %d, panel %d, composed in "
@@ -521,9 +564,17 @@ void drawMap(Screen& s, const MapView& v) {
                  panel_count, composed_us / 1000);
     }
 
-    if (v.panel_open) {
-        static const HintItem hints[] = {{"up/dn", "pick"}, {"Enter", "path"}, {"t", "traces"},
-                                         {"a", "all"}, {"d", "close"}, {"esc", "back"}};
+    // S524 r8: three states, each with the keys that actually work there. The MAP focus keeps all four
+    // arrows panning; the LIST focus picks and opens the transmission menu.
+    if (v.menu_open || v.sheet != 0) {
+        static const HintItem hints[] = {{"up/dn", "move"}, {"Enter", "choose"}, {"esc", "back"}};
+        drawHintBar(s, tm::Page::Map, hints, 3);
+    } else if (v.panel_open && v.list_focus) {
+        static const HintItem hints[] = {{"up/dn", "pick"}, {"Enter", "menu"}, {"tab", "map"}, {"esc", "map"}};
+        drawHintBar(s, tm::Page::Map, hints, 4);
+    } else if (v.panel_open) {
+        static const HintItem hints[] = {{"dpad", "pan"}, {"+/-", "zoom"}, {"tab", "list"},
+                                         {"t", "traces"},  {"a", "all"},   {"d", "close"}};
         drawHintBar(s, tm::Page::Map, hints, 6);
     } else {
         static const HintItem hints[] = {{"dpad", "pan"}, {"+/-", "zoom"}, {"t", "traces"}, {"d", "heard"}};

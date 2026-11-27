@@ -30,7 +30,7 @@ namespace tm {
 
 enum class Key : uint16_t {
   None = 0,
-  Up, Down, Left, Right, Enter, Esc, Backspace,
+  Up, Down, Left, Right, Enter, Esc, Backspace, Tab,
   SymX, SymTriangle, SymSquare, SymCircle, SymCloud, SymDiamond,
   VolUp, VolDown,
   Char,
@@ -67,6 +67,9 @@ constexpr KeyEntry kKeys[] = {
     {Key::Enter, "enter", 13},      // [key] nav key=13
     {Key::Esc, "esc", kUnlogged},
     {Key::Backspace, "backspace", kUnlogged},
+    // S524 r8: Tab arrives as a NAVIGATION event AND as keyboard ASCII 9 (badge_bsp_input.c:267-269, :373).
+    // mapKey() keeps the keyboard copy only, the same rule Backspace already follows, so one press is one move.
+    {Key::Tab, "tab", kUnlogged},
     {Key::SymX, "x", 20},                 // F1; [key] nav key=20 (seen once, not yet pinned to the key)
     {Key::SymTriangle, "triangle", 21},   // [key] nav key=21
     {Key::SymSquare, "square", 22},       // [key] nav key=22
