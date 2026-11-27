@@ -134,14 +134,16 @@ void test_menu_incoming_channel() {
 
     om::ui::ChatMsgRow rows[om::ui::kMaxChatMenuRows];
     const int n = om::ui::chatMsgRows(c, rows, om::ui::kMaxChatMenuRows);
-    CHECK_EQ(n, 5);
+    CHECK_EQ(n, 6);
     CHECK(rows[0].action == om::ui::ChatMsgAction::Reply);
     CHECK_STR(rows[0].label, "Reply");
-    CHECK(rows[1].action == om::ui::ChatMsgAction::DirectMessage);
-    CHECK_STR(rows[1].label, "DM TEST-A1");   // the ticket's row, carrying the sender's name
-    CHECK(rows[2].action == om::ui::ChatMsgAction::Map);
-    CHECK(rows[3].action == om::ui::ChatMsgAction::Node);
-    CHECK(rows[4].action == om::ui::ChatMsgAction::Info);
+    CHECK(rows[1].action == om::ui::ChatMsgAction::CopyText);   // S524 r3: right after Reply
+    CHECK_STR(rows[1].label, "Copy text");
+    CHECK(rows[2].action == om::ui::ChatMsgAction::DirectMessage);
+    CHECK_STR(rows[2].label, "DM TEST-A1");   // the ticket's row, carrying the sender's name
+    CHECK(rows[3].action == om::ui::ChatMsgAction::Map);
+    CHECK(rows[4].action == om::ui::ChatMsgAction::Node);
+    CHECK(rows[5].action == om::ui::ChatMsgAction::Info);
     for (int i = 0; i < n; ++i) CHECK_EQ(rows[i].dim, false);
 }
 
@@ -155,14 +157,16 @@ void test_menu_incoming_dm() {
 
     om::ui::ChatMsgRow rows[om::ui::kMaxChatMenuRows];
     const int n = om::ui::chatMsgRows(c, rows, om::ui::kMaxChatMenuRows);
-    CHECK_EQ(n, 4);   // no DM row: this IS the DM
+    CHECK_EQ(n, 5);   // no DM row: this IS the DM
     CHECK(rows[0].action == om::ui::ChatMsgAction::Reply);
-    CHECK(rows[1].action == om::ui::ChatMsgAction::Map);
-    CHECK_EQ(rows[1].dim, true);   // the node has no position
-    CHECK_STR(rows[1].value, "no position");
-    CHECK(rows[2].action == om::ui::ChatMsgAction::Node);
-    CHECK_EQ(rows[2].dim, false);
-    CHECK(rows[3].action == om::ui::ChatMsgAction::Info);
+    CHECK(rows[1].action == om::ui::ChatMsgAction::CopyText);
+    CHECK_STR(rows[1].label, "Copy text");
+    CHECK(rows[2].action == om::ui::ChatMsgAction::Map);
+    CHECK_EQ(rows[2].dim, true);   // the node has no position
+    CHECK_STR(rows[2].value, "no position");
+    CHECK(rows[3].action == om::ui::ChatMsgAction::Node);
+    CHECK_EQ(rows[3].dim, false);
+    CHECK(rows[4].action == om::ui::ChatMsgAction::Info);
 }
 
 void test_menu_own_message() {
@@ -171,9 +175,11 @@ void test_menu_own_message() {
     c.sender = "TNMT (SI)";
     om::ui::ChatMsgRow rows[om::ui::kMaxChatMenuRows];
     const int n = om::ui::chatMsgRows(c, rows, om::ui::kMaxChatMenuRows);
-    CHECK_EQ(n, 1);
-    CHECK(rows[0].action == om::ui::ChatMsgAction::Info);   // nothing writes from our own line
-    CHECK_STR(rows[0].label, "Info");
+    CHECK_EQ(n, 2);
+    CHECK(rows[0].action == om::ui::ChatMsgAction::CopyText);   // S524 r3: our own text copies too
+    CHECK_STR(rows[0].label, "Copy text");
+    CHECK(rows[1].action == om::ui::ChatMsgAction::Info);   // still nothing writes from our own line
+    CHECK_STR(rows[1].label, "Info");
 }
 
 void test_menu_unknown_node_is_dim_with_its_reason() {
@@ -186,15 +192,17 @@ void test_menu_unknown_node_is_dim_with_its_reason() {
 
     om::ui::ChatMsgRow rows[om::ui::kMaxChatMenuRows];
     const int n = om::ui::chatMsgRows(c, rows, om::ui::kMaxChatMenuRows);
-    CHECK_EQ(n, 5);
+    CHECK_EQ(n, 6);
     CHECK_EQ(rows[0].dim, false);   // Reply always works: it is only the draft
-    CHECK_EQ(rows[1].dim, true);
-    CHECK_STR(rows[1].value, "unknown node");
+    CHECK_EQ(rows[1].dim, false);   // Copy text needs no node either
+    CHECK(rows[1].action == om::ui::ChatMsgAction::CopyText);
     CHECK_EQ(rows[2].dim, true);
     CHECK_STR(rows[2].value, "unknown node");
     CHECK_EQ(rows[3].dim, true);
     CHECK_STR(rows[3].value, "unknown node");
-    CHECK_EQ(rows[4].dim, false);   // Info needs no node
+    CHECK_EQ(rows[4].dim, true);
+    CHECK_STR(rows[4].value, "unknown node");
+    CHECK_EQ(rows[5].dim, false);   // Info needs no node
 }
 
 // ---- the name-to-node rule ---------------------------------------------------------------------------------
@@ -414,6 +422,65 @@ void test_info_head_own_and_dm() {
     CHECK_STR(sub, "direct message");
 }
 
+// ---- S524 r3: copy the message's stored text into the composer -------------------------------------------------
+void test_copy_empty_draft() {
+    char                   buf[32] = "";
+    const om::ui::ChatCopyResult r = om::ui::chatCopyText(buf, sizeof(buf), 0, "hello");
+    CHECK_EQ(r.len, 5);
+    CHECK_EQ(r.shortened, false);
+    CHECK_STR(buf, "hello");
+}
+
+void test_copy_draft_ends_in_space() {
+    char buf[32] = "hi ";
+    const om::ui::ChatCopyResult r = om::ui::chatCopyText(buf, sizeof(buf), 3, "you");
+    CHECK_EQ(r.len, 6);
+    CHECK_EQ(r.shortened, false);
+    CHECK_STR(buf, "hi you");   // no second space
+}
+
+void test_copy_draft_without_space() {
+    char buf[32] = "hi";
+    const om::ui::ChatCopyResult r = om::ui::chatCopyText(buf, sizeof(buf), 2, "you");
+    CHECK_EQ(r.len, 6);
+    CHECK_EQ(r.shortened, false);
+    CHECK_STR(buf, "hi you");   // one separating space is added
+}
+
+void test_copy_exact_fit() {
+    char buf[7] = "ab";
+    const om::ui::ChatCopyResult r = om::ui::chatCopyText(buf, sizeof(buf), 2, "cde");
+    CHECK_EQ(r.len, 6);
+    CHECK_EQ(r.shortened, false);
+    CHECK_STR(buf, "ab cde");   // 6 bytes + the NUL = exactly 7
+}
+
+void test_copy_overflow_cuts_on_a_2_byte_char() {
+    // "aé": the é is 0xC3 0xA9. Two bytes of room would leave a half character, so only "a" is kept.
+    char buf[3] = "";
+    const om::ui::ChatCopyResult r = om::ui::chatCopyText(buf, sizeof(buf), 0, "a\xC3\xA9");
+    CHECK_EQ(r.len, 1);
+    CHECK_EQ(r.shortened, true);
+    CHECK_STR(buf, "a");
+}
+
+void test_copy_overflow_cuts_on_a_4_byte_emoji() {
+    // "ab😀": the emoji is 4 bytes. Four bytes of room cuts inside it, so the whole emoji is dropped.
+    char buf[5] = "";
+    const om::ui::ChatCopyResult r = om::ui::chatCopyText(buf, sizeof(buf), 0, "ab\xF0\x9F\x98\x80");
+    CHECK_EQ(r.len, 2);
+    CHECK_EQ(r.shortened, true);
+    CHECK_STR(buf, "ab");
+}
+
+void test_copy_keeps_a_mention_token_as_stored() {
+    char buf[32] = "";
+    const om::ui::ChatCopyResult r = om::ui::chatCopyText(buf, sizeof(buf), 0, "@[TEST-A1] hello");
+    CHECK_EQ(r.len, 16);   // "@[TEST-A1]" is 10 bytes
+    CHECK_EQ(r.shortened, false);
+    CHECK_STR(buf, "@[TEST-A1] hello");
+}
+
 }  // namespace
 
 int main() {
@@ -432,6 +499,13 @@ int main() {
     test_info_restored_says_not_kept();
     test_info_long_path_folds_instead_of_cutting_silently();
     test_info_head_own_and_dm();
+    test_copy_empty_draft();
+    test_copy_draft_ends_in_space();
+    test_copy_draft_without_space();
+    test_copy_exact_fit();
+    test_copy_overflow_cuts_on_a_2_byte_char();
+    test_copy_overflow_cuts_on_a_4_byte_emoji();
+    test_copy_keeps_a_mention_token_as_stored();
 
     printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

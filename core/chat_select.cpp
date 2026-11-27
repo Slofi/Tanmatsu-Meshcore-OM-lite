@@ -34,7 +34,9 @@ int chatMsgRows(const ChatMsgContext& c, ChatMsgRow* out, int max) {
     int n = 0;
 
     if (c.kind == ChatMsgKind::Own) {
-        // Nothing writes from our own line: there is nobody here to reply to and no peer to open. Info only.
+        // Nothing writes from our own line: there is nobody here to reply to and no peer to open. The text can
+        // still be copied back into the composer, and Info still describes the line.
+        addRow(out, max, &n, ChatMsgAction::CopyText, "Copy text", "", false);
         addRow(out, max, &n, ChatMsgAction::Info, "Info", "", false);
         return n;
     }
@@ -42,6 +44,9 @@ int chatMsgRows(const ChatMsgContext& c, ChatMsgRow* out, int max) {
     // Reply. A channel reply is the "@Name " mention in the draft; a DM's reply is just the composer, because
     // the thread already says who it is for (no bytes are added to the frame — the L2's own rule).
     addRow(out, max, &n, ChatMsgAction::Reply, "Reply", "", false);
+
+    // S524 r3: copy the stored text into the composer, for every kind of message (right after Reply).
+    addRow(out, max, &n, ChatMsgAction::CopyText, "Copy text", "", false);
 
     // The node behind the sender. Only the DM rows exist when the chat is NOT already that thread.
     if (!c.in_dm && c.kind == ChatMsgKind::IncomingChannel) {
@@ -269,6 +274,42 @@ int chatInfoRows(const ChatInfo& in, const om::mc::ContactStore& s, InfoRow* out
     setStr(out[kept].label, sizeof(out[kept].label), "");
     snprintf(out[kept].value, sizeof(out[kept].value), "+%d more", total - kept);
     return kept + 1;
+}
+
+
+ChatCopyResult chatCopyText(char* draft, size_t cap, size_t len, const char* text) {
+    ChatCopyResult r;
+    if (draft == nullptr || cap == 0) return r;
+    if (len > cap - 1) len = cap - 1;   // the caller's length must never index past the buffer
+    draft[len] = '\0';
+    r.len      = len;
+    if (text == nullptr || text[0] == '\0') return r;
+
+    size_t pos = len;
+    if (pos > 0 && draft[pos - 1] != ' ') {
+        if (pos + 1 >= cap) {           // not even the separating space fits
+            r.shortened = true;
+            return r;
+        }
+        draft[pos++] = ' ';
+    }
+
+    const size_t room = cap - 1 - pos;   // bytes the text may use, always leaving the NUL
+    const size_t tlen = strlen(text);
+    if (tlen <= room) {
+        memcpy(draft + pos, text, tlen);
+        pos += tlen;
+    } else {
+        size_t take = room;
+        // Cut at a whole UTF-8 character: a boundary is safe when the next byte is not a continuation byte.
+        while (take > 0 && ((unsigned char)text[take] & 0xC0) == 0x80) --take;
+        memcpy(draft + pos, text, take);
+        pos += take;
+        r.shortened = true;
+    }
+    draft[pos]   = '\0';
+    r.len        = pos;
+    return r;
 }
 
 }  // namespace ui

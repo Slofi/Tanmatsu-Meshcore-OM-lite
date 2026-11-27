@@ -31,11 +31,11 @@ namespace ui {
 // and its sender reached elsewhere; a DM's sender is already this thread; our own line can only be looked at.
 enum class ChatMsgKind : uint8_t { IncomingChannel = 0, IncomingDm = 1, Own = 2 };
 
-enum class ChatMsgAction : uint8_t { None = 0, Reply, DirectMessage, Map, Node, Info };
+enum class ChatMsgAction : uint8_t { None = 0, Reply, CopyText, DirectMessage, Map, Node, Info };
 
-// Five is the real maximum (an incoming channel message: Reply, DM, Map, Node, Info). A bound, so a future row
-// cannot silently overrun a caller's array.
-constexpr int kMaxChatMenuRows = 5;
+// Six is the real maximum (S524 r3: an incoming channel message is Reply, Copy text, DM, Map, Node, Info). A
+// bound, so a future row cannot silently overrun a caller's array.
+constexpr int kMaxChatMenuRows = 6;
 
 // A row of the chat menu. The LABEL and the VALUE are copied into the row: the DM row's label carries the
 // sender's name, and a `const char*` would have to point at a buffer that outlives the builder.
@@ -58,10 +58,11 @@ struct ChatMsgContext {
     bool        in_dm = false;        // the open chat IS the sender's DM thread
 };
 
-// The rows in the ticket's order, restricted to what this message kind can offer:
-//   incoming channel: Reply, "DM <sender>", Map, Node, Info
-//   incoming DM:      Reply, Map, Node, Info
-//   our own:          Info
+// The rows in the ticket's order, restricted to what this message kind can offer (S524 r3 puts Copy text right
+// after Reply, and our own line gets it too):
+//   incoming channel: Reply, Copy text, "DM <sender>", Map, Node, Info
+//   incoming DM:      Reply, Copy text, Map, Node, Info
+//   our own:          Copy text, Info
 // Returns 0..kMaxChatMenuRows. A row whose node cannot be resolved is DIM and carries the reason; Enter on a
 // dim row runs nothing (the caller's rule, mirrored here as `dim`).
 int chatMsgRows(const ChatMsgContext& c, ChatMsgRow* out, int max);
@@ -148,6 +149,20 @@ void chatInfoHead(const ChatInfo& in, char* title, size_t title_cap, char* sub, 
 // its name only when exactly one node matches — pathHopLabel), bytes, heard/repeated. Returns the number written;
 // when the path is long enough to overflow the sheet, the LAST row is "+N more" rather than a silent cut.
 int chatInfoRows(const ChatInfo& in, const om::mc::ContactStore& s, InfoRow* out, int max);
+
+
+// ----------------------------------------------------------------------------------------------- copy text (S524 r3)
+// Copy text appends the message's STORED text to the composer's draft — the bytes exactly as stored, so a
+// "@[Name]" mention stays a mention. `cap` is the composer's real buffer size INCLUDING its NUL (sizeof(composer)),
+// and `len` its current length; the returned `len` is the new length and `draft` is NUL-terminated in place.
+// A non-empty draft that does not end in a space gets one separating space first. When the text does not all
+// fit, it is cut at a whole UTF-8 character (a cut never leaves half a sequence) and `shortened` says so.
+struct ChatCopyResult {
+    size_t len       = 0;
+    bool   shortened = false;
+};
+
+ChatCopyResult chatCopyText(char* draft, size_t cap, size_t len, const char* text);
 
 }  // namespace ui
 }  // namespace om

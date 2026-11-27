@@ -1426,6 +1426,7 @@ struct ChatSelMsg {
     uint16_t frame_len  = 0;
     int8_t   signal_dbm = 0;   // S524: the packet's SIGNAL RSSI in dBm, 0 = unknown
     uint16_t copies     = 0;
+    char     text[om::mc::kTextBytes] = {0};   // S524 r3: the STORED text, for Copy text
 };
 
 template <typename M>
@@ -1444,6 +1445,7 @@ void chatSelCopy(const M& m, ChatSelMsg* out) {
     out->frame_len  = m.frame_len;
     out->signal_dbm = m.signal_dbm;
     out->copies     = m.copies;
+    snprintf(out->text, sizeof(out->text), "%s", m.text);
     if (m.path_bytes > 0 && m.path_bytes <= sizeof(out->path)) memcpy(out->path, m.path, m.path_bytes);
 }
 
@@ -2656,6 +2658,45 @@ extern "C" void app_main(void) {
         return om::ui::chatMsgRows(ctx, rows, om::ui::kMaxChatMenuRows);
     };
 
+    // S524 r3: the menu's Reply and the direct `r`/`R` key are the SAME action, so it lives here once. There is
+    // no Reply on our own line (the menu has no such row either), so the key then does nothing at all.
+    auto chatDoReply = [&](const ChatSelMsg& m) {
+        if (m.outgoing) return;
+        // Back to the composer. On a CHANNEL the reply IS the MeshCore mention "@[Name] " in front of the draft
+        // (S516/EST-481; OverMesh's replyToMc); a DM thread already says who it is for, so it adds no bytes.
+        if (!chat_dm_open) {
+            char         prefix[40];
+            const size_t plen = om::ui::chatReplyPrefix(prefix, sizeof(prefix), m.sender);
+            if (plen > 0 && composer_len + plen < sizeof(composer)) {
+                memmove(composer + plen, composer, composer_len + 1);
+                memcpy(composer, prefix, plen);
+                composer_len += plen;
+            }
+        }
+        chatCloseSelection();
+    };
+
+    // S524 r3: `c`/`C` and the menu's Copy text row. The stored text is appended by core/chat_select (host-tested:
+    // separator space, whole-character cut), then every selection/menu/mention state is dropped so the composer
+    // takes keys again with the caret at the new end.
+    auto chatDoCopy = [&](const ChatSelMsg& m) {
+        const om::ui::ChatCopyResult cp =
+            om::ui::chatCopyText(composer, sizeof(composer), composer_len, m.text);
+        composer_len       = cp.len;
+        chatCloseSelection();
+        chat_mention       = false;
+        chat_mention_pick  = false;
+        chat_mention_focus = 0;
+        chat_mention_count = 0;
+        if (cp.shortened) {
+            chat_notice          = "Copied, shortened to fit";
+            chat_notice_until_us = esp_timer_get_time() + 3 * 1000 * 1000;
+        } else {
+            chat_notice          = nullptr;   // a copy that fit leaves no stale refusal behind
+            chat_notice_until_us = 0;
+        }
+    };
+
     // The Info sheet's lines for one message.
     auto chatInfoBuild = [&](const ChatSelMsg& m, char* title, size_t title_cap, char* sub, size_t sub_cap,
                              om::ui::InfoRow* rows) -> int {
@@ -3485,23 +3526,12 @@ extern "C" void app_main(void) {
                             // A DIM row runs nothing at all: its reason is already on the row, and doing half an
                             // action (a DM to nobody) is worse than doing none.
                             switch (rows[chat_menu_focus].action) {
-                                case om::ui::ChatMsgAction::Reply: {
-                                    // Back to the composer. On a CHANNEL the reply IS the MeshCore mention
-                                    // "@[Name] " in front of the draft (S516/EST-481; OverMesh's replyToMc);
-                                    // a DM thread already says who it is for, so it adds no bytes at all.
-                                    if (!chat_dm_open) {
-                                        char         prefix[40];
-                                        const size_t plen =
-                                            om::ui::chatReplyPrefix(prefix, sizeof(prefix), sm.sender);
-                                        if (plen > 0 && composer_len + plen < sizeof(composer)) {
-                                            memmove(composer + plen, composer, composer_len + 1);
-                                            memcpy(composer, prefix, plen);
-                                            composer_len += plen;
-                                        }
-                                    }
-                                    chatCloseSelection();
+                                case om::ui::ChatMsgAction::Reply:
+                                    chatDoReply(sm);
                                     break;
-                                }
+                                case om::ui::ChatMsgAction::CopyText:
+                                    chatDoCopy(sm);
+                                    break;
                                 case om::ui::ChatMsgAction::DirectMessage:
                                     openDmThread(node);
                                     chatCloseSelection();
@@ -3541,6 +3571,16 @@ extern "C" void app_main(void) {
                                 chat_menu_open  = true;
                                 chat_menu_focus = 0;
                             }
+                        } else if (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD &&
+                                   (ev.args_keyboard.ascii == 'r' || ev.args_keyboard.ascii == 'R')) {
+                            // S524 r3: the menu's Reply without opening the menu; on our own line, nothing.
+                            ChatSelMsg sm;
+                            if (chatSelLoad(&sm)) chatDoReply(sm);
+                        } else if (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD &&
+                                   (ev.args_keyboard.ascii == 'c' || ev.args_keyboard.ascii == 'C')) {
+                            // S524 r3: copy the selected message's stored text into the composer, any kind.
+                            ChatSelMsg sm;
+                            if (chatSelLoad(&sm)) chatDoCopy(sm);
                         }
                         // every other key falls out of here swallowed: typing is off while selecting
                     } else if (chat_mention && k == tm::Key::Esc && chat_mention_pick) {

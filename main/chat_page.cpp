@@ -437,7 +437,9 @@ void drawChat(Screen& s, const ChatView& v) {
     static const HintItem hints_open[] = {{"Enter", "send"}, {"esc", "back"}, {"type", "write"}};
     // S515/EST-469: three states of the open chat, each with the keys that actually work there. Up/Down no
     // longer SCROLL — that was S503's "up/dn scroll". Up enters the selection box, and the box is what moves.
-    static const HintItem hints_sel[]  = {{"up/dn", "move"}, {"Enter", "menu"}, {"esc", "type"}};
+    // S524 r3: r replies and c copies the selected message, without opening the menu.
+    static const HintItem hints_sel[]  = {{"up/dn", "move"}, {"Enter", "menu"}, {"r", "reply"},
+                                          {"c", "copy"},     {"esc", "type"}};
     static const HintItem hints_menu[] = {{"up/dn", "move"}, {"Enter", "choose"}, {"esc", "close"}};
     static const HintItem hints_info[] = {{"esc", "close"}};
     // S516/EST-481: mention mode has its own keys (and they are the ones that actually work: Enter picks, it
@@ -453,7 +455,7 @@ void drawChat(Screen& s, const ChatView& v) {
     else if (v.menu_open)
         drawHintBar(s, tm::Page::Chat, hints_menu, 3);
     else if (v.sel >= 0)
-        drawHintBar(s, tm::Page::Chat, hints_sel, 3);
+        drawHintBar(s, tm::Page::Chat, hints_sel, 5);
     else if (v.mention_active)
         drawHintBar(s, tm::Page::Chat, hints_mention, 3);
     else

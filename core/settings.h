@@ -711,6 +711,6 @@ constexpr bool advertScheduleDue(uint32_t interval_s, uint32_t elapsed_s, bool e
 }
 
 // The image's version, shown in General > DEVICE. One constant: the next ticket bumps this line.
-constexpr const char* kAppVersion = "84";   // S524 (Claude + DeepSeek): per-chat history, delete a DM conversation, signal dBm
+constexpr const char* kAppVersion = "85";   // S524 (Claude + DeepSeek): Reply + Copy text keys while a message is selected
 
 }  // namespace tm
