@@ -146,6 +146,78 @@ void Screen::polyline(const int* xs, const int* ys, int n, int t, uint16_t c) {
     }
 }
 
+void Screen::line(int x0, int y0, int x1, int y1, uint16_t c) {
+    line(x0, y0, x1, y1, c, 0, 0, w_, h_);
+}
+
+// Cohen-Sutherland, then a plain integer Bresenham. Each step moves the outside endpoint onto the crossed edge
+// only, so no coordinate overflows an int on a path whose hop is half a world away.
+void Screen::line(int x0, int y0, int x1, int y1, uint16_t c, int cx0, int cy0, int cx1, int cy1) {
+    if (!fb_ || cx1 <= cx0 || cy1 <= cy0) return;
+    if (cx0 < 0) cx0 = 0;
+    if (cy0 < 0) cy0 = 0;
+    if (cx1 > w_) cx1 = w_;
+    if (cy1 > h_) cy1 = h_;
+    if (cx1 <= cx0 || cy1 <= cy0) return;
+
+    enum : int { kLeft = 1, kRight = 2, kTop = 4, kBottom = 8 };
+    auto outcode = [&](int x, int y) {
+        int code = 0;
+        if (x < cx0) code |= kLeft;
+        else if (x >= cx1) code |= kRight;
+        if (y < cy0) code |= kTop;
+        else if (y >= cy1) code |= kBottom;
+        return code;
+    };
+
+    int             o0 = outcode(x0, y0);
+    int             o1 = outcode(x1, y1);
+    const long long dx = (long long)x1 - x0;
+    const long long dy = (long long)y1 - y0;
+    for (int guard = 0; guard < 32; ++guard) {
+        if ((o0 | o1) == 0) break;
+        if ((o0 & o1) != 0) return;   // both outside the same edge
+        const int out = o0 != 0 ? o0 : o1;
+        long long x = 0, y = 0;
+        if (out & kTop) {
+            y = cy0;
+            x = dx == 0 ? x0 : (long long)x0 + (long long)(cy0 - y0) * dx / dy;
+        } else if (out & kBottom) {
+            y = cy1 - 1;
+            x = dx == 0 ? x0 : (long long)x0 + (long long)(cy1 - 1 - y0) * dx / dy;
+        } else if (out & kLeft) {
+            x = cx0;
+            y = dy == 0 ? y0 : (long long)y0 + (long long)(cx0 - x0) * dy / dx;
+        } else {
+            x = cx1 - 1;
+            y = dy == 0 ? y0 : (long long)y0 + (long long)(cx1 - 1 - x0) * dy / dx;
+        }
+        if (out == o0) {
+            x0 = (int)x;
+            y0 = (int)y;
+            o0 = outcode(x0, y0);
+        } else {
+            x1 = (int)x;
+            y1 = (int)y;
+            o1 = outcode(x1, y1);
+        }
+    }
+    if ((o0 | o1) != 0) return;
+
+    int       ddx = x1 > x0 ? x1 - x0 : x0 - x1;
+    int       ddy = y1 > y0 ? y1 - y0 : y0 - y1;
+    const int sx  = x0 < x1 ? 1 : -1;
+    const int sy  = y0 < y1 ? 1 : -1;
+    int       err = ddx - ddy;
+    for (;;) {
+        if ((unsigned)x0 < (unsigned)w_ && (unsigned)y0 < (unsigned)h_) fb_[(size_t)y0 * w_ + x0] = c;
+        if (x0 == x1 && y0 == y1) break;
+        const int e2 = err * 2;
+        if (e2 > -ddy) { err -= ddy; x0 += sx; }
+        if (e2 < ddx) { err += ddx; y0 += sy; }
+    }
+}
+
 void Screen::maskBlend(int x, int y, int w, int h, const uint8_t* cov, uint16_t c) {
     for (int yy = 0; yy < h; yy++) {
         const int py = y + yy;

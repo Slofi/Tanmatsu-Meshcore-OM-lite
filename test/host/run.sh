@@ -53,11 +53,13 @@ NODESMAPN="$(mktemp /tmp/tm-nodes-map-nodes.XXXXXX)"
 MSGPOPUP="$(mktemp /tmp/tm-msg-popup.XXXXXX)"
 MSGLED="$(mktemp /tmp/tm-message-led.XXXXXX)"
 WIFIBOOT="$(mktemp /tmp/tm-wifi-boot.XXXXXX)"
+RXLOG="$(mktemp /tmp/tm-rx-log.XXXXXX)"
+RXPATH="$(mktemp /tmp/tm-rx-path.XXXXXX)"
 RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$VOLUME" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$SELECT" "$MENTIONS" "$MENTIONSASAN"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$VOLUME" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$RXPATH" "$SELECT" "$MENTIONS" "$MENTIONSASAN"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -544,3 +546,22 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
     test_wifi_boot.cpp \
     -o "$WIFIBOOT"
 "$WIFIBOOT"
+
+
+# S524 round 5: the HEARD ring (newest-first filtered view, duplicates bump copies, the 24 h rule, the 200 cap,
+# annotation and our own echo's removal) and the path resolver (OM's whole-route DP: repeaters preferred, only
+# positioned contacts, the 80 km penalty, the 12 km ambiguity margin, gaps never bridged, 2- and 3-byte hashes,
+# and the sender end's exactly-one-name rule).
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_rx_log.cpp \
+    ../../core/rx_log.cpp \
+    -o "$RXLOG"
+"$RXLOG"
+
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_rx_path.cpp \
+    ../../core/rx_path.cpp ../../core/chat_meta.cpp ../../core/map_nodes.cpp \
+    ../../core/map_pack.cpp ../../core/map_view.cpp ../../core/mc_store.cpp \
+    -lm \
+    -o "$RXPATH"
+"$RXPATH"

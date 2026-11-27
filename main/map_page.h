@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "mc_store.h"
+#include "rx_log.h"   // S524 r5: the HEARD panel view
 #include "screen.h"
 
 namespace om {
@@ -32,6 +33,16 @@ struct MapView {
     // The node the node menu's Map item centred on: a gold ring around its marker until the user pans or zooms
     // (main.cpp owns that state, so a key press anywhere clears it the same way).
     const uint8_t* highlight_pub = nullptr;
+
+    // S524 r5: the HEARD panel and the static trace overlay. `rx` null = no panel data (the same honest empty
+    // state as an empty ring). The selection and the pinned fingerprint live in main.cpp; this view only draws.
+    const mc::RxLog* rx = nullptr;
+    bool     panel_open   = false;
+    bool     traces       = false;
+    bool     show_all     = false;   // A: every decoded packet, not only messages + DMs + adverts
+    int      panel_sel    = 0;       // index into the newest-first filtered view
+    int      panel_scroll = 0;
+    uint32_t pin_fp       = 0;       // 0 = nothing pinned
 };
 
 void drawMap(Screen& s, const MapView& v);
@@ -43,6 +54,20 @@ constexpr int kMapAreaX = 0;
 constexpr int kMapAreaY = 26;                    // = kTmStatusH: the status bar's bottom
 constexpr int kMapAreaW = 800;
 constexpr int kMapAreaH = 480 - 26 - 24;        // = 430: down to the hint bar
+
+// S524 r5: the HEARD panel on the RIGHT is 200 px of the 800, full map height. The map SHRINKS to the remaining
+// 600 px — it is not an overlay. This ONE helper is used by the page and by main.cpp's pan/zoom, so the two can
+// never disagree about how wide the canvas is.
+constexpr int kMapPanelW = 200;
+inline int mapDrawW(bool panel_open) { return kMapAreaW - (panel_open ? kMapPanelW : 0); }
+
+// One panel row is 26 px under a 24 px header: 15 rows fit in the 430 px canvas.
+constexpr int kHeardHeaderH  = 24;
+constexpr int kHeardRowH     = 26;
+constexpr int kHeardRows     = (kMapAreaH - kHeardHeaderH) / kHeardRowH;
+
+// The trace overlay's cap, as OM seeds its replay with the newest 12.
+constexpr int kMapTraceCap = 12;
 
 }  // namespace ui
 }  // namespace om

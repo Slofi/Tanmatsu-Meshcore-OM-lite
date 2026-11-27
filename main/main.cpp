@@ -63,6 +63,7 @@ extern "C" {
 #include "time_source.h"         // S502: the app's own clock (CH32 RTC -> NVS floor -> a peer's time)
 #include "mc_wire.h"             // step 3b: the MeshCore packet + channel codec (portable, host-tested)
 #include "mc_link.h"             // step 3b slice 2: channels out of NVS + the receive path
+#include "rx_path.h"            // S524 r5: sender resolution for the HEARD panel Enter
 #include "radio_link.h"          // step 3a: the only path to the SX1262
 #include "radio_plan.h"          // step 3a: the numbers, host-tested in core/
 #include "screen.h"
@@ -1750,6 +1751,14 @@ extern "C" void app_main(void) {
     // write can move a row but never a key.
     uint8_t  map_highlight_pub[32] = {0};
     bool     map_highlight         = false;
+    // S524 r5: the HEARD panel. `d` opens it, Up/Down pick, Enter pins a path (by fingerprint) and centres on the
+    // sender, `a` switches all/messages+adverts, Esc unpins then closes. `t` is the static trace overlay.
+    bool     map_panel_open   = false;
+    bool     map_traces       = false;
+    bool     map_show_all     = false;
+    int      map_panel_sel    = 0;
+    int      map_panel_scroll = 0;
+    uint32_t map_pin_fp       = 0;
     // S515/EST-469: the message selection, its menu, and the Info sheet. The shell keeps only the SELECTED
     // message's identity (its seq) and the sheets' focus: everything else is read from the store on demand under
     // its lock, so a message evicted while a sheet is open cannot leave a stale copy on the screen.
@@ -3057,6 +3066,7 @@ extern "C" void app_main(void) {
         mv.battery_pct = view.battery_pct;
         mv.charging    = view.charging;
         mv.z           = map_z;
+        const int map_w = om::ui::mapDrawW(map_panel_open);
         if (!om::maplink::ready() || !g_sd_mounted) {
             mv.problem = "No card: the map packs live on the SD card.";
         } else {
@@ -3069,7 +3079,7 @@ extern "C" void app_main(void) {
                 if (om::map::startPositionFromStored(om::maplink::mapStartPosition(), true) == om::map::kStartLast) {
                     om::map::SavedView saved;
                     if (om::maplink::loadLastView(&saved)) {
-                        placed = om::map::startViewFromSaved(saved, map_z, om::ui::kMapAreaW, om::ui::kMapAreaH,
+                        placed = om::map::startViewFromSaved(saved, map_z, map_w, om::ui::kMapAreaH,
                                                             &map_wx, &map_wy);
                     }
                 }
@@ -3077,10 +3087,10 @@ extern "C" void app_main(void) {
                     // Centre ON Ljubljana (Presernov trg, 46.0514 N 14.5060 E), Filip's ask in S513. It used to
                     // centre the TILE containing 46.15 N 14.99 E (near Litija), so the map opened somewhere else
                     // and up to half a tile off.
-                    map_wx = om::map::worldPxXForLon(14.5060, map_z) - om::ui::kMapAreaW / 2;
+                    map_wx = om::map::worldPxXForLon(14.5060, map_z) - map_w / 2;
                     map_wy = om::map::worldPxYForLat(46.0514, map_z) - om::ui::kMapAreaH / 2;
                 }
-                om::map::clampWorldPixel(map_z, &map_wx, &map_wy, om::ui::kMapAreaW, om::ui::kMapAreaH);
+                om::map::clampWorldPixel(map_z, &map_wx, &map_wy, map_w, om::ui::kMapAreaH);
             }
             mv.wx = map_wx;
             mv.wy = map_wy;
@@ -3089,6 +3099,13 @@ extern "C" void app_main(void) {
         // the tiles are still decoding: a marker is where a node IS, not something that waits for a PNG.
         mv.store         = &om::mc::contacts();
         mv.highlight_pub = map_highlight ? map_highlight_pub : nullptr;
+        mv.rx            = &om::mc::rxLog();
+        mv.panel_open    = map_panel_open;
+        mv.traces        = map_traces;
+        mv.show_all      = map_show_all;
+        mv.panel_sel     = map_panel_sel;
+        mv.panel_scroll  = map_panel_scroll;
+        mv.pin_fp        = map_pin_fp;
         om::ui::drawMap(g_screen, mv);
     };
 
@@ -4539,29 +4556,117 @@ extern "C" void app_main(void) {
                         }
                     }
                 } else if (page_now == tm::Page::Map) {
-                    // Pan by a quarter of a tile per press: fine enough to place a town, coarse enough to cross the
-                    // country without holding the key. Zoom keeps the centre (core/map_view::zoomTo).
-                    const int step = om::map::kTilePx / 4;
-                    if (k == tm::Key::Up || k == tm::Key::Down || k == tm::Key::Left || k == tm::Key::Right) {
-                        const int dx = (k == tm::Key::Left) ? -step : (k == tm::Key::Right) ? step : 0;
-                        const int dy = (k == tm::Key::Up) ? -step : (k == tm::Key::Down) ? step : 0;
-                        om::map::panBy(map_z, &map_wx, &map_wy, dx, dy, om::ui::kMapAreaW, om::ui::kMapAreaH);
-                        // S515/EST-466: the ring marks the node the menu centred on; once the view moves it is
-                        // no longer "there", so it goes.
+                    // S524 r5: the map is 600 px while the HEARD panel is open; mapDrawW() is the ONE helper that
+                    // says so, shared with the page's own compose. Pan by a quarter tile, zoom keeps the centre.
+                    const int  step  = om::map::kTilePx / 4;
+                    const int  map_w = om::ui::mapDrawW(map_panel_open);
+                    const bool is_ch = (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD);
+                    const char ch    = is_ch ? (char)ev.args_keyboard.ascii : '\0';
+                    auto mapZoom = [&](int want) {
+                        map_z = om::map::zoomTo(map_z, want, &map_wx, &map_wy, map_w, om::ui::kMapAreaH);
                         map_highlight    = false;
-                        map_view_changed = true;   // the once-a-minute / on-leaving rule decides the write
-                        handled = true;
-                        dirty   = true;
-                    } else if (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD &&
-                               (ev.args_keyboard.ascii == '+' || ev.args_keyboard.ascii == '=' ||
-                                ev.args_keyboard.ascii == '-')) {
-                        const int want = (ev.args_keyboard.ascii == '-') ? map_z - 1 : map_z + 1;
-                        map_z = om::map::zoomTo(map_z, want, &map_wx, &map_wy, om::ui::kMapAreaW,
-                                                om::ui::kMapAreaH);
-                        map_highlight    = false;   // S515/EST-466: the ring ends with the first zoom
                         map_view_changed = true;
-                        handled = true;
-                        dirty   = true;
+                    };
+
+                    if (map_panel_open) {
+                        // Panel keys. Up/Down own the list; Left/Right still pan so the pinned path can be read.
+                        if (k == tm::Key::Up || k == tm::Key::Down) {
+                            om::mc::StoreLock l;
+                            const int count = (int)om::mc::rxLogViewCount(om::mc::rxLog(), map_show_all);
+                            if (count > 0) {
+                                map_panel_sel += (k == tm::Key::Down) ? 1 : -1;
+                                if (map_panel_sel < 0) map_panel_sel = 0;
+                                if (map_panel_sel >= count) map_panel_sel = count - 1;
+                                if (map_panel_sel < map_panel_scroll) map_panel_scroll = map_panel_sel;
+                                if (map_panel_sel >= map_panel_scroll + om::ui::kHeardRows)
+                                    map_panel_scroll = map_panel_sel - om::ui::kHeardRows + 1;
+                            }
+                            handled = true;
+                            dirty   = true;
+                        } else if (k == tm::Key::Left || k == tm::Key::Right) {
+                            const int dx = (k == tm::Key::Left) ? -step : step;
+                            om::map::panBy(map_z, &map_wx, &map_wy, dx, 0, map_w, om::ui::kMapAreaH);
+                            map_highlight    = false;
+                            map_view_changed = true;
+                            handled = true;
+                            dirty   = true;
+                        } else if (k == tm::Key::Enter) {
+                            // Pin the selected row's path (by fingerprint: the list shifts as traffic arrives) and
+                            // centre on its sender when the store can prove which contact that is.
+                            om::mc::StoreLock l;
+                            const int live = om::mc::rxLogViewIndex(om::mc::rxLog(), map_show_all,
+                                                                    (size_t)map_panel_sel);
+                            const om::mc::RxRow* r = om::mc::rxLogAt(om::mc::rxLog(), (size_t)live);
+                            if (r != nullptr && r->fp != 0) {
+                                map_pin_fp = r->fp;
+                                const int sn = om::mc::rxPathSenderNode(om::mc::contacts(), r->label);
+                                if (sn >= 0) {
+                                    const om::mc::Contact& c = om::mc::contacts().c[sn];
+                                    int nz = map_z;
+                                    int64_t nwx = map_wx, nwy = map_wy;
+                                    if (om::map::centreOnNode(c.lat_e6, c.lon_e6, map_z, map_w,
+                                                              om::ui::kMapAreaH, &nz, &nwx, &nwy)) {
+                                        map_z            = nz;
+                                        map_wx           = nwx;
+                                        map_wy           = nwy;
+                                        map_highlight    = false;
+                                        map_view_changed = true;
+                                    }
+                                }
+                            }
+                            handled = true;
+                            dirty   = true;
+                        } else if (ch == 'a' || ch == 'A') {
+                            map_show_all     = !map_show_all;
+                            map_panel_sel    = 0;
+                            map_panel_scroll = 0;
+                            map_pin_fp       = 0;   // the row it named may not be in the new filter
+                            handled = true;
+                            dirty   = true;
+                        } else if (ch == 'd' || ch == 'D') {
+                            map_panel_open = false;
+                            map_pin_fp     = 0;
+                            handled = true;
+                            dirty   = true;
+                        } else if (k == tm::Key::Esc) {
+                            if (map_pin_fp != 0) {
+                                map_pin_fp = 0;   // first Esc: unpin, the panel stays
+                            } else {
+                                map_panel_open = false;   // second: close the panel
+                            }
+                            handled = true;
+                            dirty   = true;
+                        } else if (is_ch && (ch == '+' || ch == '=' || ch == '-')) {
+                            mapZoom(ch == '-' ? map_z - 1 : map_z + 1);
+                            handled = true;
+                            dirty   = true;
+                        }
+                    } else {
+                        // Panel closed: every key works exactly as today, plus `t` and `d`.
+                        if (k == tm::Key::Up || k == tm::Key::Down || k == tm::Key::Left || k == tm::Key::Right) {
+                            const int dx = (k == tm::Key::Left) ? -step : (k == tm::Key::Right) ? step : 0;
+                            const int dy = (k == tm::Key::Up) ? -step : (k == tm::Key::Down) ? step : 0;
+                            om::map::panBy(map_z, &map_wx, &map_wy, dx, dy, map_w, om::ui::kMapAreaH);
+                            map_highlight    = false;
+                            map_view_changed = true;
+                            handled = true;
+                            dirty   = true;
+                        } else if (is_ch && (ch == '+' || ch == '=' || ch == '-')) {
+                            mapZoom(ch == '-' ? map_z - 1 : map_z + 1);
+                            handled = true;
+                            dirty   = true;
+                        } else if (is_ch && (ch == 't' || ch == 'T')) {
+                            map_traces = !map_traces;
+                            handled = true;
+                            dirty   = true;
+                        } else if (is_ch && (ch == 'd' || ch == 'D')) {
+                            map_panel_open   = true;
+                            map_panel_sel    = 0;
+                            map_panel_scroll = 0;
+                            map_pin_fp       = 0;
+                            handled = true;
+                            dirty   = true;
+                        }
                     }
                 } else if (page_now == tm::Page::Nodes) {
                     // S514/EST-449: the search bar is the list's top row and owns the keys while it has the
@@ -5018,6 +5123,16 @@ extern "C" void app_main(void) {
 
         // A tile the worker finished: repaint, so the map fills in from the centre out while the keys stay live.
         if (om::maplink::takeLanded() && core.router().current() == tm::Page::Map) dirty = true;
+        // S524 r5: new traffic while the HEARD panel (or the trace overlay) is on screen. The ring's rev is the
+        // one counter, so a duplicate copy bumping a row also repaints its +n.
+        if (core.router().current() == tm::Page::Map && (map_panel_open || map_traces)) {
+            static uint32_t s_rx_rev = 0;
+            const uint32_t  rev      = om::mc::rxLogRevision();
+            if (rev != s_rx_rev) {
+                s_rx_rev = rev;
+                dirty    = true;
+            }
+        }
         if (om::ui::noticeNeedsRepaint()) dirty = true;   // S513 (Claude): a notice set by the radio task, or one that ran out
 
         // ---- S516/EST-478: the volume keys' two clocks, once per pass.

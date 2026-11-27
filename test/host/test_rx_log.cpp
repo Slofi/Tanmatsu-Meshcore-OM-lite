@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MIT
+// S524 round 5: the HEARD ring's rules — newest-first filtered view, duplicate copies, 24 h, the 200 cap.
+#include <stdio.h>
+#include <string.h>
+#include <string>
+
+#include "rx_log.h"
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                                       \
+  do {                                                                    \
+    ++g_checks;                                                           \
+    if (!(cond)) {                                                        \
+      printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);              \
+      ++g_failures;                                                       \
+      return;                                                             \
+    }                                                                     \
+  } while (0)
+
+#define CHECK_EQ(got, want)                                                          \
+  do {                                                                               \
+    ++g_checks;                                                                      \
+    const long g_ = static_cast<long>(got);                                          \
+    const long w_ = static_cast<long>(want);                                         \
+    if (g_ != w_) {                                                                  \
+      printf("FAIL %s:%d  %s == %s (got %ld, want %ld)\n", __FILE__, __LINE__,        \
+             #got, #want, g_, w_);                                                   \
+      ++g_failures;                                                                  \
+      return;                                                                        \
+    }                                                                                \
+  } while (0)
+
+om::mc::RxRow row(uint32_t fp, uint32_t ts, om::mc::RxKind kind, const char* label) {
+    om::mc::RxRow r;
+    r.fp       = fp;
+    r.local_ts = ts;
+    r.kind     = (uint8_t)kind;
+    snprintf(r.label, sizeof(r.label), "%s", label);
+    return r;
+}
+
+void testNewestFirstAndFilter() {
+    om::mc::RxLog l;
+    CHECK(l.rows != nullptr);
+    CHECK_EQ(l.cap, om::mc::kRxLogCap);
+
+    CHECK(om::mc::rxLogPush(l, row(1, 1000, om::mc::RxKind::Msg, "A"), 1000));
+    CHECK(om::mc::rxLogPush(l, row(2, 1001, om::mc::RxKind::Other, "B"), 1001));
+    CHECK(om::mc::rxLogPush(l, row(3, 1002, om::mc::RxKind::Advert, "C"), 1002));
+    CHECK(om::mc::rxLogPush(l, row(4, 1003, om::mc::RxKind::Dm, "D"), 1003));
+    CHECK_EQ(l.count, 4);
+
+    // Default: messages + DMs + adverts, newest first (D, C, A); the Other row is hidden.
+    CHECK_EQ(om::mc::rxLogViewCount(l, false), 3);
+    CHECK_EQ(om::mc::rxLogViewIndex(l, false, 0), 3);   // D
+    CHECK_EQ(om::mc::rxLogViewIndex(l, false, 1), 2);   // C
+    CHECK_EQ(om::mc::rxLogViewIndex(l, false, 2), 0);   // A
+    CHECK_EQ(om::mc::rxLogViewIndex(l, false, 3), -1);
+
+    // All: newest first (D, C, B, A).
+    CHECK_EQ(om::mc::rxLogViewCount(l, true), 4);
+    CHECK_EQ(om::mc::rxLogViewIndex(l, true, 0), 3);
+    CHECK_EQ(om::mc::rxLogViewIndex(l, true, 1), 2);
+    CHECK_EQ(om::mc::rxLogViewIndex(l, true, 2), 1);
+    CHECK_EQ(om::mc::rxLogViewIndex(l, true, 3), 0);
+    CHECK(strcmp(om::mc::rxLogAt(l, 0)->label, "A") == 0);
+}
+
+void testDuplicateKeepsTheRow() {
+    om::mc::RxLog l;
+    CHECK(om::mc::rxLogPush(l, row(77, 1000, om::mc::RxKind::Msg, "A"), 1000));
+    CHECK_EQ(l.count, 1);
+    CHECK_EQ(om::mc::rxLogAt(l, 0)->copies, 1);
+
+    // Same fingerprint, a repeater's copy with one more hash: still ONE row, one more copy.
+    om::mc::RxRow again = row(77, 1001, om::mc::RxKind::Msg, "A");
+    again.hops = 3;
+    CHECK(!om::mc::rxLogPush(l, again, 1001));
+    CHECK_EQ(l.count, 1);
+    CHECK_EQ(om::mc::rxLogAt(l, 0)->copies, 2);
+
+    CHECK(om::mc::rxLogNoteCopy(l, 77));
+    CHECK_EQ(om::mc::rxLogAt(l, 0)->copies, 3);
+    CHECK(!om::mc::rxLogNoteCopy(l, 999));
+}
+
+void testAgeAndCap() {
+    om::mc::RxLog l;
+    CHECK(om::mc::rxLogPush(l, row(1, 1000, om::mc::RxKind::Msg, "old"), 1000));
+    CHECK(om::mc::rxLogPush(l, row(2, 1000 + om::mc::kRxMaxAgeS + 5, om::mc::RxKind::Msg, "new"),
+                            1000 + om::mc::kRxMaxAgeS + 5));
+    CHECK_EQ(l.count, 1);   // the 24 h row was dropped at push time
+    CHECK_EQ(l.count, 1);
+    CHECK(std::string(om::mc::rxLogAt(l, 0)->label) == std::string("new"));
+
+    // The 200 cap evicts the oldest, never the newest.
+    om::mc::RxLog big;
+    for (uint32_t i = 0; i < om::mc::kRxLogCap + 5; ++i) {
+        CHECK(om::mc::rxLogPush(big, row(100 + i, 2000 + i, om::mc::RxKind::Msg, "x"), 2000 + i));
+    }
+    CHECK_EQ(big.count, om::mc::kRxLogCap);
+    CHECK_EQ(big.rev, om::mc::kRxLogCap + 5);
+    CHECK(!om::mc::rxLogFind(big, 100, nullptr));                  // the first were evicted
+    CHECK(om::mc::rxLogFind(big, 100 + om::mc::kRxLogCap + 4, nullptr));
+}
+
+void testAnnotateAndRemoveOwnEcho() {
+    om::mc::RxLog l;
+    CHECK(om::mc::rxLogPush(l, row(5, 1000, om::mc::RxKind::Other, ""), 1000));
+    CHECK(om::mc::rxLogAnnotate(l, 5, (uint8_t)om::mc::RxKind::Dm, "ERA-3"));
+    CHECK_EQ((int)om::mc::rxLogAt(l, 0)->kind, (int)om::mc::RxKind::Dm);
+    CHECK(std::string(om::mc::rxLogAt(l, 0)->label) == std::string("ERA-3"));
+
+    CHECK(om::mc::rxLogRemove(l, 5));
+    CHECK_EQ(l.count, 0);
+    CHECK(!om::mc::rxLogRemove(l, 5));
+}
+
+}  // namespace
+
+int main() {
+    testNewestFirstAndFilter();
+    testDuplicateKeepsTheRow();
+    testAgeAndCap();
+    testAnnotateAndRemoveOwnEcho();
+    if (g_failures == 0) printf("rx_log: %d checks OK\n", g_checks);
+    return g_failures == 0 ? 0 : 1;
+}

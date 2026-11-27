@@ -41,6 +41,9 @@ idf_component_register(
          # S515/EST-466: the nodes ON the map — lat/lon -> screen pixel (the pack's own slippy maths), the view
          # culling, the label greedy and the node menu's centre-on-node view. Pure, host-tested.
          "map_nodes.cpp"
+         # S524 r5: the HEARD ring (the last 200 decoded transmissions, PSRAM) and the path resolver
+         # (hash -> positioned hop, OM whole-route rule). Pure, host-tested.
+         "rx_log.cpp" "rx_path.cpp"
          # S513: the send queue's rules (four request slots, FIFO, refuse when full) — the code the radio task
          # pushes to and pops from, and the code the host tests cover.
          "tx_queue.cpp"

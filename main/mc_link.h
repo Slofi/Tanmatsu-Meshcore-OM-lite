@@ -19,6 +19,7 @@
 #include "node_ops.h"     // S514/EST-456: Ping/Trace jobs (the L2's node actions)
 #include "node_table.h"   // S515/EST-465: HeardToRadio / RadioResult for the store UI
 #include "mc_store.h"
+#include "rx_log.h"     // S524 r5: the HEARD ring the Map panel reads
 
 namespace om {
 namespace mc {
@@ -134,6 +135,10 @@ ContactStore& contacts();
 MessageRing&  messages();
 ReadState&    readState();
 DmRing&       dmThreads();   // S513/EST-434: the RAM DM threads, one view per contact (item 3)
+// S524 round 5: the last 200 decoded transmissions (PSRAM ring), written by the radio task under StoreLock,
+// read by the Map page's HEARD panel. `rev` goes up on every visible change so the main task can repaint.
+RxLog&        rxLog();
+uint32_t      rxLogRevision();
 
 // Item 4: restore every dm-*.log from the card into the RAM threads and the contact table. Called once, after the
 // card is mounted and BEFORE the radio task starts, so nothing races the restore. Occupies the radio's own DM path:

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "map_page.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -9,10 +10,13 @@
 #include "esp_timer.h"
 #include "launcher_page.h"
 #include "map_link.h"
-#include "mc_link.h"      // StoreLock: the node table is written by the radio task
+#include "map_pack.h"     // worldPxXForLon/worldPxYForLat: the raw projection for path points
+#include "mc_link.h"      // StoreLock: the node table and the HEARD ring are written by the radio task
 #include "map_nodes.h"    // S515/EST-466: projection, culling, the label greedy
 #include "map_view.h"
-#include "nodes_page.h"   // drawTextClipped, nodeTypeColour
+#include "nodes_page.h"   // drawTextClipped, drawTextRightClipped, nodeTypeColour
+#include "rx_path.h"      // S524 r5: hash -> positioned hop (whole-route rule)
+#include "time_source.h"  // hhmmOf: the panel row's HH:MM
 #include "tm_theme.h"
 #include "../../firmware/src/ui/theme.h"
 
@@ -44,15 +48,12 @@ void blitTile(Screen& s, const uint16_t* px, int tw, int th, int dx, int dy) {
     }
 }
 
-// The callback form map_link wants: it holds the cache lock across the copy, so a tile cannot be evicted while it
-// is being read, and the page never holds a pointer to somebody else's buffer.
+// The callback form map_link wants: it holds the cache lock across the copy.
 void blitCallback(const uint16_t* px, int tw, int th, int dx, int dy, void* ctx) {
     blitTile(*static_cast<Screen*>(ctx), px, tw, th, dx, dy);
 }
 
-// S514: a placeholder is a REGION of a decoded tile scaled into a destination rectangle. NEAREST NEIGHBOUR on
-// purpose: one source pixel per destination pixel, so a 2x upscale repeats each pixel and a 1/2 downscale takes
-// the top-left of each 2x2 block — no per-channel arithmetic while the real tile is still decoding.
+// S514: a placeholder is a REGION of a decoded tile scaled into a destination rectangle.
 void blitTileScaled(const uint16_t* px, int tw, int th, int sx, int sy, int sw, int sh, int dx, int dy, int dw,
                     int dh, void* ctx) {
     if (px == nullptr || tw <= 0 || th <= 0 || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
@@ -60,7 +61,7 @@ void blitTileScaled(const uint16_t* px, int tw, int th, int sx, int sy, int sw, 
     uint16_t* fb = static_cast<uint16_t*>(s.fb());
     if (fb == nullptr) return;
     if (sx < 0 || sy < 0 || sx + sw > tw || sy + sh > th) return;
-    if (dw > om::map::kTilePx || dh > om::map::kTilePx) return;   // the src_x table below is one tile wide
+    if (dw > om::map::kTilePx || dh > om::map::kTilePx) return;
 
     const int y0 = dy < kMapAreaY ? kMapAreaY : dy;
     const int y1 = dy + dh > kMapAreaY + kMapAreaH ? kMapAreaY + kMapAreaH : dy + dh;
@@ -68,7 +69,6 @@ void blitTileScaled(const uint16_t* px, int tw, int th, int sx, int sy, int sw, 
     const int x1 = dx + dw > kMapAreaX + kMapAreaW ? kMapAreaX + kMapAreaW : dx + dw;
     if (x1 <= x0 || y1 <= y0) return;
 
-    // One division per SOURCE column, not per pixel.
     int src_x[om::map::kTilePx];
     const int cols = dw <= om::map::kTilePx ? dw : om::map::kTilePx;
     for (int i = 0; i < cols; i++) src_x[i] = sx + (i * sw) / dw;
@@ -84,8 +84,6 @@ void blitTileScaled(const uint16_t* px, int tw, int th, int sx, int sy, int sw, 
     }
 }
 
-// Draw the scaled stand-ins for one Pending/Empty target tile. Zooming out the four children fill their
-// quadrants (a missing child leaves its quadrant as it is); otherwise the parent fills the whole square.
 bool drawPlaceholders(Screen& s, uint8_t z, uint32_t tx, uint32_t ty, int dx, int dy, om::map::ZoomDir dir) {
     om::map::Placeholder ph[om::map::kPlaceholderMax];
     const int n = (dir == om::map::ZoomDir::Out)
@@ -101,47 +99,33 @@ bool drawPlaceholders(Screen& s, uint8_t z, uint32_t tx, uint32_t ty, int dx, in
     return any;
 }
 
-// The zoom of the previous compose, so the page knows which stand-in to ask for. -1 = no previous draw.
 int g_prev_z = -1;
 
 // ---------------------------------------------------------------------------------- S515/EST-466: the nodes
-// A marker is a disc of about 8 px (radius 4) in the Nodes list's own type colour, over a disc one pixel larger in
-// the near-black of the page, so the dot reads on a pale road AND on dark forest without a blend. A favourite gets
-// a gold ring; the node the node menu centred on gets a bigger, thicker gold ring until the view moves.
-constexpr int kMarkerR       = 4;
-constexpr int kFavRingR      = 6;
+constexpr int kMarkerR        = 4;
+constexpr int kFavRingR       = 6;
 constexpr int kHighlightRingR = 10;
 constexpr int kHighlightRingW = 2;
 
-// The label plate's ink: the same near-black the void tiles use, so a name over a bright map reads as a plate and
-// not as another place name printed by the map itself.
 constexpr uint16_t kLabelPlate = kMapVoid;
-
-// How many labels may be on screen at once, and how many candidates are ranked for them. A bound, not a policy:
-// the greedy stops as soon as the plates start to collide, and 24 names already cover most of the map area.
-constexpr int kLabelCap = 32;
-
-// The rate limit on the one cost line. A pan repaints on every key press, so a line per compose would be a line
-// per 100 ms; once every 3 s is enough to read the cost without the log drowning in itself.
+constexpr int      kLabelCap   = 32;
 constexpr uint32_t kMarkerLogMs = 3000;
 
 om::map::LabelCandidate g_label_cand[kLabelCap];
 om::map::MapLabel       g_labels[kLabelCap];
 
-// The label width, from the face the plate is drawn with. Passed as a callback so the collision test is the same
-// function on the host (a fake font) and on the glass.
 int measureLabel(void* ctx, const char* utf8) {
     const Font* f = static_cast<const Font*>(ctx);
     return (f != nullptr && f->ready()) ? f->textWidth(utf8) : 0;
 }
 
-// Every positioned node in the view gets a marker (radio AND archive: one table), then the names that fit.
-// Called AFTER the tile loop, so a marker is drawn over a real tile, over a stand-in and over the void alike.
-void drawMapNodes(Screen& s, const MapView& v) {
+// Every positioned node in the view gets a marker, then the names that fit. `drawW` is the map's width with the
+// panel respected, so a marker can never be drawn under the panel.
+void drawMapNodes(Screen& s, const MapView& v, int drawW) {
     if (v.store == nullptr || v.store->c == nullptr) return;
 
-    const int64_t t0  = esp_timer_get_time();
-    const Font*   lf  = fontFor(Face::Hint);
+    const int64_t t0 = esp_timer_get_time();
+    const Font*   lf = fontFor(Face::Hint);
     int           markers = 0;
     int           labels  = 0;
 
@@ -149,12 +133,12 @@ void drawMapNodes(Screen& s, const MapView& v) {
         const mc::Contact& c = v.store->c[i];
         if (!om::map::positionDrawable(c.has_position, c.lat_e6, c.lon_e6)) continue;
         int x = 0, y = 0;
-        if (!om::map::projectForView(v.z, v.wx, v.wy, kMapAreaW, kMapAreaH, c.lat_e6, c.lon_e6, &x, &y)) continue;
+        if (!om::map::projectForView(v.z, v.wx, v.wy, drawW, kMapAreaH, c.lat_e6, c.lon_e6, &x, &y)) continue;
 
         ++markers;
         const int px = kMapAreaX + x;
         const int py = kMapAreaY + y;
-        s.disc(px, py, kMarkerR + 1, (uint16_t)kBg);   // the 1 px dark outline
+        s.disc(px, py, kMarkerR + 1, (uint16_t)kBg);
         s.disc(px, py, kMarkerR, nodeTypeColour(c.type));
         if (c.favourite) s.ring(px, py, kFavRingR, 1, kAcc);
         if (v.highlight_pub != nullptr && memcmp(c.pub, v.highlight_pub, 32) == 0)
@@ -162,9 +146,9 @@ void drawMapNodes(Screen& s, const MapView& v) {
     }
 
     if (v.z >= om::map::kLabelMinZoom) {
-        const int nc = om::map::collectLabelCandidates(*v.store, v.z, v.wx, v.wy, kMapAreaW, kMapAreaH, g_label_cand,
+        const int nc = om::map::collectLabelCandidates(*v.store, v.z, v.wx, v.wy, drawW, kMapAreaH, g_label_cand,
                                                        kLabelCap);
-        labels = om::map::placeLabels(*v.store, g_label_cand, nc, kMapAreaW, kMapAreaH, &measureLabel,
+        labels = om::map::placeLabels(*v.store, g_label_cand, nc, drawW, kMapAreaH, &measureLabel,
                                       const_cast<Font*>(lf), g_labels, kLabelCap);
         for (int i = 0; i < labels; ++i) {
             const om::map::LabelRect& b = g_labels[i].box;
@@ -175,9 +159,6 @@ void drawMapNodes(Screen& s, const MapView& v) {
     }
 
     const long us = (long)(esp_timer_get_time() - t0);
-
-    // ONE line per compose that drew markers, rate limited. `fresh` also logs the first draw after a view with no
-    // markers, so a pan onto a town says so at once instead of up to 3 s later.
     static uint32_t s_log_ms      = 0;
     static int      s_log_markers = 0;
     const uint32_t  now_ms        = (uint32_t)(esp_timer_get_time() / 1000);
@@ -193,11 +174,229 @@ void drawMapNodes(Screen& s, const MapView& v) {
     }
 }
 
-const char* attribution() {
-    // Required by the tile source's terms (kept on the card as attribution.txt too). Short on purpose: the panel
-    // is 800 px wide and this must stay readable, not complete.
-    return "Esri, HERE, Garmin, OSM";
+// ------------------------------------------------------------------ S524 r5: the traces, the pinned path, the panel
+uint16_t kindColour(uint8_t kind) {
+    switch (kind) {
+        case (uint8_t)mc::RxKind::Msg: return rgb565(0xb48cff);      // a channel text: violet
+        case (uint8_t)mc::RxKind::Dm: return rgb565(0xb48cff);       // a DM: the same violet
+        case (uint8_t)mc::RxKind::Advert: return kClient;            // an advert: blue
+        default: return kDimmer;                                     // everything else: grey
+    }
 }
+
+// The raw projection: unlike projectForView it does NOT cull, because a path segment has to be clipped at the
+// map edge, not dropped when one end is off-screen.
+bool projectRaw(const MapView& v, int32_t lat_e6, int32_t lon_e6, int* x, int* y) {
+    if (x == nullptr || y == nullptr) return false;
+    if (v.z < om::map::kMinZoom || v.z > om::map::kMaxZoom) return false;
+    if (!om::map::positionDrawable(true, lat_e6, lon_e6)) return false;
+    const int64_t px = om::map::worldPxXForLon((double)lon_e6 / 1000000.0, v.z);
+    const int64_t py = om::map::worldPxYForLat((double)lat_e6 / 1000000.0, v.z);
+    const int64_t sx = px - v.wx;
+    const int64_t sy = py - v.wy;
+    if (sx < INT_MIN || sx > INT_MAX || sy < INT_MIN || sy > INT_MAX) return false;
+    *x = (int)sx;
+    *y = (int)sy;
+    return true;
+}
+
+void drawSeg(Screen& s, int drawW, int x0, int y0, int x1, int y1, uint16_t col, bool bold) {
+    if (bold) {
+        // A 1 px halo above and below, then two colour rows: a pinned path reads over a bright road and a dark
+        // forest alike without a blending pass.
+        s.line(x0, y0 - 1, x1, y1 - 1, (uint16_t)kMapVoid, kMapAreaX, kMapAreaY, kMapAreaX + drawW,
+               kMapAreaY + kMapAreaH);
+        s.line(x0, y0 + 1, x1, y1 + 1, (uint16_t)kMapVoid, kMapAreaX, kMapAreaY, kMapAreaX + drawW,
+               kMapAreaY + kMapAreaH);
+        s.line(x0, y0, x1, y1, col, kMapAreaX, kMapAreaY, kMapAreaX + drawW, kMapAreaY + kMapAreaH);
+        s.line(x0, y0 + 1, x1, y1 + 1, col, kMapAreaX, kMapAreaY, kMapAreaX + drawW, kMapAreaY + kMapAreaH);
+    } else {
+        s.line(x0, y0, x1, y1, col, kMapAreaX, kMapAreaY, kMapAreaX + drawW, kMapAreaY + kMapAreaH);
+    }
+}
+
+void drawHopLabels(Screen& s, const MapView& v, const mc::RxPathResult& p, int drawW) {
+    if (p.count == 0) return;
+    for (int i = 0; i < (int)p.count; ++i) {
+        if (i != 0 && i != (int)p.count - 1) continue;   // only the two ends, as the ticket asks
+        if (p.hop[i].node < 0 || v.store == nullptr) continue;
+        const mc::Contact& c = v.store->c[p.hop[i].node];
+        int x = 0, y = 0;
+        if (!projectRaw(v, c.lat_e6, c.lon_e6, &x, &y)) continue;
+        const int px = kMapAreaX + x;
+        const int py = kMapAreaY + y;
+        if (px < kMapAreaX + 4 || px > kMapAreaX + drawW - 4 || py < kMapAreaY + 8 ||
+            py > kMapAreaY + kMapAreaH - 4)
+            continue;
+        char text[4 * om::map::kLabelMaxChars + 4];
+        om::map::mapLabelText(text, sizeof(text), p.hop[i].label);
+        const Font* f = fontFor(Face::Hint);
+        const int   tw = (f != nullptr && f->ready()) ? f->textWidth(text) : 30;
+        const int   ph = 15;
+        const int   plateW = tw + 8;
+        int         bx = px + om::map::kLabelGap;
+        if (bx + plateW > kMapAreaX + drawW) bx = px - om::map::kLabelGap - plateW;
+        if (bx < kMapAreaX) bx = kMapAreaX;
+        s.fillRect(bx, py - ph / 2, plateW, ph, kLabelPlate);
+        drawText(s, Face::Hint, bx + 4, textBaseline(s, Face::Hint, py - ph / 2, ph), text, kInk);
+    }
+}
+
+// Returns how many segments were drawn (0 = nothing drawable, so a trace is not counted).
+int drawPath(Screen& s, const MapView& v, const mc::RxPathResult& p, int sender_node, int drawW, bool bold,
+             bool dots, bool labels, uint16_t col) {
+    int hx[mc::kRxPathMaxHops], hy[mc::kRxPathMaxHops];
+    bool hok[mc::kRxPathMaxHops];
+    int sx = 0, sy = 0;
+    bool sok = false;
+    if (sender_node >= 0 && v.store != nullptr) {
+        const mc::Contact& c = v.store->c[sender_node];
+        sok = projectRaw(v, c.lat_e6, c.lon_e6, &sx, &sy);
+    }
+    for (int i = 0; i < (int)p.count; ++i) {
+        hok[i] = false;
+        if (p.hop[i].node < 0 || v.store == nullptr) continue;
+        const mc::Contact& c = v.store->c[p.hop[i].node];
+        hok[i] = projectRaw(v, c.lat_e6, c.lon_e6, &hx[i], &hy[i]);
+    }
+
+    // The colour belongs to the ROW's kind; every segment on this path uses it.
+    int segs = 0;
+    if (sok && p.count > 0 && hok[0]) {
+        drawSeg(s, drawW, sx, sy, hx[0], hy[0], col, bold);
+        ++segs;
+    }
+    for (int i = 0; i + 1 < (int)p.count; ++i) {
+        if (!hok[i] || !hok[i + 1]) continue;   // a gap: the line breaks, never bridges
+        drawSeg(s, drawW, hx[i], hy[i], hx[i + 1], hy[i + 1], col, bold);
+        ++segs;
+    }
+
+    if (dots) {
+        for (int i = 0; i < (int)p.count; ++i) {
+            if (!hok[i]) continue;
+            if (p.hop[i].ambiguous) {
+                s.ring(kMapAreaX + hx[i], kMapAreaY + hy[i], 3, 1, col);   // hollow: ambiguous
+            } else {
+                s.disc(kMapAreaX + hx[i], kMapAreaY + hy[i], 4, (uint16_t)kMapVoid);
+                s.disc(kMapAreaX + hx[i], kMapAreaY + hy[i], 3, col);
+            }
+        }
+    }
+    if (labels) drawHopLabels(s, v, p, drawW);
+    return segs;
+}
+
+// S524 r5: the T overlay. The newest kMapTraceCap rows of the CURRENT filter that have at least one drawable
+// segment, thin, static and unlabelled, so it cannot be mistaken for the pinned path.
+int drawTraceOverlay(Screen& s, const MapView& v, int drawW) {
+    if (v.rx == nullptr || v.store == nullptr) return 0;
+    const size_t count = mc::rxLogViewCount(*v.rx, v.show_all);
+    int drawn = 0;
+    for (size_t n = 0; n < count && drawn < kMapTraceCap; ++n) {
+        const int live = mc::rxLogViewIndex(*v.rx, v.show_all, n);
+        const mc::RxRow* r = mc::rxLogAt(*v.rx, (size_t)live);
+        if (r == nullptr || r->hops == 0) continue;
+        mc::RxPathResult p;
+        if (!mc::resolveRxPath(*v.store, r->path, r->hops, r->hash_size, &p)) continue;
+        if (p.placed < 2) continue;
+        // One pixel, no dots, no labels: a trace is a faint context line, never the selected path.
+        if (drawPath(s, v, p, -1, drawW, false, false, false, kindColour(r->kind)) > 0) ++drawn;
+    }
+    return drawn;
+}
+
+// The HEARD panel: header + 26 px rows. The list is the filtered view (newest first), the selection box is the
+// Nodes page's idiom (kSelBg + a 2 px kAcc ring), and the scroll is clamped here so a stale main.cpp value can
+// never show an empty window with rows in the ring.
+void drawPanel(Screen& s, const MapView& v, int drawW) {
+    const int x0 = kMapAreaX + drawW;
+    s.fillRect(x0, kMapAreaY, kMapPanelW, kMapAreaH, (uint16_t)kMapSide);
+    s.vline(x0, kMapAreaY, kMapAreaY + kMapAreaH, kLine);
+    s.fillRect(x0 + 1, kMapAreaY, kMapPanelW - 1, kHeardHeaderH, (uint16_t)kBar);
+    s.hline(x0 + 1, x0 + kMapPanelW, kMapAreaY + kHeardHeaderH - 1, kLine);
+
+    const size_t count = (v.rx != nullptr) ? mc::rxLogViewCount(*v.rx, v.show_all) : 0;
+
+    char head[32];
+    snprintf(head, sizeof(head), "HEARD %u%s", (unsigned)count, v.show_all ? " \xC2\xB7 all" : "");
+    drawText(s, Face::Hint, x0 + 8, textBaseline(s, Face::Hint, kMapAreaY, kHeardHeaderH), head, kInk);
+
+    if (count == 0) {
+        drawTextClipped(s, Face::Hint, x0 + 10, textBaseline(s, Face::Hint, kMapAreaY + kHeardHeaderH, 30),
+                        kMapPanelW - 20, "No traffic heard yet", kDimmer);
+        return;
+    }
+
+    const int sel = v.panel_sel < 0 ? 0 : (v.panel_sel >= (int)count ? (int)count - 1 : v.panel_sel);
+    int       scroll = v.panel_scroll < 0 ? 0 : v.panel_scroll;
+    const int max_scroll = (int)count > kHeardRows ? (int)count - kHeardRows : 0;
+    if (scroll > max_scroll) scroll = max_scroll;
+    if (sel < scroll) scroll = sel;
+    if (sel >= scroll + kHeardRows) scroll = sel - kHeardRows + 1;
+
+    for (int row = 0; row < kHeardRows; ++row) {
+        const int n = scroll + row;
+        if (n >= (int)count) break;
+        const int live = mc::rxLogViewIndex(*v.rx, v.show_all, (size_t)n);
+        const mc::RxRow* r = mc::rxLogAt(*v.rx, (size_t)live);
+        if (r == nullptr) continue;
+
+        const int ry = kMapAreaY + kHeardHeaderH + row * kHeardRowH;
+        if (n == sel) {
+            s.fillRect(x0 + 2, ry, kMapPanelW - 4, kHeardRowH - 2, (uint16_t)kSelBg);
+            s.frame(x0 + 2, ry, kMapPanelW - 4, kHeardRowH - 2, kTmRingW, kAcc);
+        }
+
+        char time[8];
+        if (r->local_ts != 0) om::time_source::hhmmOf(r->local_ts, time, sizeof(time));
+        else snprintf(time, sizeof(time), "--:--");
+        const int bl = textBaseline(s, Face::Hint, ry, kHeardRowH - 2);
+        drawText(s, Face::Hint, x0 + 7, bl, time, kDim);
+
+        // Right column, drawn right to left: ! then +n then the hop badge. This keeps the label's width honest.
+        int cursor = x0 + kMapPanelW - 6;
+
+        mc::RxPathResult p;
+        const bool resolved = (r->hops > 0 && v.store != nullptr &&
+                               mc::resolveRxPath(*v.store, r->path, r->hops, r->hash_size, &p));
+        const bool partial = (r->hops > 0) && (!resolved || p.partial);
+        if (partial) {
+            const int w = 6;
+            drawText(s, Face::Hint, cursor - w, bl, "!", kWarn);
+            cursor -= w + 2;
+        }
+        if (r->copies > 1) {
+            char extra[8];
+            snprintf(extra, sizeof(extra), "+%u", (unsigned)(r->copies - 1));
+            const Font* f = fontFor(Face::Hint);
+            const int   w = (f != nullptr && f->ready()) ? f->textWidth(extra) : 14;
+            drawText(s, Face::Hint, cursor - w, bl, extra, kAcc);
+            cursor -= w + 3;
+        }
+
+        char badge[16];
+        if (r->hops == 0) {
+            const bool flood = (r->route == (uint8_t)mc::RouteType::Flood ||
+                                r->route == (uint8_t)mc::RouteType::ScopedFlood);
+            snprintf(badge, sizeof(badge), "%s", flood ? "FL" : "DIR");
+        } else {
+            const int placed = resolved ? (int)p.placed : 0;
+            if (placed == (int)r->hops) snprintf(badge, sizeof(badge), "%uh", (unsigned)r->hops);
+            else snprintf(badge, sizeof(badge), "%d/%uh", placed, (unsigned)r->hops);
+        }
+        const Font* bf = fontFor(Face::Hint);
+        const int   bw = (bf != nullptr && bf->ready()) ? bf->textWidth(badge) : 24;
+        drawText(s, Face::Hint, cursor - bw, bl, badge, kindColour(r->kind));
+        cursor -= bw + 4;
+
+        const int label_x = x0 + 41;
+        const int label_w = cursor - label_x;
+        if (label_w > 4) drawTextClipped(s, Face::Hint, label_x, bl, label_w, r->label, kindColour(r->kind));
+    }
+}
+
+const char* attribution() { return "Esri, HERE, Garmin, OSM"; }
 
 }  // namespace
 
@@ -205,33 +404,32 @@ void drawMap(Screen& s, const MapView& v) {
     s.clear((uint16_t)kBg);
     drawStatusBar(s, v.clock, v.battery_pct, v.charging);
 
-    // S516/EST-482: the page-head band is GONE (Filip: it only said "Map" and "z16" and took 44 px). The
-    // canvas starts at the status bar's bottom; kMapAreaY/kMapAreaH in map_page.h are the one place that says so.
+    const int drawW = mapDrawW(v.panel_open);
+    s.fillRect(kMapAreaX, kMapAreaY, drawW, kMapAreaH, kMapVoid);
+    if (v.panel_open) {
+        // The panel's own background before the map, so a tile that reaches the boundary can never leak into it.
+        s.fillRect(kMapAreaX + drawW, kMapAreaY, kMapPanelW, kMapAreaH, (uint16_t)kMapSide);
+    }
 
-    // The map area, filled with the void colour first: a tile that is not decoded yet (or that the pack does not
-    // have) leaves a visible hole rather than yesterday's pixels or the previous page.
-    s.fillRect(kMapAreaX, kMapAreaY, kMapAreaW, kMapAreaH, kMapVoid);
+    int    drawn = 0, placeheld = 0, queued = 0;
+    int    vt_cols = 0, vt_rows = 0, vt_count = 0;
+    long   composed_us = 0;
+    int    traces_drawn = 0;
 
     if (v.problem != nullptr && v.problem[0] != '\0') {
         drawText(s, Face::Body, kTmPad + 4, kMapAreaY + 28, v.problem, kDim);
     } else {
-        const int64_t               t0 = esp_timer_get_time();
-        const om::map::ViewTiles    vt = om::map::viewTilesFor(v.z, v.wx, v.wy, kMapAreaW, kMapAreaH);
-        // Which way this compose is moving: the stand-in for a Pending tile is the parent when zooming IN and the
-        // children when zooming OUT. First draw and a pan use the parent (one source, cheaper).
+        const int64_t            t0 = esp_timer_get_time();
+        const om::map::ViewTiles vt = om::map::viewTilesFor(v.z, v.wx, v.wy, drawW, kMapAreaH);
+        vt_cols  = vt.cols;
+        vt_rows  = vt.rows;
+        vt_count = vt.count;
         const om::map::ZoomDir dir = (g_prev_z < 0 || v.z == g_prev_z)
                                          ? om::map::ZoomDir::Same
                                          : (v.z > g_prev_z ? om::map::ZoomDir::In : om::map::ZoomDir::Out);
         g_prev_z = v.z;
 
-        // Ask the worker for whatever this view is still missing, centre-out. Idempotent: on a compose where
-        // nothing is missing it queues nothing, so calling it on every repaint costs three small loops.
-        const int queued = om::maplink::showView((uint8_t)v.z, vt);
-
-        // Draw the tiles that ARE decoded. Decoding never happens on this task (S506): a zoom used to freeze the
-        // panel for 1.3 s because twelve tiles were decoded inside this loop.
-        int drawn = 0;
-        int placeheld = 0;
+        queued = om::maplink::showView((uint8_t)v.z, vt);
         for (int row = 0; row < vt.rows; row++) {
             for (int col = 0; col < vt.cols; col++) {
                 const uint32_t tx = vt.x0 + (uint32_t)col;
@@ -241,66 +439,82 @@ void drawMap(Screen& s, const MapView& v) {
                 if (om::maplink::drawTile((uint8_t)v.z, tx, ty, dx, dy, &blitCallback, &s)) {
                     ++drawn;
                 } else if (drawPlaceholders(s, (uint8_t)v.z, tx, ty, dx, dy, dir)) {
-                    // S514: the real tile is still Pending/Empty, so a scaled stand-in from the cache covers the
-                    // square instead of the void colour. Cache state is untouched; the next repaint after the tile
-                    // lands draws the real one over it.
                     ++placeheld;
                 }
             }
         }
+        if (queued < 0)
+            drawText(s, Face::Hint, kMapAreaX + kTmPad, kMapAreaY + 4, "view too large for the tile queue",
+                     kWhite);
 
-        const long composed_us = (long)(esp_timer_get_time() - t0);
-        // What the compose cost and what is still coming: a frozen screen used to hide these numbers, and a pan
-        // should read "all drawn, nothing queued" while a zoom fills in over a few frames.
-        ESP_LOGI("tm/map",
-                 "view z%d %dx%d tiles: %d drawn, %d stand-in, %d of %d visible, %d queued, composed in %ld ms",
-                 v.z, vt.cols, vt.rows, drawn, placeheld, drawn + placeheld, vt.count, queued, composed_us / 1000);
-        if (queued < 0) {
-            // The plan did not fit: say so on the page, because a silently clipped edge looks like a pack bug.
-            drawText(s, Face::Hint, kMapAreaX + kTmPad, kMapAreaY + 4, "view too large for the tile queue", kWhite);
-        }
-
-        // S515/EST-466: the nodes, over whatever the tiles left behind (a decoded tile, a stand-in, the void).
-        // S515 (Claude, review): under the store lock, like the Nodes page: the radio task inserts rows into this
-        // table (advertInArchive) at any time. Only the marker pass holds it (well under a millisecond measured),
-        // never the tile compose, so RX is not held up by a slow frame.
         {
             om::mc::StoreLock l;
-            drawMapNodes(s, v);
+            // S524 r5: traces are drawn AFTER the tiles and BEFORE the node markers, so a marker is never hidden.
+            if (v.traces) traces_drawn = drawTraceOverlay(s, v, drawW);
+
+            if (v.pin_fp != 0 && v.rx != nullptr && v.store != nullptr) {
+                size_t live = 0;
+                if (mc::rxLogFind(*v.rx, v.pin_fp, &live)) {
+                    const mc::RxRow* r = mc::rxLogAt(*v.rx, live);
+                    if (r != nullptr) {
+                        mc::RxPathResult p;
+                        if (mc::resolveRxPath(*v.store, r->path, r->hops, r->hash_size, &p)) {
+                            const int sender = mc::rxPathSenderNode(*v.store, r->label);
+                            (void)drawPath(s, v, p, sender, drawW, true, true, true, kindColour(r->kind));
+                        }
+                    }
+                }
+            }
+            drawMapNodes(s, v, drawW);
         }
 
-        // Crosshair at the centre of the view: where the app thinks "here" is. No GPS on this board yet, so it
-        // marks the view, and the position source is step 6b.
-        const int cx = kMapAreaX + kMapAreaW / 2;
+        const int cx = kMapAreaX + drawW / 2;
         const int cy = kMapAreaY + kMapAreaH / 2;
         s.fillRect(cx - 12, cy, 24, 1, kAcc);
         s.fillRect(cx, cy - 12, 1, 24, kAcc);
         s.frame(cx - 3, cy - 3, 6, 6, 1, kAcc);
+        composed_us = (long)(esp_timer_get_time() - t0);
     }
 
-    // S516/EST-482: the zoom level, on a small house plate in the map's TOP-RIGHT corner. It is drawn AFTER
-    // the tiles and the node layer, so a name plate that happens to land there cannot hide it; the only other
-    // overlays are the centre crosshair (middle) and the attribution (bottom right), so there is no collision.
+    // The panel is composed in the same measured frame; the log line below is the page's existing cost line.
+    if (v.panel_open) {
+        om::mc::StoreLock l;
+        drawPanel(s, v, drawW);
+    }
+
     {
-        char       ztext[8];
+        char ztext[8];
         snprintf(ztext, sizeof(ztext), "z%d", v.z);
-        const Font* zf    = fontFor(Face::Hint);
-        const int   ztw   = (zf != nullptr && zf->ready()) ? zf->textWidth(ztext) : 18;
-        const int   zpw   = ztw + 16;
-        const int   zph   = 20;
-        const int   zx    = kMapAreaX + kMapAreaW - 8 - zpw;
-        const int   zy    = kMapAreaY + 8;
+        const Font* zf  = fontFor(Face::Hint);
+        const int   ztw = (zf != nullptr && zf->ready()) ? zf->textWidth(ztext) : 18;
+        const int   zpw = ztw + 16;
+        const int   zph = 20;
+        const int   zx  = kMapAreaX + drawW - 8 - zpw;
+        const int   zy  = kMapAreaY + 8;
         drawRoundedRect(s, zx, zy, zpw, zph, 4, kPanel2);
         s.frame(zx, zy, zpw, zph, 1, kLine);
         drawTextCentred(s, Face::Hint, zx + zpw / 2, textBaseline(s, Face::Hint, zy, zph), ztext, kInk);
     }
 
-    // Attribution, bottom right of the map area: the source's terms require it to be visible.
-    drawTextRight(s, Face::Hint, kMapAreaX + kMapAreaW - 6, kMapAreaY + kMapAreaH - 6, attribution(), kWhite);
+    drawTextRight(s, Face::Hint, kMapAreaX + drawW - 6, kMapAreaY + kMapAreaH - 6, attribution(), kWhite);
 
-    // S516/EST-482: the page keys live on the Launcher only, so this bar is the three map keys alone.
-    static const HintItem hints[] = {{"dpad", "pan"}, {"+/-", "zoom"}, {"esc", "back"}};
-    drawHintBar(s, tm::Page::Map, hints, 3);
+    if (composed_us > 0) {
+        ESP_LOGI("tm/map",
+                 "view z%d %dx%d tiles: %d drawn, %d of %d visible, %d queued, traces %d, panel %d, composed in "
+                 "%ld ms",
+                 v.z, vt_cols, vt_rows, drawn, drawn + placeheld, vt_count, queued, traces_drawn,
+                 (v.panel_open && v.rx != nullptr) ? (int)mc::rxLogViewCount(*v.rx, v.show_all) : 0,
+                 composed_us / 1000);
+    }
+
+    if (v.panel_open) {
+        static const HintItem hints[] = {{"up/dn", "pick"}, {"Enter", "path"}, {"a", "all"},
+                                         {"d", "close"}, {"esc", "back"}};
+        drawHintBar(s, tm::Page::Map, hints, 5);
+    } else {
+        static const HintItem hints[] = {{"dpad", "pan"}, {"+/-", "zoom"}, {"t", "traces"}, {"d", "heard"}};
+        drawHintBar(s, tm::Page::Map, hints, 4);
+    }
 }
 
 }  // namespace ui

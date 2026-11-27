@@ -124,13 +124,18 @@ void nodeTableFree(void* p) {
 
 // Runs before the first ContactStore is constructed (the installer at the bottom of this block, above g_contacts).
 struct NodeTableInstaller {
-    NodeTableInstaller() { setContactAlloc(&nodeTableAlloc, &nodeTableFree); }
+    NodeTableInstaller() {
+        setContactAlloc(&nodeTableAlloc, &nodeTableFree);
+        // S524 r5: the HEARD ring uses the SAME PSRAM pair, never a static array in internal RAM.
+        setRxLogAlloc(&nodeTableAlloc, &nodeTableFree);
+    }
 } g_nodeTableInstaller;
 
 ContactStore    g_contacts;
 MessageRing     g_messages;
 ReadState       g_read;
 DmRing          g_dms;   // S513/EST-434: direct-message threads (RAM, item 3); SD history is item 4
+RxLog           g_rx;    // S524 r5: the last 200 decoded transmissions (PSRAM, see setRxLogAlloc above)
 SemaphoreHandle_t g_store_mutex = nullptr;
 
 // S513/EST-437: the contact table survives a restart as ONE versioned blob in NVS ("mcct"/"tbl"). The radio task
@@ -1589,6 +1594,9 @@ uint32_t outgoingFingerprint(const uint8_t* frame, size_t len) {
 void noteDroppedCopy(uint32_t fp, bool ours) {
     if (fp == 0) return;
     StoreLock l;
+    // S524 r5: a peer's duplicate is the SAME RX row heard again. Our own echo is not a row at all, so it is
+    // deliberately not touched here.
+    if (!ours) rxLogNoteCopy(g_rx, fp);
     for (size_t i = 0; i < g_messages.count; ++i) {
         Message* m = messagesAt(g_messages, i);
         if (m == nullptr || m->frame_fp != fp || m->outgoing != ours) continue;
@@ -1609,11 +1617,40 @@ int8_t signalForLine(int signal_dbm) {
     return (signal_dbm >= -128 && signal_dbm <= 127) ? (int8_t)signal_dbm : 0;
 }
 
+// S524 r5: ONE row per decoded, non-duplicate frame, before any branch decides what it is. The kind and the
+// sender label are filled by the branch that decodes the payload (rxLogAnnotate), so a control/ack/path frame
+// keeps the honest "Other" and an empty label instead of a guess.
+void pushRxRow(const meshcore::View& v, int snr_db, int signal_dbm) {
+    RxRow r;
+    r.local_ts   = (uint32_t)om::time_source::epochNow();
+    r.fp         = meshcore::frameFingerprint(v);
+    r.type       = v.type();
+    r.route      = (uint8_t)routeOfView(v);
+    r.hops       = v.hash_count;
+    r.hash_size  = (v.hash_count > 0) ? v.hash_size : 0;
+    r.signal_dbm = signalForLine(signal_dbm);
+    r.snr_x10    = (int16_t)(snr_db * 10);
+    r.copies     = 1;
+    r.kind       = (uint8_t)RxKind::Other;
+    const size_t bytes = (size_t)v.hash_count * (size_t)v.hash_size;
+    if (v.hash_count > 0 && v.path != nullptr && v.hash_size >= 1 && v.hash_size <= 3 && bytes <= kRxRowPath) {
+        memcpy(r.path, v.path, bytes);
+        r.path_bytes = (uint8_t)bytes;
+    }
+    rxLogPush(g_rx, r, r.local_ts);
+}
+
 void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int signal_dbm) {
     meshcore::View v;
     if (!meshcore::decode(buf, len, &v)) {
         ESP_LOGW(TAG, "rx %u B: not a MeshCore frame", (unsigned)len);
         return;
+    }
+    // S524 r5: every decoded frame gets a HEARD row, unless the seen ring says it is our own echo. The branch
+    // below names it when it can (channel sender / DM peer / advert signer); nothing here invents a label.
+    {
+        StoreLock l;
+        pushRxRow(v, snr_db, signal_dbm);
     }
     // S513/EST-441: ONE check for every type, before any of them is acted on. A frame whose payload we have
     // already seen is either our OWN transmission heard back (registered by markOwnFrame before it went out) or a
@@ -1826,6 +1863,7 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
 
         {
             StoreLock l;
+            rxLogAnnotate(g_rx, meshcore::frameFingerprint(v), (uint8_t)RxKind::Dm, peer_name);
             DmMessage m;
             memcpy(m.peer_pub, peer_pub, sizeof(m.peer_pub));
             snprintf(m.peer_name, sizeof(m.peer_name), "%s", peer_name);
@@ -1931,6 +1969,10 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
             return;
         }
         if (g_has_id && memcmp(pub, g_id.pub, sizeof(pub)) == 0) {
+            // S524 r5: our own advert is not a heard transmission. The row was pushed before decode proved the
+            // signer; remove it now instead of showing our own voice in the HEARD list.
+            StoreLock l;
+            rxLogRemove(g_rx, meshcore::frameFingerprint(v));
             ESP_LOGI(TAG, "ADVERT: our own advert came back");
             return;
         }
@@ -1944,6 +1986,7 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
         om::time_source::noteAdvert(ts, pub, sizeof(pub));
         {
             StoreLock l;
+            rxLogAnnotate(g_rx, meshcore::frameFingerprint(v), (uint8_t)RxKind::Advert, name);
             rebindRestoredDmPeer(pub, name);
             // S513/EST-437: remember the row BEFORE the upsert so "new" means "was not in the table", not
             // "the name changed". A restored contact (NVS or a DM thread from the card) is known, so its advert
@@ -2021,6 +2064,7 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
     om::time_source::noteText(ts);
     {
         StoreLock l;
+        rxLogAnnotate(g_rx, meshcore::frameFingerprint(v), (uint8_t)RxKind::Msg, sender);
         Message m;
         m.channel   = (uint8_t)idx;
         m.outgoing  = false;
@@ -2719,6 +2763,9 @@ ContactStore& contacts() { return g_contacts; }
 MessageRing&  messages() { return g_messages; }
 ReadState&    readState() { return g_read; }
 DmRing&       dmThreads() { return g_dms; }
+// S524 r5: the HEARD ring, written by the radio task and read by the Map page under the same StoreLock.
+RxLog&        rxLog() { return g_rx; }
+uint32_t      rxLogRevision() { return g_rx.rev; }
 
 StoreLock::StoreLock() {
     if (g_store_mutex != nullptr) xSemaphoreTakeRecursive(g_store_mutex, portMAX_DELAY);

@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT
+// S524 round 5: the HEARD ring — the last 200 transmissions the radio decoded, for the Map page's panel.
+//
+// What this is, in OverMesh's shape: OM's passive layer is "every packet the radio demodulated", with a
+// 200-entry in-memory cap and a 24 h age rule. A row is a COPY of the facts the RX path already has (the frame's
+// path hashes, kind, signal); it owns no pointers and is never a second source of truth for a message.
+//
+// Where it lives: the ring is allocated through the same hook as the contact table and the message pools
+// (PSRAM on the device, malloc on the host), never a static array in internal RAM. main/mc_link.cpp installs
+// the hook before its global is built.
+//
+// The rules that matter and are host-tested:
+//   · a duplicate (same frame fingerprint) bumps `copies` on the row it already has — it never adds a second row;
+//   · our own echo is not a row at all (the CALLER decides that: the seen ring knows which frame was ours);
+//   · a row older than 24 h is dropped when a new one is pushed;
+//   · the filtered view is newest first, and the default view is messages + DMs + adverts only.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace om {
+namespace mc {
+
+constexpr size_t   kRxLogCap    = 200;              // OM's own in-memory limit
+constexpr size_t   kRxRowPath   = 64;               // MeshCore's kMaxPath
+constexpr size_t   kRxLabelBytes = 20;              // the row's own label field
+constexpr uint32_t kRxMaxAgeS   = 24u * 3600u;      // the passive store's 24 h rule
+
+// The row's coarse kind. The panel colours by this, not by the 11 payload types: 11 colours on 200 px is noise.
+enum class RxKind : uint8_t { Other = 0, Msg = 1, Dm = 2, Advert = 3 };
+
+inline bool rxKindIsMessage(uint8_t kind) {
+    return kind == (uint8_t)RxKind::Msg || kind == (uint8_t)RxKind::Dm || kind == (uint8_t)RxKind::Advert;
+}
+
+struct RxRow {
+    uint32_t local_ts = 0;          // OUR clock when heard (ordering + the panel's HH:MM)
+    uint32_t fp = 0;                // frameFingerprint: the duplicate key
+    uint8_t  type = 0;              // meshcore payload type
+    uint8_t  route = 0;             // mc::RouteType as a byte
+    uint8_t  hops = 0;              // hash_count (0 = direct)
+    uint8_t  hash_size = 0;         // 1..3, 0 = unknown
+    uint8_t  path_bytes = 0;        // <= kRxRowPath
+    uint8_t  path[kRxRowPath] = {0};// as received, last hash nearest us
+    int8_t   signal_dbm = 0;        // S524 signal, 0 = unknown
+    int16_t  snr_x10 = 0;
+    uint8_t  copies = 1;            // total copies heard, 1 = the row itself only
+    uint8_t  kind = (uint8_t)RxKind::Other;
+    char     label[kRxLabelBytes] = {0};
+};
+
+using RxMemAlloc = void* (*)(size_t bytes);
+using RxMemFree  = void (*)(void* p);
+// Device: main/mc_link.cpp points this at the SAME PSRAM pair as setContactAlloc. Host: the default malloc.
+void setRxLogAlloc(RxMemAlloc alloc_fn, RxMemFree free_fn);
+
+// An allocated ring, oldest first (logical index 0 is the oldest retained row). Never copied: the device has
+// exactly one, and a copy would share the allocation.
+struct RxLog {
+    RxRow*  rows  = nullptr;
+    size_t  cap   = 0;          // slots `rows` can hold; 0 = allocation failed
+    size_t  count = 0;          // live rows, oldest first
+    size_t  head  = 0;          // physical slot of logical row 0
+    uint32_t rev  = 0;          // bumped on every visible change, so the main task can repaint
+
+    RxLog();
+    ~RxLog();
+    RxLog(const RxLog&)            = delete;
+    RxLog& operator=(const RxLog&) = delete;
+};
+
+// Push one decoded, non-duplicate frame. A duplicate fingerprint bumps `copies` and keeps the row (returns
+// false). Expired rows (older than kRxMaxAgeS) are dropped first. Returns true when a row was added.
+bool rxLogPush(RxLog& l, const RxRow& row, uint32_t now);
+
+// A dropped duplicate: find by fingerprint and bump copies (cap 255). False when the row is gone.
+bool rxLogNoteCopy(RxLog& l, uint32_t fp);
+
+// The branch that decoded the payload names it: kind + sender label. False when the row is gone.
+bool rxLogAnnotate(RxLog& l, uint32_t fp, uint8_t kind, const char* label);
+
+// Our own advert came back (detected AFTER decode by the pub-key compare): the row pushed at the top must go.
+bool rxLogRemove(RxLog& l, uint32_t fp);
+
+// Logical access (0 = oldest retained).
+const RxRow* rxLogAt(const RxLog& l, size_t i);
+RxRow*       rxLogAt(RxLog& l, size_t i);
+
+// Find a row by fingerprint; true and its logical index when found.
+bool rxLogFind(const RxLog& l, uint32_t fp, size_t* out_index);
+
+// The filtered view: messages + DMs + adverts by default, every kind when `all`. Newest first. These three are
+// the whole panel's read API — the page never walks the ring's physical slots.
+size_t rxLogViewCount(const RxLog& l, bool all);
+int    rxLogViewIndex(const RxLog& l, bool all, size_t n);   // logical index of the nth match, -1 = none
+
+size_t rxLogBytes();
+
+}  // namespace mc
+}  // namespace om

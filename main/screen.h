@@ -37,6 +37,10 @@ class Screen {
     void ring(int cx, int cy, int r, int thickness, uint16_t c);
     // Polygon outline (closed), 1-2 px: used for the triangle/diamond key sigils.
     void polyline(const int* xs, const int* ys, int n, int thickness, uint16_t c);
+    // S524 r5: one clipped Bresenham segment. The 8-argument form clips to the MAP rect, so a path whose hop
+    // lands off-screen is cut at the edge instead of leaking into the panel or the status bar.
+    void line(int x0, int y0, int x1, int y1, uint16_t c);
+    void line(int x0, int y0, int x1, int y1, uint16_t c, int cx0, int cy0, int cx1, int cy1);
     // Alpha-blit a solid colour with an 8-bit coverage mask (w*h), for sigils and rounded plates.
     void maskBlend(int x, int y, int w, int h, const uint8_t* coverage, uint16_t c);
 
