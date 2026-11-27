@@ -23,6 +23,16 @@ void appendSep(char* out, size_t cap, size_t* n) {
 
 }  // namespace
 
+int signalDbmFromRaw(uint8_t rssi_raw, int8_t snr_raw, uint8_t signal_raw) {
+    // The misread on this device (docs/DEVICE.md § 5b addendum): both documented fields are zero and the SNR
+    // byte carries the packet's SIGNAL RSSI in whole dBm.
+    const int snr = (int)snr_raw;
+    if (rssi_raw == 0 && signal_raw == 0 && snr >= -130 && snr <= -20) return snr;
+    // A future, fixed radio firmware fills the documented signal field: -raw/2 dBm.
+    if (signal_raw != 0) return -(int)signal_raw / 2;
+    return 0;   // unknown: never invented
+}
+
 bool pathHopLabel(const ContactStore& s, const uint8_t* hash, uint8_t len, char* out, size_t cap) {
     if (out == nullptr || cap == 0) return false;
     out[0] = '\0';
@@ -72,11 +82,12 @@ void chatMetaText(const MsgMeta& m, char* out, size_t cap) {
                 }
             }
         }
-        if (m.bytes > 0) {
+        // S524: the signal replaces the frame size. 0 = unknown and contributes nothing.
+        if (m.signal_dbm != 0) {
             appendSep(out, cap, &n);
-            char b[24];
-            snprintf(b, sizeof(b), "%u B", (unsigned)m.bytes);
-            appendStr(out, cap, &n, b);
+            char s[24];
+            snprintf(s, sizeof(s), "%d dBm", (int)m.signal_dbm);
+            appendStr(out, cap, &n, s);
         }
         // `copies` counts the EXTRA copies (the seen ring's drops), so the times heard is copies + 1. Shown from
         // two: one is just "the line that arrived". (S515, Claude review: it printed copies, one too low.)
@@ -89,12 +100,7 @@ void chatMetaText(const MsgMeta& m, char* out, size_t cap) {
         return;
     }
 
-    // Our own line: the delivery word already follows the time, so only bytes and echoes live here.
-    if (m.bytes > 0) {
-        char b[24];
-        snprintf(b, sizeof(b), "%u B", (unsigned)m.bytes);
-        appendStr(out, cap, &n, b);
-    }
+    // Our own line: the delivery word already follows the time, so only echoes live here. S524: no bytes.
     // Our own frame heard back: each echo is a repeat, so ONE echo is already "repeated 1×" (S515, Claude review:
     // it needed two, so a message the mesh repeated once showed nothing).
     if (m.copies >= 1) {

@@ -109,6 +109,10 @@ bool dmPendingRearm(DmPendingTable& t, uint32_t msg_id, const uint8_t ack[4], ui
 // The frame never reached the radio (the send queue was full), so no ACK can arrive for it: forget the entry.
 bool dmPendingDrop(DmPendingTable& t, uint32_t msg_id);
 
+// S524: is a DM to this peer still waiting for its ACK or a retry? Deleting the conversation must refuse while
+// the answer is still owed.
+bool dmPendingForPeer(const DmPendingTable& t, const uint8_t peer_pub[kPubKeyBytes]);
+
 // The retry could not be QUEUED (the radio queue is full): wait a little and try the SAME attempt again, without
 // spending it. Only the deadline moves — the attempt counter is what dmPendingTimeout() advances.
 bool dmPendingDelay(DmPendingTable& t, uint32_t msg_id, uint32_t extra_ms, uint32_t now_ms);

@@ -377,14 +377,15 @@ void radioTask(void*) {
     uint8_t buf[256];
     int64_t next_batt = esp_timer_get_time() + 10 * 1000 * 1000;
     for (;;) {
-        int rssi = -127;
-        int snr  = 0;
+        int rssi   = -127;
+        int snr    = 0;
+        int signal = 0;   // S524: the packet's SIGNAL RSSI in dBm, 0 = unknown
         // The radio is the mesh's now: nothing is transmitted on a timer any more. Step 3a's 11-byte beacon
         // was proof that the chip could send, but no peer can decode it (it is not a MeshCore packet), so a
         // periodic beacon would just be noise on the channel. Sending happens on request (sendText).
         om::mc::serviceRequests();   // the radio task is the only writer: build, sign, transmit here
-        const int n = om::radio::poll(buf, sizeof(buf), &rssi, &snr, 250);
-        if (n > 0) om::mc::onPacket(buf, (size_t)n, rssi, snr);
+        const int n = om::radio::poll(buf, sizeof(buf), &rssi, &snr, 250, &signal);
+        if (n > 0) om::mc::onPacket(buf, (size_t)n, rssi, snr, signal);
         if (esp_timer_get_time() >= next_batt) {
             next_batt = esp_timer_get_time() + 10 * 1000 * 1000;
             batteryPoll();   // the status bar's millivolts; no transmission involved
@@ -976,7 +977,8 @@ enum class ChatSub : uint8_t { None = 0, Channel, Scope, AddKey, KeyShown };
 enum class ChatField : uint8_t { None = 0, Tag, KeyName, KeyB64, ScopeRegion, Rename };
 enum class ConfirmTarget : uint8_t { Name = 0, RemoveChannel, ShowKey, RemoveContact, ClearContacts, ForgetRptr,
                                      DeleteEverywhere, ClearRadio, RemoveFromRadio,
-                                     RptrSetting };   // EST-470: one sheet for every safe setting
+                                     RptrSetting,     // EST-470: one sheet for every safe setting
+                                     DeleteDmConversation };   // S524: the Chat list's Backspace
 
 // S514/EST-453: the RPTR page's UI state. The link owns the found list, the login machine and the status;
 // these are only where the cursor and the typed password are.
@@ -1386,7 +1388,7 @@ void batteryStrings(char* out, size_t n, bool* charging) {
 
 // S515/EST-462: one message's time-row facts, from whichever ring it lives in. The last path hash is the hop
 // nearest us (a repeater appends itself on the way here), and core/chat_meta resolves it to a name only when
-// exactly one contact matches — otherwise the hash itself. A message restored from the L2 record has no bytes,
+// exactly one contact matches — otherwise the hash itself. A message restored from the L2 record has no signal,
 // route or copy count, and core/mc_history already left `hops_known` false for a pre-v58 fake record.
 template <typename M>
 om::mc::MsgMeta chatMetaFor(const M& m) {
@@ -1394,7 +1396,7 @@ om::mc::MsgMeta chatMetaFor(const M& m) {
     mm.outgoing   = m.outgoing;
     mm.hops_known = m.hops_known;
     mm.hops       = m.hops;
-    mm.bytes      = m.frame_len;
+    mm.signal_dbm = m.signal_dbm;   // S524: replaces the frame size on the time row
     mm.copies     = m.copies;
     if (!m.outgoing && m.hops_known && m.hops > 0 && m.hash_size >= 1 && m.hash_size <= 3 &&
         m.path_bytes >= m.hash_size) {
@@ -1422,6 +1424,7 @@ struct ChatSelMsg {
     uint8_t  path_bytes = 0;
     uint8_t  path[meshcore::kMaxPath] = {0};
     uint16_t frame_len  = 0;
+    int8_t   signal_dbm = 0;   // S524: the packet's SIGNAL RSSI in dBm, 0 = unknown
     uint16_t copies     = 0;
 };
 
@@ -1439,6 +1442,7 @@ void chatSelCopy(const M& m, ChatSelMsg* out) {
     out->hash_size  = m.hash_size;
     out->path_bytes = m.path_bytes;
     out->frame_len  = m.frame_len;
+    out->signal_dbm = m.signal_dbm;
     out->copies     = m.copies;
     if (m.path_bytes > 0 && m.path_bytes <= sizeof(out->path)) memcpy(out->path, m.path, m.path_bytes);
 }
@@ -2674,6 +2678,7 @@ extern "C" void app_main(void) {
         in.hash_size  = m.hash_size;
         in.path_bytes = m.path_bytes;
         in.frame_len  = m.frame_len;
+        in.signal_dbm = m.signal_dbm;
         in.copies     = m.copies;
         if (m.path_bytes > 0 && m.path_bytes <= sizeof(in.path)) memcpy(in.path, m.path, m.path_bytes);
         om::ui::chatInfoHead(in, title, title_cap, sub, sub_cap);
@@ -2983,6 +2988,17 @@ extern "C" void app_main(void) {
                 }
             }
             om::ui::drawChat(g_screen, cv);
+            // S524: the DM delete question is the app's shared confirm sheet, drawn over the Chat list.
+            if (settings_frame.confirmOpen() && g_confirm_target == ConfirmTarget::DeleteDmConversation) {
+                om::ui::SettingsView sv;
+                sv.confirm        = true;
+                sv.confirm_title  = g_confirm_title;
+                sv.confirm_text   = g_confirm_text;
+                sv.confirm_apply  = g_confirm_apply;
+                sv.confirm_danger = g_confirm_danger;
+                sv.confirm_cancel = settings_frame.confirm_cancel;
+                om::ui::drawConfirmSheet(g_screen, sv);
+            }
             // S516 (Claude): the main stack's headroom, once, after the first full Chat draw (the page that overflowed).
             static bool s_chat_stack_logged = false;
             if (!s_chat_stack_logged) {
@@ -3681,6 +3697,71 @@ extern "C" void app_main(void) {
                     }
                     dirty = true;
                 } else if (page_now == tm::Page::Chat) {
+                    // S524: the DM-delete confirm owns every key while it is up. It opens on Cancel, Left/Right
+                    // move to Delete, Enter chooses, Esc cancels — the app's one sheet.
+                    if (settings_frame.confirmOpen() && g_confirm_target == ConfirmTarget::DeleteDmConversation) {
+                        handled = true;
+                        dirty   = true;
+                        const tm::SetKey sk = (k == tm::Key::Enter) ? tm::SetKey::Enter
+                                               : (k == tm::Key::Esc) ? tm::SetKey::Esc
+                                               : (k == tm::Key::Left) ? tm::SetKey::Left
+                                               : (k == tm::Key::Right) ? tm::SetKey::Right
+                                                                       : tm::SetKey::None;
+                        const tm::SettingsKeyResult r = tm::settingsKey(settings_frame, sk, nullptr, 0);
+                        if (r.event == tm::SettingsEvent::ConfirmApplied) {
+                            if (om::mc::dmSendingTo(g_confirm_pub)) {
+                                // One of OUR DMs to this peer is still waiting for its ACK / a retry: the
+                                // conversation must stay, because the next retry would recreate it.
+                                chat_notice          = "Still sending, try again in a moment";
+                                chat_notice_until_us = esp_timer_get_time() + 3 * 1000 * 1000;
+                                om::ui::noticeSet("Still sending, try again in a moment", 3000);
+                                ESP_LOGI(TAG, "chat: DM delete refused, a message to that peer is still sending");
+                            } else {
+                                size_t removed = 0;
+                                {
+                                    om::mc::StoreLock l;   // the same lock the radio task's DM writes use
+                                    removed = om::mc::dmDeletePeer(om::mc::dmThreads(), om::mc::contacts(),
+                                                                   g_confirm_pub);
+                                }
+                                const bool file_gone = om::sdhistory::deleteDmThread(g_confirm_pub);
+                                ESP_LOGI(TAG, "chat: DM conversation deleted (%u message(s), file %s)",
+                                         (unsigned)removed, file_gone ? "deleted" : "NOT deleted");
+                                chat_dm_focus = 0;   // the thread is gone; the list re-clamps on the next draw
+                            }
+                        }
+                    } else if (k == tm::Key::Backspace) {
+                        // S524: Backspace on a DM card asks before deleting the WHOLE conversation. On a channel
+                        // card it does nothing. The keyboard event is the one used (mapKey ignores the duplicated
+                        // navigation event), so one press opens exactly one sheet.
+                        handled = true;
+                        if (chat_col == om::mc::kColDms && chat_dm_count > 0) {
+                            om::mc::DmSummary sums[om::ui::kChatRows];
+                            size_t            dn = 0;
+                            {
+                                om::mc::StoreLock l;
+                                dn = om::mc::dmThreadSummaries(om::mc::dmThreads(), om::mc::contacts(), sums,
+                                                               om::ui::kChatRows);
+                            }
+                            if (chat_dm_focus >= 0 && (size_t)chat_dm_focus < dn) {
+                                const om::mc::DmSummary& sum = sums[chat_dm_focus];
+                                memcpy(g_confirm_pub, sum.pub, sizeof(g_confirm_pub));
+                                char name[48] = "";
+                                snprintf(name, sizeof(name), "%s",
+                                         sum.name != nullptr && sum.name[0] != '\0' ? sum.name : "");
+                                if (name[0] == '\0')
+                                    snprintf(name, sizeof(name), "%02x%02x%02x%02x", sum.pub[0], sum.pub[1],
+                                             sum.pub[2], sum.pub[3]);
+                                g_confirm_target = ConfirmTarget::DeleteDmConversation;
+                                snprintf(g_confirm_title, sizeof(g_confirm_title), "Delete conversation?");
+                                snprintf(g_confirm_text, sizeof(g_confirm_text),
+                                         "%s: all messages, also on the SD card.", name);
+                                snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Delete");
+                                g_confirm_danger = true;
+                                settings_frame.beginConfirm(chat_dm_focus);   // Cancel focused first
+                                dirty = true;
+                            }
+                        }
+                    } else {
                     // S513/EST-430: Up/Down move inside a column, Left/Right switch column (landing on the nearest
                     // row, clamped to that column's last card), and an empty column cannot take focus. All of that
                     // is core/chat_cards::cardMoveFocus — this only hands it the counts.
@@ -3738,6 +3819,7 @@ extern "C" void app_main(void) {
                         handled = true;
                         dirty   = true;
                     }
+                    }   // S524: the else that holds the list's normal keys
                 } else if (page_now == tm::Page::Rptr) {
                     // S514/EST-453: RPTR part 1. The page has three levels (list -> login -> status); the link owns
                     // the radio and NVS, this branch only feeds it keys and moves the cursor.

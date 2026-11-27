@@ -283,6 +283,7 @@ void test_info_incoming_channel() {
     in.path[2]    = 0x01;   // hop 2: nobody we know, so its hash
     in.path[3]    = 0x02;
     in.frame_len  = 87;
+    in.signal_dbm = -98;   // S524
     in.copies     = 2;
 
     char title[40], sub[48];
@@ -292,7 +293,7 @@ void test_info_incoming_channel() {
 
     om::ui::InfoRow rows[om::ui::kMaxInfoRows];
     const int n = om::ui::chatInfoRows(in, s, rows, om::ui::kMaxInfoRows);
-    CHECK_EQ(n, 8);   // sent, received, route, hops, 2 hops, bytes, heard (chat + sender are the head)
+    CHECK_EQ(n, 9);   // sent, received, route, hops, 2 hops, bytes, signal, heard
     CHECK_STR(rows[0].label, "Sent");
     CHECK_STR(rows[0].value, "09:12");
     CHECK_STR(rows[1].label, "Received");
@@ -307,8 +308,10 @@ void test_info_incoming_channel() {
     CHECK_STR(rows[5].value, "0102");                // nobody matches: the hash alone
     CHECK_STR(rows[6].label, "Bytes");
     CHECK_STR(rows[6].value, "87 B");
-    CHECK_STR(rows[7].label, "Heard");
-    CHECK_STR(rows[7].value, "3\xC3\x97");   // S515 (Claude): copies 2 = two EXTRA copies = heard 3x
+    CHECK_STR(rows[7].label, "Signal");
+    CHECK_STR(rows[7].value, "-98 dBm");
+    CHECK_STR(rows[8].label, "Heard");
+    CHECK_STR(rows[8].value, "3\xC3\x97");   // S515 (Claude): copies 2 = two EXTRA copies = heard 3x
 }
 
 void test_info_route_words() {
@@ -333,6 +336,8 @@ void test_info_route_words() {
     n           = om::ui::chatInfoRows(in, s, rows, om::ui::kMaxInfoRows);
     CHECK(n >= 4);
     CHECK_STR(rows[2].value, "direct");
+    CHECK_STR(rows[n - 2].label, "Signal");
+    CHECK_STR(rows[n - 2].value, "unknown");   // S524: no signal in this test message
     CHECK_STR(rows[n - 1].label, "Repeated");
     CHECK_STR(rows[n - 1].value, "0\xC3\x97");
 }
@@ -351,7 +356,7 @@ void test_info_restored_says_not_kept() {
 
     om::ui::InfoRow rows[om::ui::kMaxInfoRows];
     const int      n = om::ui::chatInfoRows(in, s, rows, om::ui::kMaxInfoRows);
-    CHECK_EQ(n, 6);   // sent, received, route, hops, bytes, heard
+    CHECK_EQ(n, 7);   // sent, received, route, hops, bytes, signal, heard
     CHECK_STR(rows[0].value, "08:40");
     CHECK_STR(rows[1].label, "Received");
     CHECK_STR(rows[1].value, "not kept after a restart");
@@ -359,13 +364,15 @@ void test_info_restored_says_not_kept() {
     CHECK_STR(rows[3].value, "not kept after a restart");   // hops
     CHECK_STR(rows[4].label, "Bytes");
     CHECK_STR(rows[4].value, "not kept after a restart");
-    CHECK_STR(rows[5].value, "not kept after a restart");   // heard
+    CHECK_STR(rows[5].label, "Signal");
+    CHECK_STR(rows[5].value, "not kept after a restart");
+    CHECK_STR(rows[6].value, "not kept after a restart");   // heard
 
     // A restored record that WAS direct keeps that fact: the record's hops byte 0 means direct in both encoders.
     in.route      = om::mc::RouteType::Direct;
     in.hops_known = true;
     const int m   = om::ui::chatInfoRows(in, s, rows, om::ui::kMaxInfoRows);
-    CHECK_EQ(m, 6);
+    CHECK_EQ(m, 7);
     CHECK_STR(rows[2].value, "direct");
     CHECK_STR(rows[3].value, "direct");
 }

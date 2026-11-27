@@ -10,6 +10,7 @@
 #include "freertos/task.h"
 
 #include "radio_plan.h"   // core/: the numbers live there, not here
+#include "chat_meta.h"    // S524: signalDbmFromRaw, the SX126x stats misread
 
 extern "C" {
 #include "lora.h"
@@ -30,6 +31,7 @@ uint32_t      s_tx = 0;
 uint32_t      s_rx = 0;
 int           s_last_rssi = 0;
 int           s_last_snr = 0;
+int           s_last_signal = 0;   // S524: the packet's SIGNAL RSSI in dBm, 0 = unknown
 lora_protocol_chip_t s_chip = LORA_PROTOCOL_CHIP_SX1262;
 bool          s_chip_known = false;
 
@@ -145,15 +147,19 @@ int send(const uint8_t* data, size_t len) {
     return (int)len;
 }
 
-int poll(uint8_t* buf, size_t cap, int* rssi_dbm, int* snr_db, uint32_t wait_ms) {
+int poll(uint8_t* buf, size_t cap, int* rssi_dbm, int* snr_db, uint32_t wait_ms, int* signal_dbm) {
     if (!s_started || buf == nullptr) return -1;
     s_pkt = {};
     if (lora_receive_packet(&s_handle, &s_pkt, pdMS_TO_TICKS(wait_ms)) != ESP_OK) return -1;
     size_t n = s_pkt.length < cap ? s_pkt.length : cap;
     memcpy(buf, s_pkt.data, n);
     // Per the component's header: rssi_dbm = -raw/2, snr_db = raw/4 (signed, 1/4 dB).
-    s_last_rssi = -(int)s_pkt.stats.rssi_pkt_raw / 2;
-    s_last_snr  = (int)s_pkt.stats.snr_pkt_raw / 4;
+    s_last_rssi   = -(int)s_pkt.stats.rssi_pkt_raw / 2;
+    s_last_snr    = (int)s_pkt.stats.snr_pkt_raw / 4;
+    // S524: the ONE honest signal value from these stats (see chat_meta.h); the conversions above stay untouched
+    // until the driver theory is proven on the air.
+    s_last_signal = om::mc::signalDbmFromRaw(s_pkt.stats.rssi_pkt_raw, s_pkt.stats.snr_pkt_raw,
+                                             s_pkt.stats.signal_rssi_pkt_raw);
     // S513/EST-434: print the THREE raw bytes next to the converted values. The vendor's C6-side lora.c:442
     // writes rssi as rssi_dbm*4 into a uint8 (a negative float into an unsigned byte is 0 on RISC-V) and snr as
     // -snr*2, which contradicts its own header; these raw bytes are what decides which side is right. The
@@ -164,6 +170,7 @@ int poll(uint8_t* buf, size_t cap, int* rssi_dbm, int* snr_db, uint32_t wait_ms)
              -(int)s_pkt.stats.signal_rssi_pkt_raw / 2);
     if (rssi_dbm != nullptr) *rssi_dbm = s_last_rssi;
     if (snr_db != nullptr) *snr_db = s_last_snr;
+    if (signal_dbm != nullptr) *signal_dbm = s_last_signal;
     s_rx++;
     return (int)n;
 }

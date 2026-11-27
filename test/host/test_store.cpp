@@ -357,13 +357,285 @@ void test_dm_threads_and_unread() {
     CHECK_EQ(om::mc::dmNewestLogId(r, a), 3);
     CHECK_EQ(om::mc::dmNewestLogId(r, b), 1);
 
-    // Full ring: the oldest message of the whole set goes, and an evicted message cannot keep an unread alive.
+    // S524: Beta's own 64 cap. Alpha's 3 messages stay untouched; Beta keeps its newest 64 fillers (its own
+    // "hello" is the first to go, not Alpha's lines).
     for (size_t i = 0; i < om::mc::kMaxDms; i++) push(b, "filler", 100 + (uint32_t)i, 100 + (uint32_t)i);
-    CHECK_EQ(r.count, om::mc::kMaxDms);
-    // The four messages before the fillers are exactly the ones evicted: the oldest retained is filler #0.
-    CHECK_EQ(om::mc::dmAt(r, 0)->text[0], 'f');
-    CHECK_EQ(om::mc::dmAt(r, 0)->local_ts, 100);
-    CHECK_EQ(om::mc::dmAt(r, r.count - 1)->local_ts, 100 + (uint32_t)om::mc::kMaxDms - 1);
+    CHECK_EQ(r.count, 3 + om::mc::kMaxDms);
+    CHECK_EQ(om::mc::dmForPeer(r, a, idx, 8), 3);
+    int bidx[om::mc::kMaxDms];
+    CHECK_EQ(om::mc::dmForPeer(r, b, bidx, om::mc::kMaxDms), om::mc::kMaxDms);
+    CHECK_EQ(om::mc::dmAt(r, (size_t)bidx[0])->local_ts, 100);
+    CHECK_EQ(om::mc::dmAt(r, (size_t)bidx[om::mc::kMaxDms - 1])->local_ts,
+             100 + (uint32_t)om::mc::kMaxDms - 1);
+}
+
+// S524: ONE pool, but each channel keeps its OWN newest 64. The old shared ring pushed channel 0 out when
+// channel 1 was busy; this is the bug the ticket describes, pinned.
+void test_channels_keep_their_own_64() {
+    om::mc::MessageRing r;
+    char               text[24];
+    for (int i = 0; i < 13; i++) {
+        snprintf(text, sizeof(text), "c0-%d", i);
+        om::mc::messagesPush(r, msg(0, "n", text, (uint32_t)i));
+    }
+    for (int i = 0; i < 200; i++) {
+        snprintf(text, sizeof(text), "c1-%d", i);
+        om::mc::messagesPush(r, msg(1, "n", text, (uint32_t)(1000 + i)));
+    }
+    CHECK_EQ(om::mc::messagesCountForChannel(r, 0), 13);   // channel 0 was NOT pushed out
+    CHECK_EQ(om::mc::messagesCountForChannel(r, 1), om::mc::kMaxMessages);
+
+    int idx[om::mc::kMaxMessages];
+    const size_t n0 = om::mc::messagesForChannel(r, 0, idx, om::mc::kMaxMessages);
+    CHECK_EQ(n0, 13);
+    CHECK_STR(om::mc::messagesAt(r, (size_t)idx[0])->text, "c0-0");
+    CHECK_STR(om::mc::messagesAt(r, (size_t)idx[12])->text, "c0-12");
+    const size_t n1 = om::mc::messagesForChannel(r, 1, idx, om::mc::kMaxMessages);
+    CHECK_EQ(n1, om::mc::kMaxMessages);
+    CHECK_STR(om::mc::messagesAt(r, (size_t)idx[0])->text, "c1-136");   // newest 64, oldest first
+    CHECK_STR(om::mc::messagesAt(r, (size_t)idx[63])->text, "c1-199");
+}
+
+void test_one_channel_keeps_its_newest_64_in_order() {
+    om::mc::MessageRing r;
+    char               text[24];
+    for (int i = 0; i < 70; i++) {
+        snprintf(text, sizeof(text), "m%d", i);
+        om::mc::messagesPush(r, msg(0, "n", text, (uint32_t)i));
+    }
+    CHECK_EQ(r.count, om::mc::kMaxMessages);
+    int idx[om::mc::kMaxMessages];
+    CHECK_EQ(om::mc::messagesForChannel(r, 0, idx, om::mc::kMaxMessages), om::mc::kMaxMessages);
+    for (int i = 0; i < 64; i++) {
+        char want[8];
+        snprintf(want, sizeof(want), "m%d", i + 6);
+        CHECK_STR(om::mc::messagesAt(r, (size_t)idx[i])->text, want);
+    }
+}
+
+// S524: nine threads of 64 into a 512 pool, with a small thread in between. No thread exceeds 64, the pool never
+// exceeds 512, the small thread keeps every line, and the biggest threads lose their oldest.
+void test_dm_pool_per_thread_eviction() {
+    om::mc::DmRing r;
+    uint8_t        p[9][32];
+    for (int t = 0; t < 9; t++) pubOf(p[t], (uint8_t)(0x10 + t));
+
+    auto push = [&](const uint8_t* pub, const char* text, uint32_t ts) {
+        om::mc::DmMessage m;
+        memcpy(m.peer_pub, pub, 32);
+        snprintf(m.text, sizeof(m.text), "%s", text);
+        m.local_ts = ts;
+        om::mc::dmPush(r, m);
+        CHECK(r.count <= om::mc::kDmPool);
+    };
+
+    // Eight big threads fill the pool exactly.
+    char text[24];
+    for (int t = 0; t < 8; t++)
+        for (int i = 0; i < 64; i++) {
+            snprintf(text, sizeof(text), "t%d-%d", t, i);
+            push(p[t], text, (uint32_t)(t * 1000 + i));
+        }
+    CHECK_EQ(r.count, om::mc::kDmPool);
+
+    // A small thread pushed between the big ones: it must survive the pressure that follows (it is never the
+    // chat that holds the most, so nothing in it is ever evicted).
+    uint8_t small[32];
+    pubOf(small, 0xEE);
+    for (int i = 0; i < 3; i++) {
+        snprintf(text, sizeof(text), "tiny-%d", i);
+        push(small, text, 9000u + (uint32_t)i);
+    }
+
+    // The ninth big thread: pushing its 64 forces the older big threads to give up their oldest lines.
+    for (int i = 0; i < 64; i++) {
+        snprintf(text, sizeof(text), "t8-%d", i);
+        push(p[8], text, 10000u + (uint32_t)i);
+    }
+
+    int idx[om::mc::kMaxDms];
+    for (int t = 0; t < 9; t++) {
+        const size_t n = om::mc::dmForPeer(r, p[t], idx, om::mc::kMaxDms);
+        CHECK(n <= om::mc::kMaxDms);   // no thread ever exceeds its own 64
+    }
+    // The first big thread lost its oldest line to the pressure from the later chats.
+    CHECK_EQ(om::mc::dmForPeer(r, p[0], idx, om::mc::kMaxDms) < om::mc::kMaxDms, true);
+    CHECK(strcmp(om::mc::dmAt(r, (size_t)idx[0])->text, "t0-0") != 0);
+    // The ninth thread became the biggest, so the pool rule (not its own cap) dropped its oldest lines: it still
+    // never exceeds 64, and the oldest "t8-0" is gone.
+    CHECK_EQ(om::mc::dmForPeer(r, p[8], idx, om::mc::kMaxDms) <= om::mc::kMaxDms, true);
+    CHECK(strcmp(om::mc::dmAt(r, (size_t)idx[0])->text, "t8-0") != 0);
+    const size_t small_n = om::mc::dmForPeer(r, small, idx, om::mc::kMaxDms);
+    CHECK_EQ(small_n, 3);
+    CHECK_STR(om::mc::dmAt(r, (size_t)idx[0])->text, "tiny-0");
+    CHECK_STR(om::mc::dmAt(r, (size_t)idx[2])->text, "tiny-2");
+    CHECK(r.count <= om::mc::kDmPool);
+}
+
+// S524, part B: delete ONE conversation. The right thread goes, other threads keep their order, the contact's log
+// ids reset, the summaries stop listing it, unread is 0 — and an empty/unknown delete changes nothing.
+void test_dm_delete_peer() {
+    om::mc::ContactStore s;
+    uint8_t             a[32], b[32];
+    pubOf(a, 0x41);
+    pubOf(b, 0x42);
+    CHECK(om::mc::contactsUpsert(s, a, "Alpha", 1, 0, 0, 100, -70, 30) == 0);
+    CHECK(om::mc::contactsUpsert(s, b, "Beta", 1, 0, 0, 100, -70, 30) == 1);
+    om::mc::DmRing r;
+    auto push = [&](const uint8_t* pub, const char* text, uint32_t ts, uint32_t log_id) {
+        om::mc::DmMessage m;
+        memcpy(m.peer_pub, pub, 32);
+        snprintf(m.peer_name, sizeof(m.peer_name), "%s", pub == a ? "Alpha" : "Beta");
+        snprintf(m.text, sizeof(m.text), "%s", text);
+        m.local_ts = ts;
+        m.log_id   = log_id;
+        return om::mc::dmPush(r, m);
+    };
+    push(a, "a1", 10, 1);
+    push(b, "b1", 11, 1);
+    push(a, "a2", 12, 2);
+    push(b, "b2", 13, 2);
+    push(a, "a3", 14, 3);
+    // Alpha has seen only the first line; its file ids are mid-thread.
+    s.c[0].dm_seen     = 1;
+    s.c[0].dm_seen_log = 7;
+    s.c[0].dm_log_next = 8;
+    CHECK_EQ(om::mc::dmUnreadForPeer(r, s, a), 2);
+
+    CHECK_EQ(om::mc::dmDeletePeer(r, s, a), 3);   // the whole thread, not one line
+    CHECK_EQ(r.count, 2);
+    int idx[8];
+    CHECK_EQ(om::mc::dmForPeer(r, a, idx, 8), 0);
+    CHECK_EQ(om::mc::dmForPeer(r, b, idx, 8), 2);
+    CHECK_STR(om::mc::dmAt(r, (size_t)idx[0])->text, "b1");   // Beta's order is untouched
+    CHECK_STR(om::mc::dmAt(r, (size_t)idx[1])->text, "b2");
+    // The contact row stays (the node is NOT deleted), with its per-file ids reset.
+    CHECK_EQ(om::mc::contactsFind(s, a), 0);
+    CHECK_EQ(s.c[0].dm_seen, 0u);
+    CHECK_EQ(s.c[0].dm_seen_log, 0u);
+    CHECK_EQ(s.c[0].dm_log_next, 1u);
+    CHECK_EQ(om::mc::dmUnreadForPeer(r, s, a), 0u);
+    CHECK_EQ(om::mc::dmUnreadForPeer(r, s, b), 2u);   // Beta's unread is untouched
+    om::mc::DmSummary sums[4];
+    CHECK_EQ(om::mc::dmThreadSummaries(r, s, sums, 4), 1);
+    CHECK_STR(sums[0].name, "Beta");
+
+    // Empty thread and an unknown key: 0 messages and nothing changed.
+    CHECK_EQ(om::mc::dmDeletePeer(r, s, a), 0);
+    uint8_t unknown[32];
+    pubOf(unknown, 0x77);
+    CHECK_EQ(om::mc::dmDeletePeer(r, s, unknown), 0);
+    CHECK_EQ(s.c[0].dm_seen, 0u);       // still the post-delete values
+    CHECK_EQ(r.count, 2);
+}
+
+// S524, part B: a prefix-only restored thread is its own thread (dmForPeer's exact grouping), so deleting a full
+// key that merely SHARES the first four bytes must not touch it.
+void test_dm_delete_keeps_prefix_only_thread() {
+    om::mc::DmRing r;
+    uint8_t        prefix[32] = {0};
+    uint8_t        full[32]   = {0};
+    prefix[0] = 0x5A;
+    full[0]   = 0x5A;
+    full[4]   = 0x11;   // a real key has bytes past the 4-byte file-name prefix
+    full[31]  = 0x22;
+    om::mc::DmMessage m;
+    memcpy(m.peer_pub, prefix, 32);
+    snprintf(m.text, sizeof(m.text), "restored");
+    om::mc::dmPush(r, m);
+    m = om::mc::DmMessage{};
+    memcpy(m.peer_pub, full, 32);
+    snprintf(m.text, sizeof(m.text), "live");
+    om::mc::dmPush(r, m);
+
+    om::mc::ContactStore s;
+    CHECK_EQ(om::mc::dmDeletePeer(r, s, full), 1);
+    int idx[4];
+    CHECK_EQ(om::mc::dmForPeer(r, prefix, idx, 4), 1);
+    CHECK_STR(om::mc::dmAt(r, (size_t)idx[0])->text, "restored");
+}
+
+// S524 r2: the merged-thread cap. A prefix-only restored thread (40 lines) and newer live messages from the same
+// peer under its FULL key (40 lines) become ONE thread at rebind. dmForPeer() is oldest first and the view caps at
+// 64, so the trim is what keeps the NEWEST 64 on screen. Other threads keep their order through the compaction.
+void test_dm_rebind_merge_keeps_newest_64() {
+    om::mc::DmRing r;
+    uint8_t        prefix[32] = {0};
+    uint8_t        full[32]   = {0};
+    uint8_t        other[32];
+    prefix[0] = 0x6B;
+    prefix[1] = 0x02;
+    prefix[2] = 0x7D;
+    prefix[3] = 0x44;
+    memcpy(full, prefix, 4);
+    full[4]  = 0x19;   // a real key has bytes past the 4-byte file-name prefix
+    full[31] = 0xC7;
+    pubOf(other, 0x91);
+
+    auto push = [&](const uint8_t* pub, const char* text) {
+        om::mc::DmMessage m;
+        memcpy(m.peer_pub, pub, 32);
+        snprintf(m.text, sizeof(m.text), "%s", text);
+        om::mc::dmPush(r, m);
+    };
+    char text[16];
+
+    // Order in the pool: other o0,o1, then the restored thread's 40, then other o2,o3, then 40 live full-key ones.
+    push(other, "o0");
+    push(other, "o1");
+    for (int i = 0; i < 40; i++) {
+        snprintf(text, sizeof(text), "p%d", i);
+        push(prefix, text);
+    }
+    push(other, "o2");
+    push(other, "o3");
+    for (int i = 0; i < 40; i++) {
+        snprintf(text, sizeof(text), "f%d", i);
+        push(full, text);
+    }
+    CHECK_EQ(r.count, 84);
+
+    // Exactly what rebindRestoredDmPeer() does to the ring: the prefix-only lines take the full key.
+    for (size_t j = 0; j < r.count; j++) {
+        om::mc::DmMessage* m = om::mc::dmAt(r, j);
+        if (om::mc::contactKeyIncomplete(m->peer_pub) && memcmp(m->peer_pub, full, 4) == 0) {
+            memcpy(m->peer_pub, full, 32);
+        }
+    }
+
+    int idx[om::mc::kMaxDms];
+    int all[2 * om::mc::kMaxDms];
+    CHECK_EQ(om::mc::dmForPeer(r, full, all, 2 * om::mc::kMaxDms), 80);   // merged: 80, twice the per-view cap
+    // The view asks for 64 and is oldest first, so before the trim it shows p0..f23 and hides f24..f39.
+    CHECK_EQ(om::mc::dmForPeer(r, full, idx, om::mc::kMaxDms), 64);
+    CHECK_STR(om::mc::dmAt(r, (size_t)idx[0])->text, "p0");
+
+    // The trim: the 16 oldest lines of the thread go, the rest of the pool is untouched.
+    CHECK_EQ(om::mc::dmTrimPeer(r, full, om::mc::kMaxDms), 16);
+    CHECK_EQ(r.count, 68);
+
+    const size_t n = om::mc::dmForPeer(r, full, idx, om::mc::kMaxDms);
+    CHECK_EQ(n, om::mc::kMaxDms);   // the view shows a full 64, and they are the NEWEST 64
+    for (size_t i = 0; i < 24; i++) {
+        snprintf(text, sizeof(text), "p%d", (int)i + 16);
+        CHECK_STR(om::mc::dmAt(r, (size_t)idx[i])->text, text);
+    }
+    for (size_t i = 24; i < om::mc::kMaxDms; i++) {
+        snprintf(text, sizeof(text), "f%d", (int)(i - 24));
+        CHECK_STR(om::mc::dmAt(r, (size_t)idx[i])->text, text);
+    }
+
+    // The other thread survives in its own order, including the lines that sat between the two groups.
+    const size_t on = om::mc::dmForPeer(r, other, idx, 4);
+    CHECK_EQ(on, 4);
+    CHECK_STR(om::mc::dmAt(r, (size_t)idx[0])->text, "o0");
+    CHECK_STR(om::mc::dmAt(r, (size_t)idx[1])->text, "o1");
+    CHECK_STR(om::mc::dmAt(r, (size_t)idx[2])->text, "o2");
+    CHECK_STR(om::mc::dmAt(r, (size_t)idx[3])->text, "o3");
+
+    // A thread already within the cap is left alone.
+    CHECK_EQ(om::mc::dmTrimPeer(r, full, om::mc::kMaxDms), 0);
+    CHECK_EQ(r.count, 68);
 }
 
 }  // namespace
@@ -409,11 +681,24 @@ int main() {
     test_contact_order_and_counts();
     test_message_ring_drops_the_oldest();
     test_per_channel_and_unread();
+    test_channels_keep_their_own_64();
+    test_one_channel_keeps_its_newest_64_in_order();
     test_dm_threads_and_unread();
+    test_dm_pool_per_thread_eviction();
+    test_dm_delete_peer();
+    test_dm_delete_keeps_prefix_only_thread();
+    test_dm_rebind_merge_keeps_newest_64();
     test_orphan_dm_thread_stays_listed();
     test_own_messages_never_unread();
     test_ages();
 
+    printf("S524 sizes: Message %u B x %u = %u B; DmMessage %u B x %u = %u B; total %u B\n",
+           (unsigned)sizeof(om::mc::Message), (unsigned)om::mc::kMessagePool,
+           (unsigned)(sizeof(om::mc::Message) * om::mc::kMessagePool),
+           (unsigned)sizeof(om::mc::DmMessage), (unsigned)om::mc::kDmPool,
+           (unsigned)(sizeof(om::mc::DmMessage) * om::mc::kDmPool),
+           (unsigned)(sizeof(om::mc::Message) * om::mc::kMessagePool +
+                      sizeof(om::mc::DmMessage) * om::mc::kDmPool));
     printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

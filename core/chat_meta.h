@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT
-// The chat "time row" (S515/EST-462): what the head line above one message can HONESTLY say about the way the
-// frame travelled — hops, the last repeater, its size in bytes, and how many copies were heard.
+// The chat "time row" (S515/EST-462, S524): what the head line above one message can HONESTLY say about the way
+// the frame travelled — hops, the last repeater, the packet's SIGNAL level, and how many copies were heard.
 //
 // Everything here is pure and host-tested, for two reasons the ticket gives:
 //   · the last-repeater resolver must never guess between two contacts whose keys share a prefix, so the rule
 //     has to be pinned by a test, not by the glass;
 //   · EST-463 will extend the resolver to the SD node archive — the same function, one more source of keys.
 //
-// What is NOT here: RSSI and SNR. The C6's numbers are unusable (docs/DEVICE.md § 5b), so they are never shown.
+// S524: the frame SIZE is no longer shown (the user: bytes are not useful). The time row shows the packet's
+// SIGNAL RSSI when it is known, through signalDbmFromRaw() below. The real RSSI/SNR fields are unusable on this
+// device (docs/DEVICE.md § 5b and its 2026-11-27 addendum); the vendor driver's misread puts the signal RSSI in
+// snr_pkt_raw, which is the one strong lead this conversion follows.
 #pragma once
 
 #include <stddef.h>
@@ -18,18 +21,24 @@
 namespace om {
 namespace mc {
 
-// The worst honest line: "65535 hops via <24-byte name> · 65535 B · repeated 65535×" is far below this.
+// The worst honest line: "65535 hops via <24-byte name> · -128 dBm · repeated 65535×" is far below this.
 constexpr size_t kChatMetaCap = 96;
 
+// S524: the one conversion from the SX126x stats this device actually delivers. The vendor driver reads
+// GET_PACKET_STATUS one byte too far, so rssi_pkt_raw and signal_rssi_pkt_raw arrive 0 and snr_pkt_raw (int8)
+// carries the packet's SIGNAL RSSI in whole dBm (observed -37..-112). A future, fixed driver would fill the
+// documented signal field instead. 0 means UNKNOWN and is never printed.
+int signalDbmFromRaw(uint8_t rssi_raw, int8_t snr_raw, uint8_t signal_raw);
+
 // The one line above a message, as the formatter sees it. Absent means UNKNOWN and is never invented:
-// `bytes` and `copies` are live-radio facts the L2 record does not carry, and `hops_known` is false for a
+// `signal_dbm` and `copies` are live-radio facts the L2 record does not carry, and `hops_known` is false for a
 // record written before this build (its hops/pathCount were fake).
 struct MsgMeta {
     bool     outgoing   = false;
     bool     hops_known = false;
     uint8_t  hops       = 0;      // 0 = direct
     char     via[40]    = "";     // the resolved last repeater's label (a name or its hex)
-    uint16_t bytes      = 0;      // frame length on the air; 0 = unknown (a restored message)
+    int8_t   signal_dbm = 0;      // the packet's SIGNAL RSSI in dBm; 0 = unknown (a restored message)
     uint16_t copies     = 0;      // incoming copies heard / echoes of our own frame heard back
 };
 
@@ -39,10 +48,10 @@ struct MsgMeta {
 bool pathHopLabel(const ContactStore& s, const uint8_t* hash, uint8_t len, char* out, size_t cap);
 
 // The dim text drawn after the sender (incoming) or left of "you" (our own), WITHOUT a leading separator:
-//   incoming: "direct" / "3 hops via TEST-RPT-A" [+ " · 87 B"] [+ " · heard 2×"]
-//   our own:  "87 B" [+ " · repeated 2×"]           (the delivery word stays after the time)
+//   incoming: "direct" / "3 hops via TEST-RPT-A" [+ " · -98 dBm"] [+ " · heard 2×"]
+//   our own:  [" · repeated 2×"]                     (no bytes; the delivery word stays after the time)
 // "heard N×" and "repeated N×" appear only from two copies up (the ticket's test list); one copy is not worth
-// the ink. An unknown field contributes nothing at all — a restored record cannot show a byte count.
+// the ink. An unknown field contributes nothing at all — a restored record carries neither signal nor copies.
 void chatMetaText(const MsgMeta& m, char* out, size_t cap);
 
 // ---- the head line's pixel arithmetic, shared by the page and the host test ------------------------------

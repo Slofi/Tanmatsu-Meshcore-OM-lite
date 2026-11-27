@@ -278,6 +278,30 @@ mc::SeenPoint loadDmSeen(const uint8_t pub[32]) {
     return sp;
 }
 
+bool deleteDmThread(const uint8_t pub[32]) {
+    if (pub == nullptr) return false;
+    // S524 r2: g_ready is NOT "the card is gone". A failed write clears it while the card is still mounted
+    // (append() above), and returning true then would leave the file in place and bring the thread back at the
+    // next boot. The MOUNT is the question, so ask the mount point; only a card that is not there has no file.
+    struct stat st;
+    if (stat("/sdcard", &st) != 0) {
+        ESP_LOGI(TAG, "history: no card mounted; DM thread has no file to delete");
+        return true;   // RAM-only history: there is nothing on the card, which is not an error
+    }
+    char path[96];
+    pathForDm(path, sizeof(path), pub);
+    if (remove(path) == 0) {
+        ESP_LOGI(TAG, "history: deleted DM log %s", path);
+        return true;
+    }
+    if (errno == ENOENT) {
+        ESP_LOGI(TAG, "history: DM log %s was already absent", path);
+        return true;
+    }
+    ESP_LOGW(TAG, "history: cannot delete DM log %s (%s)", path, strerror(errno));
+    return false;
+}
+
 size_t restoreDmThreads(mc::DmRing& ring, mc::ContactStore& contacts) {
     if (!g_ready) return 0;
     DIR* d = opendir(kDir);

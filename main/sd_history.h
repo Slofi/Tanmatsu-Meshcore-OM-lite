@@ -53,6 +53,10 @@ bool appendDmSeen(const uint8_t pub[32], uint32_t seen_log_id, uint16_t unread);
 bool appendDmState(const uint8_t pub[32], uint32_t log_id, om::ui::DmState state, uint32_t ack_wall);
 mc::SeenPoint loadDmSeen(const uint8_t pub[32]);
 
+// S524: delete the thread's card file /sdcard/om-lite/history/dm-<8 hex>.log. A missing file is NOT an error
+// (the thread may have lived in RAM only); the result is logged either way. Returns true when the file is gone.
+bool deleteDmThread(const uint8_t pub[32]);
+
 // Scan the history directory at boot and restore every dm-*.log into `ring`/`contacts`. A restored thread's contact
 // row has only the first four bytes of the key (that is all the file name holds) with the rest zero; when a real
 // advert for that contact arrives, main/mc_link.cpp rebinds the row and its messages to the full key. Returns how

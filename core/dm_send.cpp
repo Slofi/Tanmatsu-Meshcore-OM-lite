@@ -207,6 +207,15 @@ bool dmPendingDrop(DmPendingTable& t, uint32_t msg_id) {
     return false;
 }
 
+bool dmPendingForPeer(const DmPendingTable& t, const uint8_t peer_pub[kPubKeyBytes]) {
+    if (peer_pub == nullptr) return false;
+    for (size_t i = 0; i < kDmPendingSlots; i++) {
+        const DmPending& e = t.slot[i];
+        if (e.used && memcmp(e.peer_pub, peer_pub, kPubKeyBytes) == 0) return true;
+    }
+    return false;
+}
+
 bool dmPendingDelay(DmPendingTable& t, uint32_t msg_id, uint32_t extra_ms, uint32_t now_ms) {
     for (size_t i = 0; i < kDmPendingSlots; i++) {
         DmPending& e = t.slot[i];

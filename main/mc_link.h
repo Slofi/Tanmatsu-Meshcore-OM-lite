@@ -74,7 +74,8 @@ uint32_t channelsRevision();
 
 // Decode one received frame and print what it is: a channel text for us, a group text for a channel we do not
 // have, an advert (name + key prefix), or something else. Never throws, never blocks.
-void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db);
+// S524: `signal_dbm` is the packet's SIGNAL RSSI (0 = unknown); it is stored on a message's line, never logged.
+void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int signal_dbm);
 
 // ONE owner of the radio: the key handlers only QUEUE a request, the radio task performs it. That is not
 // tidiness — S501 measured what happens otherwise: the advert's Ed25519 signing ran on the main task while the
@@ -256,6 +257,10 @@ bool queueDm(const uint8_t pub[32], const char* text);
 // (1, 2; the LAST is a flood, and a failed DIRECT attempt clears the stored route) and queues it; when every
 // attempt is spent the message becomes "no confirmation". Returns true when a state changed, so the page repaints.
 bool dmTick();
+
+// S524: is one of OUR DMs to this peer still waiting for its ACK or a retry? Takes the DM lock itself. The Chat
+// list refuses to delete a conversation while this is true.
+bool dmSendingTo(const uint8_t pub[32]);
 
 // "The user has now seen this DM thread": marks it read and moves the seen point in the contact's log (the format's
 // Meta record), so unread survives a restart. Takes the store lock itself.

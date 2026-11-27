@@ -123,13 +123,13 @@ void test_formatter_direct() {
     om::mc::MsgMeta m;
     m.hops_known = true;
     m.hops       = 0;
-    m.bytes      = 87;
+    m.signal_dbm = -98;   // S524: the signal replaces the frame size
     char out[om::mc::kChatMetaCap];
     om::mc::chatMetaText(m, out, sizeof(out));
-    CHECK_STR(out, "direct \xC2\xB7 87 B");
+    CHECK_STR(out, "direct \xC2\xB7 -98 dBm");
 }
 
-void test_formatter_direct_without_bytes() {
+void test_formatter_direct_without_signal() {
     om::mc::MsgMeta m;
     m.hops_known = true;
     m.hops       = 0;
@@ -143,11 +143,11 @@ void test_formatter_n_hops_with_via_and_copies() {
     m.hops_known = true;
     m.hops       = 3;
     snprintf(m.via, sizeof(m.via), "%s", "TEST-RPT-A");
-    m.bytes  = 87;
-    m.copies = 2;
+    m.signal_dbm = -98;
+    m.copies     = 2;
     char out[om::mc::kChatMetaCap];
     om::mc::chatMetaText(m, out, sizeof(out));
-    CHECK_STR(out, "3 hops via TEST-RPT-A \xC2\xB7 87 B \xC2\xB7 heard 3\xC3\x97");
+    CHECK_STR(out, "3 hops via TEST-RPT-A \xC2\xB7 -98 dBm \xC2\xB7 heard 3\xC3\x97");
 }
 
 void test_formatter_one_hop_singular() {
@@ -164,27 +164,27 @@ void test_formatter_n_hops_without_via() {
     om::mc::MsgMeta m;
     m.hops_known = true;
     m.hops       = 3;
-    m.bytes      = 87;
+    m.signal_dbm = -98;
     m.copies     = 2;
     char out[om::mc::kChatMetaCap];
     om::mc::chatMetaText(m, out, sizeof(out));
-    CHECK_STR(out, "3 hops \xC2\xB7 87 B \xC2\xB7 heard 3\xC3\x97");
+    CHECK_STR(out, "3 hops \xC2\xB7 -98 dBm \xC2\xB7 heard 3\xC3\x97");
 }
 
 void test_formatter_restored_old_record_is_empty() {
-    om::mc::MsgMeta m;   // a v57 record: hops unknown, no bytes, no copies
+    om::mc::MsgMeta m;   // a v57 record: hops unknown, no signal, no copies
     char out[om::mc::kChatMetaCap];
     om::mc::chatMetaText(m, out, sizeof(out));
     CHECK_STR(out, "");
 }
 
-void test_formatter_restored_new_record_keeps_hops_not_bytes() {
-    om::mc::MsgMeta m;   // path is in the record; the byte count is not
+void test_formatter_restored_new_record_keeps_hops_not_signal() {
+    om::mc::MsgMeta m;   // path is in the record; the signal is not
     m.hops_known = true;
     m.hops       = 2;
     snprintf(m.via, sizeof(m.via), "%s", "TEST-RPT-B");
-    m.bytes  = 0;
-    m.copies = 0;
+    m.signal_dbm = 0;
+    m.copies     = 0;
     char out[om::mc::kChatMetaCap];
     om::mc::chatMetaText(m, out, sizeof(out));
     CHECK_STR(out, "2 hops via TEST-RPT-B");
@@ -194,42 +194,57 @@ void test_formatter_one_copy_is_not_shown() {
     om::mc::MsgMeta m;
     m.hops_known = true;
     m.hops       = 0;
-    m.bytes      = 87;
+    m.signal_dbm = -98;
     m.copies     = 1;    // S515 (Claude): copies = EXTRA copies, so one duplicate = heard twice
     char out[om::mc::kChatMetaCap];
     om::mc::chatMetaText(m, out, sizeof(out));
-    CHECK_STR(out, "direct \xC2\xB7 87 B \xC2\xB7 heard 2\xC3\x97");
+    CHECK_STR(out, "direct \xC2\xB7 -98 dBm \xC2\xB7 heard 2\xC3\x97");
 }
 
-void test_formatter_own_bytes_and_repeats() {
+void test_formatter_own_repeats_only() {
     om::mc::MsgMeta m;
     m.outgoing = true;
-    m.bytes    = 87;
     m.copies   = 2;
     char out[om::mc::kChatMetaCap];
     om::mc::chatMetaText(m, out, sizeof(out));
-    CHECK_STR(out, "87 B \xC2\xB7 repeated 2\xC3\x97");
+    CHECK_STR(out, "repeated 2\xC3\x97");   // S524: our own line has no bytes
 }
 
 void test_formatter_own_one_echo_is_not_shown() {   // S515 (Claude): one echo IS shown now; name kept for the run list
     om::mc::MsgMeta m;
     m.outgoing = true;
-    m.bytes    = 87;
     m.copies   = 1;
     char out[om::mc::kChatMetaCap];
     om::mc::chatMetaText(m, out, sizeof(out));
-    CHECK_STR(out, "87 B \xC2\xB7 repeated 1\xC3\x97");
-    m.copies = 0;   // no echo: nothing
+    CHECK_STR(out, "repeated 1\xC3\x97");
+    m.copies = 0;   // no echo: nothing at all
     om::mc::chatMetaText(m, out, sizeof(out));
-    CHECK_STR(out, "87 B");
+    CHECK_STR(out, "");
 }
 
 void test_formatter_own_restored_is_empty() {
     om::mc::MsgMeta m;
-    m.outgoing = true;   // bytes and echoes are not in the L2 record
+    m.outgoing = true;   // signal and echoes are not in the L2 record
     char out[om::mc::kChatMetaCap];
     om::mc::chatMetaText(m, out, sizeof(out));
     CHECK_STR(out, "");
+}
+
+// S524: the one conversion from the SX126x stats this device delivers, branch by branch and at the edges.
+void test_signal_from_raw_branches() {
+    // The misread: both documented fields 0, the SNR byte is the signal RSSI in whole dBm.
+    CHECK_EQ(om::mc::signalDbmFromRaw(0, (int8_t)-37, 0), -37);
+    CHECK_EQ(om::mc::signalDbmFromRaw(0, (int8_t)-112, 0), -112);
+    CHECK_EQ(om::mc::signalDbmFromRaw(0, (int8_t)-20, 0), -20);    // upper edge, inclusive
+    CHECK_EQ(om::mc::signalDbmFromRaw(0, (int8_t)-128, 0), -128);  // int8_t's lower edge (the -130 bound is wider)
+    CHECK_EQ(om::mc::signalDbmFromRaw(0, (int8_t)-19, 0), 0);      // out of range -> unknown
+    CHECK_EQ(om::mc::signalDbmFromRaw(0, (int8_t)5, 0), 0);        // a positive "SNR" is not a signal
+    // A future, fixed driver: the documented signal field, -raw/2.
+    CHECK_EQ(om::mc::signalDbmFromRaw(0, (int8_t)-5, 196), -98);
+    CHECK_EQ(om::mc::signalDbmFromRaw(0, (int8_t)-5, 255), -127);
+    CHECK_EQ(om::mc::signalDbmFromRaw(0, (int8_t)-5, 1), 0);       // -0.5 truncates to 0 = unknown
+    // A non-zero documented RSSI means this is not the misread; no signal field -> unknown.
+    CHECK_EQ(om::mc::signalDbmFromRaw(120, (int8_t)-98, 0), 0);
 }
 
 void test_clip_never_reaches_the_age_column() {
@@ -263,15 +278,16 @@ int main() {
     test_resolver_no_match_is_hex();
     test_resolver_ignores_a_prefix_only_row();
     test_formatter_direct();
-    test_formatter_direct_without_bytes();
+    test_formatter_direct_without_signal();
     test_formatter_n_hops_with_via_and_copies();
     test_formatter_one_hop_singular();
     test_formatter_n_hops_without_via();
     test_formatter_restored_old_record_is_empty();
-    test_formatter_restored_new_record_keeps_hops_not_bytes();
+    test_formatter_restored_new_record_keeps_hops_not_signal();
     test_formatter_one_copy_is_not_shown();
-    test_formatter_own_bytes_and_repeats();
+    test_formatter_own_repeats_only();
     test_formatter_own_one_echo_is_not_shown();
+    test_signal_from_raw_branches();
     test_formatter_own_restored_is_empty();
     test_clip_never_reaches_the_age_column();
     test_clip_never_overlaps_you();

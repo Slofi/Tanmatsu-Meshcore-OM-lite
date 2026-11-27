@@ -346,7 +346,7 @@ bool markOwnFrame(const uint8_t* frame, size_t len) {
 // The thread's messages live in g_dms (seq is the id the pending table names); this finds one by that id.
 DmMessage* findDmBySeq(uint32_t seq) {
     for (size_t i = 0; i < g_dms.count; i++) {
-        DmMessage* m = &g_dms.m[(g_dms.head + i) % kMaxDms];
+        DmMessage* m = dmAt(g_dms, i);
         if (m->seq == seq) return m;
     }
     return nullptr;
@@ -844,8 +844,9 @@ size_t nodeStorageBegin(bool sd_mounted) {
     }
     ESP_LOGI(TAG, "node table: %u rows in PSRAM (%u B), %u in the radio",
              (unsigned)g_contacts.count, (unsigned)contactsTableBytes(), (unsigned)radioCount(g_contacts));
-    // S516/EST-472 item 8: internal RAM after the two message rings (g_messages 18,700 B + g_dms 20,748 B, `nm`
-    // on the built ELF) and the PSRAM allocations above. One line, at boot, with the number the Settings ›
+    // S516/EST-472 item 8: internal RAM after the PSRAM allocations above. S524 r2: the two message rings are
+    // POOLS in PSRAM now, not .bss: g_messages 512 x 292 B = 149,504 B + g_dms 512 x 324 B = 165,888 B (315,392 B
+    // in all, sized by test_store on the same structs). One line, at boot, with the number the Settings ›
     // General heap row shows.
     ESP_LOGI(TAG, "heap: %u B internal free, largest internal block %u B, PSRAM free %u B",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
@@ -1321,6 +1322,21 @@ void loadSaveHeardToSd() {
 
 void begin() {
     initNodeTable();   // S515/EST-463: PSRAM first, before anything can read or restore the table
+    // S524 r2: a message pool that could not be allocated makes every push return 0, so the app would look like it
+    // receives nothing. Say it once, at the start, with the byte size that failed (the pools are built before
+    // begin(), so this is the first place that can report it).
+    static bool s_pools_reported = false;
+    if (!s_pools_reported) {
+        s_pools_reported = true;
+        if (g_messages.pool == 0) {
+            ESP_LOGE(TAG, "messages: pool of %u B FAILED; every channel message is dropped",
+                     (unsigned)(kMessagePool * sizeof(Message)));
+        }
+        if (g_dms.pool == 0) {
+            ESP_LOGE(TAG, "dms: pool of %u B FAILED; every direct message is dropped",
+                     (unsigned)(kDmPool * sizeof(DmMessage)));
+        }
+    }
     if (g_store_mutex == nullptr) g_store_mutex = xSemaphoreCreateRecursiveMutex();
     if (g_tx_lock == nullptr) g_tx_lock = xSemaphoreCreateMutex();   // S513: the send queue, created once
     if (g_dm_lock == nullptr) g_dm_lock = xSemaphoreCreateMutex();   // S513/EST-439: the pending DM table
@@ -1501,14 +1517,18 @@ static uint32_t pushAndLog(size_t idx, Message& m) {
 // Item 4: a thread restored from the card knows only the first four bytes of its contact's key (the file name).
 // S513/EST-441: a restored thread is NO LONGER a contact row, so this rebinds the THREAD only — the row, when
 // there is one, arrived from a verified advert and already carries the full key.
+// S524 r2: the rebind MERGES the restored thread into the live one, so the merged thread can be up to twice
+// kMaxDms long and dmForPeer() (oldest first, capped) would show the oldest 64. This runs under the store lock
+// (`StoreLock l` at its only call site, the advert RX path), so the trim below is under the same lock.
 void rebindRestoredDmPeer(const uint8_t pub[32], const char* name) {
     if (pub == nullptr) return;
     for (size_t j = 0; j < g_dms.count; j++) {
-        DmMessage* m = &g_dms.m[(g_dms.head + j) % kMaxDms];
+        DmMessage* m = dmAt(g_dms, j);
         if (!contactKeyIncomplete(m->peer_pub) || memcmp(m->peer_pub, pub, 4) != 0) continue;
         memcpy(m->peer_pub, pub, sizeof(m->peer_pub));
         if (name != nullptr && name[0] != '\0') snprintf(m->peer_name, sizeof(m->peer_name), "%s", name);
     }
+    dmTrimPeer(g_dms, pub, kMaxDms);   // a merged thread keeps its newest 64, not its oldest
 }
 
 // S514/EST-456: a hop hash -> a known repeater's name, the L2's meshPathHopName rule (2-byte hash mode compares
@@ -1570,20 +1590,26 @@ void noteDroppedCopy(uint32_t fp, bool ours) {
     if (fp == 0) return;
     StoreLock l;
     for (size_t i = 0; i < g_messages.count; ++i) {
-        Message& m = g_messages.m[(g_messages.head + i) % kMaxMessages];
-        if (m.frame_fp != fp || m.outgoing != ours) continue;
-        ++m.copies;
+        Message* m = messagesAt(g_messages, i);
+        if (m == nullptr || m->frame_fp != fp || m->outgoing != ours) continue;
+        ++m->copies;
         return;
     }
     for (size_t i = 0; i < g_dms.count; ++i) {
-        DmMessage& m = g_dms.m[(g_dms.head + i) % kMaxDms];
-        if (m.frame_fp != fp || m.outgoing != ours) continue;
-        ++m.copies;
+        DmMessage* m = dmAt(g_dms, i);
+        if (m == nullptr || m->frame_fp != fp || m->outgoing != ours) continue;
+        ++m->copies;
         return;
     }
+    (void)0;
 }
 
-void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db) {
+// S524: keep the packet's signal on the line that the frame created; a value outside int8_t is unknown, not cut.
+int8_t signalForLine(int signal_dbm) {
+    return (signal_dbm >= -128 && signal_dbm <= 127) ? (int8_t)signal_dbm : 0;
+}
+
+void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int signal_dbm) {
     meshcore::View v;
     if (!meshcore::decode(buf, len, &v)) {
         ESP_LOGW(TAG, "rx %u B: not a MeshCore frame", (unsigned)len);
@@ -1807,6 +1833,7 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db) {
             m.ts       = dm.timestamp;
             m.local_ts = (uint32_t)om::time_source::epochNow();   // OUR clock, for ordering and the list's HH:MM
             m.snr_x10  = (int16_t)(snr_db * 10);
+            m.signal_dbm = signalForLine(signal_dbm);   // S524: the time row's -98 dBm
             // S515/EST-462: the DM's own real path and frame length, exactly as the RX log line prints it.
             takeWirePath(v, len, m);
             snprintf(m.text, sizeof(m.text), "%.*s", (int)(sizeof(m.text) - 1), dm.text);
@@ -1999,7 +2026,8 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db) {
         m.outgoing  = false;
         m.ts        = ts;
         m.local_ts  = (uint32_t)om::time_source::epochNow();
-        m.snr_x10   = (int16_t)(snr_db * 10);
+        m.snr_x10    = (int16_t)(snr_db * 10);
+        m.signal_dbm = signalForLine(signal_dbm);   // S524: the time row's -98 dBm
         // S515/EST-462: the REAL path, the route type and the frame length (the same number the RX log prints).
         takeWirePath(v, len, m);
         // A message longer than the field is CUT, not dropped: the field widths are the UI's, not MeshCore's.
@@ -2303,6 +2331,14 @@ bool queueDm(const uint8_t pub[32], const char* text) {
     ESP_LOGI(TAG, "DM: queued \"%s\" to \"%s\" (%u B, %s, attempt 0)", text, name, (unsigned)c.frame_len,
              c.flood ? "flood" : "direct");
     return true;
+}
+
+bool dmSendingTo(const uint8_t pub[32]) {
+    if (pub == nullptr || g_dm_lock == nullptr) return false;
+    xSemaphoreTake(g_dm_lock, portMAX_DELAY);
+    const bool pending = meshcore::dmPendingForPeer(g_dm_pending, pub);
+    xSemaphoreGive(g_dm_lock);
+    return pending;
 }
 
 bool dmTick() {

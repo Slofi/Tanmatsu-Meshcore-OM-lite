@@ -148,14 +148,14 @@ int chatInfoRows(const ChatInfo& in, const om::mc::ContactStore& s, InfoRow* out
 
     // How many rows this message WILL have, counted before building: when the sheet cannot hold them all it keeps
     // its last slot for "+N more", and that N has to be the truth even for a 64-hop path (MeshCore's kMaxPath).
-    //   sent, received, route, hops [+ one per hop, or one "path not kept"], bytes, heard/repeated
+    //   sent, received, route, hops [+ one per hop, or one "path not kept"], bytes, signal, heard/repeated
     int hop_rows = 0;
     if (in.hops_known && in.hops > 0) {
         const bool path_ok = in.hash_size >= 1 && in.hash_size <= 3 &&
                              in.path_bytes >= (uint8_t)(in.hash_size * in.hops);
         hop_rows = path_ok ? (int)in.hops : 1;
     }
-    const int total = 4 + hop_rows + 2;
+    const int total = 4 + hop_rows + 3;
 
     // Built into a local list first, so the fold below has something to cut. kBuildMax only has to be larger than
     // kMaxInfoRows: the rows past the fold are reasoned about by `total`, never materialised.
@@ -229,10 +229,19 @@ int chatInfoRows(const ChatInfo& in, const om::mc::ContactStore& s, InfoRow* out
         }
     }
 
-    // 5. the frame's size, and how many copies were heard. Both are live-radio facts: a restored record has
-    //    neither, and a zero would read as a measurement rather than as "not known".
+    // 5. the frame's size, the packet's SIGNAL RSSI (S524), and how many copies were heard. All are live-radio
+    //    facts: a restored record has none of them, and a zero would read as a measurement rather than "unknown".
     if (in.frame_len > 0) addFmt("Bytes", "%u B", (unsigned)in.frame_len);
     else add("Bytes", kNotKept);
+    if (in.restored) {
+        add("Signal", kNotKept);
+    } else if (in.signal_dbm != 0) {
+        char sv[16];
+        snprintf(sv, sizeof(sv), "%d dBm", (int)in.signal_dbm);
+        add("Signal", sv);
+    } else {
+        add("Signal", "unknown");
+    }
 
     // Copies: mc_store counts the EXTRA copies of an incoming frame (a frame heard once has copies == 0), while
     // for our own line it counts the echoes heard back. The short meta line (EST-462) already prints this number

@@ -29,8 +29,9 @@ const char* chipName();
 // Bytes queued to the C6, or -1. Puts the radio back into RX afterwards.
 int send(const uint8_t* data, size_t len);
 
-// One packet from the RX queue: length, or -1 if nothing arrived within wait_ms. rssi/snr may be null.
-int poll(uint8_t* buf, size_t cap, int* rssi_dbm, int* snr_db, uint32_t wait_ms);
+// One packet from the RX queue: length, or -1 if nothing arrived within wait_ms. rssi/snr/signal may be null.
+// S524: `signal_dbm` is the packet's SIGNAL RSSI in dBm (0 = unknown), through core/chat_meta's signalDbmFromRaw.
+int poll(uint8_t* buf, size_t cap, int* rssi_dbm, int* snr_db, uint32_t wait_ms, int* signal_dbm = nullptr);
 
 // Counters and the last packet's numbers, for the status line.
 uint32_t txCount();

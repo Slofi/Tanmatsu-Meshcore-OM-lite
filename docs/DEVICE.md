@@ -160,6 +160,19 @@ match either reading, so **we do not know which code the C6 firmware actually ru
 **Ask for Nicolai:** which source the shipped C6 radio firmware is built from, and whether the three conversions match
 the header. Until then OM Lite shows no RSSI and treats the SNR as unknown. *(Not sent yet; Filip sends it.)*
 
+**Addendum 2026-11-27 (S524, CD, written by Claude): the likely cause, and one number survives.** In the vendor's
+`esp32-component-sx126x` (0.3.0 here, and GitHub `main` unchanged on 2026-11-27) `sx126x_get_packet_status_lora`
+reads `result[2]`, `result[3]`, `result[4]`, but the same driver's `sx126x_get_rx_buffer_status` shows that
+`result[0]` is the chip's status byte and the data starts at `result[1]`. So GET_PACKET_STATUS is read one byte too
+far: "rssi" gets the SnrPkt byte, "snr" gets the SignalRssiPkt byte, "signal" gets a byte the chip never sent (0).
+Then the C6 side (`lora.c:441-443`) turns "rssi" (≤ 0) into a uint8 (0 on RISC-V), and "snr" into
+`int8(-SignalRssiPkt/2)` = **the packet's signal RSSI in whole dBm**. That explains every sample we have: raw RSSI 0
+and raw signal 0 on all 309 logged packets (the 9 logs in `measurements/` that carry the raw line), and the "SNR" byte spread -37 … -112,
+which as dBm is a plausible range (close nodes -37 … -72, distant repeaters -98 … -112). **Consequence:** the
+`snr_pkt_raw` byte IS usable as signal RSSI (dBm, 1 dB steps); the real SNR is lost on the C6 and cannot be
+recovered on the P4. **Not yet proven on the air:** check with a node at a known short distance (the L2 on the desk
+should read roughly -30 … -60). The Nicolai report should now name the off-by-one, not the float-to-byte theory alone.
+
 ## 6. Other facts read off this unit
 
 - LoRa: the radio reports **`SX1261 V2D 2D02`** (from the C6's lora coprocessor). ⚠️ **That string is the generic

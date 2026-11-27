@@ -429,6 +429,11 @@ void drawChat(Screen& s, const ChatView& v) {
 
     // S516/EST-478: Settings is the diamond in the page-key cluster; the old `, settings` chip is gone.
     static const HintItem hints_list[] = {{"Enter", "open"}, {"esc", "back"}, {"up/dn", "move"}, {"l/r", "column"}};
+    // S524: a focused DM card can be deleted with Backspace; the channel column has no delete, so it keeps the
+    // normal bar. Same chip style as the rest. S524 r2: the `l/r column` chip belongs here too; this page has the
+    // full bar since EST-482, so all five fit and none may be dropped.
+    static const HintItem hints_list_dm[] = {{"Enter", "open"}, {"esc", "back"},      {"up/dn", "move"},
+                                             {"l/r", "column"}, {"backspace", "delete"}};
     static const HintItem hints_open[] = {{"Enter", "send"}, {"esc", "back"}, {"type", "write"}};
     // S515/EST-469: three states of the open chat, each with the keys that actually work there. Up/Down no
     // longer SCROLL — that was S503's "up/dn scroll". Up enters the selection box, and the box is what moves.
@@ -439,7 +444,9 @@ void drawChat(Screen& s, const ChatView& v) {
     // does NOT send). Three chips, the same count as the normal composer's bar, so nothing is squeezed.
     static const HintItem hints_mention[] = {{"up/dn", "choose"}, {"Enter", "pick"}, {"esc", "close"}};
     // A DM thread types and sends exactly like a channel (EST-439), so the two open states share one hint bar.
-    if (!v.open)
+    if (!v.open && v.focus_col == mc::kColDms && v.dm_count > 0)
+        drawHintBar(s, tm::Page::Chat, hints_list_dm, 5);
+    else if (!v.open)
         drawHintBar(s, tm::Page::Chat, hints_list, 4);
     else if (v.info_open)
         drawHintBar(s, tm::Page::Chat, hints_info, 1);

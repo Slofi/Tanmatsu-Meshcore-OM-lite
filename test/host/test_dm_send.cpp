@@ -272,6 +272,20 @@ void testPending() {
     CHECK(id == 999);
 }
 
+// S524: deleting a thread must refuse while OUR DM to that peer is still waiting for its ACK or a retry.
+void testPendingForPeer() {
+    meshcore::DmPendingTable t;
+    uint8_t                    ack[4] = {1, 2, 3, 4};
+    uint8_t                    other[32] = {0};
+    other[0] = 0x5A;
+    CHECK(!meshcore::dmPendingForPeer(t, g_a));        // an empty table answers false
+    CHECK(meshcore::dmPendingBegin(t, g_a, 7, ack, 5000, false, 1000));
+    CHECK(meshcore::dmPendingForPeer(t, g_a));         // waiting for the ACK
+    CHECK(!meshcore::dmPendingForPeer(t, other));      // one peer's pending does not block another
+    CHECK(meshcore::dmPendingDrop(t, 7));
+    CHECK(!meshcore::dmPendingForPeer(t, g_a));        // dropped: no longer sending
+}
+
 // 5. The retry rule at exact instants: 3 attempts, the last is a flood, a failed direct clears the path.
 void testRetry() {
     meshcore::DmPendingTable t;
@@ -377,6 +391,7 @@ int main() {
     testComposeDirect();
     testPathRecv();
     testPending();
+    testPendingForPeer();
     testRetry();
     testTimeoutMath();
     testPendingDropAndDelay();

@@ -14,7 +14,8 @@
 //   · the reply prefix, in the MeshCore apps' own form ("@Name ", firmware/src/main.cpp:1175);
 //   · the Info sheet's lines, honest about what a restored record does NOT keep.
 //
-// No RSSI and no SNR anywhere: the C6's numbers are unusable (docs/DEVICE.md § 5b).
+// S524: the Signal row shows the packet's SIGNAL RSSI in dBm when it is known (Signal: -98 dBm), "not kept after
+// a restart" for a restored line, else "unknown". The raw RSSI and SNR fields stay unusable (docs/DEVICE.md § 5b).
 #pragma once
 
 #include <stddef.h>
@@ -129,6 +130,7 @@ struct ChatInfo {
     uint8_t      path_bytes = 0;
     uint8_t      path[meshcore::kMaxPath] = {0};
     uint16_t     frame_len  = 0;
+    int8_t       signal_dbm = 0;        // S524: the packet's SIGNAL RSSI in dBm; 0 = unknown
     uint16_t     copies     = 0;        // duplicates heard (incoming) / echoes of our frame (ours)
 };
 

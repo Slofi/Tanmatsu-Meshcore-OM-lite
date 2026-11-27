@@ -59,6 +59,20 @@ void releaseTable(Contact* p) {
     else free(p);
 }
 
+// S524: the message pools use the SAME allocator hook as the contact table (PSRAM on the device, malloc on the
+// host). They are allocated by their constructors, never a static array: main/mc_link.cpp installs the hook before
+// its globals are built (NodeTableInstaller is declared above g_messages).
+void* poolAlloc(size_t bytes) {
+    ContactMemAlloc fn = g_alloc != nullptr ? g_alloc : &defaultAlloc;
+    return fn(bytes);
+}
+
+void poolRelease(void* p) {
+    if (p == nullptr) return;
+    if (g_free != nullptr) g_free(p);
+    else free(p);
+}
+
 }  // namespace
 
 ContactStore::ContactStore() {
@@ -253,23 +267,109 @@ bool dmPeerKey(const ContactStore& s, const uint8_t pub[32], char* name, size_t 
     return true;
 }
 
-uint32_t messagesPush(MessageRing& r, const Message& msg) {
-    size_t slot;
-    if (r.count < kMaxMessages) {
-        slot = (r.head + r.count) % kMaxMessages;
-        r.count++;
-    } else {
-        slot = r.head;                       // ring full: overwrite the OLDEST, which is what a log does
-        r.head = (r.head + 1) % kMaxMessages;
+MessageRing::MessageRing() {
+    m    = static_cast<Message*>(poolAlloc(kMessagePool * sizeof(Message)));
+    pool = (m != nullptr) ? kMessagePool : 0;
+}
+
+MessageRing::~MessageRing() {
+    poolRelease(m);
+    m    = nullptr;
+    pool = 0;
+    count = 0;
+}
+
+MessageRing::MessageRing(const MessageRing& o) : MessageRing() {
+    const size_t n = (o.count < pool) ? o.count : pool;
+    if (m != nullptr && o.m != nullptr) {
+        for (size_t i = 0; i < n; i++) m[i] = o.m[i];
     }
-    r.m[slot] = msg;
-    r.m[slot].seq = ++r.next_seq;   // ids start at 1, so a zeroed ReadState means "nothing read"
-    return r.m[slot].seq;
+    count    = n;
+    next_seq = o.next_seq;
+}
+
+MessageRing& MessageRing::operator=(const MessageRing& o) {
+    if (this == &o) return *this;
+    const size_t n = (o.count < pool) ? o.count : pool;
+    if (m != nullptr && o.m != nullptr) {
+        for (size_t i = 0; i < n; i++) m[i] = o.m[i];
+    }
+    count    = n;
+    next_seq = o.next_seq;
+    return *this;
+}
+
+uint32_t messagesPush(MessageRing& r, const Message& msg) {
+    if (r.m == nullptr || r.pool == 0) return 0;   // the allocation failed: the store is honestly empty
+
+    // How many messages this message's own channel holds, and where its oldest is.
+    size_t same_count = 0;
+    size_t same_oldest = 0;
+    bool   same_seen = false;
+    for (size_t i = 0; i < r.count; i++) {
+        if (r.m[i].channel != msg.channel) continue;
+        if (!same_seen) {
+            same_seen   = true;
+            same_oldest = i;
+        }
+        same_count++;
+    }
+
+    if (same_count >= kMaxMessages) {
+        // The chat itself is full: its own oldest goes.
+        if (same_oldest + 1 < r.count) {
+            memmove(&r.m[same_oldest], &r.m[same_oldest + 1], (r.count - same_oldest - 1) * sizeof(Message));
+        }
+        r.count--;
+    } else if (r.count >= r.pool) {
+        // The pool is full and this chat still has room: drop the oldest message of the chat holding the MOST.
+        // Ties go to the chat whose oldest message is oldest (the first maximum in oldest-first order).
+        size_t best_oldest = 0;
+        size_t best_count  = 0;
+        bool   best_found  = false;
+        for (size_t i = 0; i < r.count; i++) {
+            const uint8_t ch = r.m[i].channel;
+            bool appeared = false;
+            for (size_t j = 0; j < i; j++) {
+                if (r.m[j].channel == ch) {
+                    appeared = true;
+                    break;
+                }
+            }
+            if (appeared) continue;
+            size_t n = 0;
+            for (size_t j = i; j < r.count; j++) {
+                if (r.m[j].channel == ch) n++;
+            }
+            if (!best_found || n > best_count) {
+                best_found  = true;
+                best_count  = n;
+                best_oldest = i;
+            }
+        }
+        if (best_found) {
+            if (best_oldest + 1 < r.count) {
+                memmove(&r.m[best_oldest], &r.m[best_oldest + 1],
+                        (r.count - best_oldest - 1) * sizeof(Message));
+            }
+            r.count--;
+        }
+    }
+
+    r.m[r.count] = msg;
+    r.m[r.count].seq = ++r.next_seq;   // ids start at 1, so a zeroed ReadState means "nothing read"
+    r.count++;
+    return r.m[r.count - 1].seq;
 }
 
 const Message* messagesAt(const MessageRing& r, size_t i) {
-    if (i >= r.count) return nullptr;
-    return &r.m[(r.head + i) % kMaxMessages];
+    if (r.m == nullptr || i >= r.count) return nullptr;
+    return &r.m[i];
+}
+
+Message* messagesAt(MessageRing& r, size_t i) {
+    if (r.m == nullptr || i >= r.count) return nullptr;
+    return &r.m[i];
 }
 
 size_t messagesForChannel(const MessageRing& r, uint8_t ch, int* out, size_t max_out) {
@@ -355,23 +455,36 @@ void unreadTotals(const MessageRing& r, const ReadState& rs, size_t channel_coun
 // ------------------------------------------------------------------------------------- direct messages (S513/EST-434)
 // The same ring rule as channels: overwrite the OLDEST when full, ids start at 1 so a zeroed seen point means
 // "nothing read". A thread is not a second ring — it is this ring filtered by the peer's public key.
-uint32_t dmPush(DmRing& r, const DmMessage& msg) {
-    size_t slot;
-    if (r.count < kMaxDms) {
-        slot = (r.head + r.count) % kMaxDms;
-        r.count++;
-    } else {
-        slot = r.head;
-        r.head = (r.head + 1) % kMaxDms;
-    }
-    r.m[slot] = msg;
-    r.m[slot].seq = ++r.next_seq;
-    return r.m[slot].seq;
+DmRing::DmRing() {
+    m    = static_cast<DmMessage*>(poolAlloc(kDmPool * sizeof(DmMessage)));
+    pool = (m != nullptr) ? kDmPool : 0;
 }
 
-const DmMessage* dmAt(const DmRing& r, size_t i) {
-    if (i >= r.count) return nullptr;
-    return &r.m[(r.head + i) % kMaxDms];
+DmRing::~DmRing() {
+    poolRelease(m);
+    m    = nullptr;
+    pool = 0;
+    count = 0;
+}
+
+DmRing::DmRing(const DmRing& o) : DmRing() {
+    const size_t n = (o.count < pool) ? o.count : pool;
+    if (m != nullptr && o.m != nullptr) {
+        for (size_t i = 0; i < n; i++) m[i] = o.m[i];
+    }
+    count    = n;
+    next_seq = o.next_seq;
+}
+
+DmRing& DmRing::operator=(const DmRing& o) {
+    if (this == &o) return *this;
+    const size_t n = (o.count < pool) ? o.count : pool;
+    if (m != nullptr && o.m != nullptr) {
+        for (size_t i = 0; i < n; i++) m[i] = o.m[i];
+    }
+    count    = n;
+    next_seq = o.next_seq;
+    return *this;
 }
 
 namespace {
@@ -379,6 +492,75 @@ namespace {
 bool samePub(const uint8_t* a, const uint8_t* b) { return a != nullptr && b != nullptr && memcmp(a, b, 32) == 0; }
 
 }  // namespace
+
+uint32_t dmPush(DmRing& r, const DmMessage& msg) {
+    if (r.m == nullptr || r.pool == 0) return 0;   // the allocation failed: the store is honestly empty
+
+    // The message's own thread: exactly dmForPeer()'s grouping (the full peer bytes).
+    size_t same_count  = 0;
+    size_t same_oldest = 0;
+    bool   same_seen   = false;
+    for (size_t i = 0; i < r.count; i++) {
+        if (!samePub(r.m[i].peer_pub, msg.peer_pub)) continue;
+        if (!same_seen) {
+            same_seen   = true;
+            same_oldest = i;
+        }
+        same_count++;
+    }
+
+    if (same_count >= kMaxDms) {
+        if (same_oldest + 1 < r.count) {
+            memmove(&r.m[same_oldest], &r.m[same_oldest + 1], (r.count - same_oldest - 1) * sizeof(DmMessage));
+        }
+        r.count--;
+    } else if (r.count >= r.pool) {
+        size_t best_oldest = 0;
+        size_t best_count  = 0;
+        bool   best_found  = false;
+        for (size_t i = 0; i < r.count; i++) {
+            bool appeared = false;
+            for (size_t j = 0; j < i; j++) {
+                if (samePub(r.m[j].peer_pub, r.m[i].peer_pub)) {
+                    appeared = true;
+                    break;
+                }
+            }
+            if (appeared) continue;
+            size_t n = 0;
+            for (size_t j = i; j < r.count; j++) {
+                if (samePub(r.m[j].peer_pub, r.m[i].peer_pub)) n++;
+            }
+            if (!best_found || n > best_count) {
+                best_found  = true;
+                best_count  = n;
+                best_oldest = i;
+            }
+        }
+        if (best_found) {
+            if (best_oldest + 1 < r.count) {
+                memmove(&r.m[best_oldest], &r.m[best_oldest + 1],
+                        (r.count - best_oldest - 1) * sizeof(DmMessage));
+            }
+            r.count--;
+        }
+    }
+
+    r.m[r.count] = msg;
+    r.m[r.count].seq = ++r.next_seq;
+    r.count++;
+    return r.m[r.count - 1].seq;
+}
+
+const DmMessage* dmAt(const DmRing& r, size_t i) {
+    if (r.m == nullptr || i >= r.count) return nullptr;
+    return &r.m[i];
+}
+
+DmMessage* dmAt(DmRing& r, size_t i) {
+    if (r.m == nullptr || i >= r.count) return nullptr;
+    return &r.m[i];
+}
 
 size_t dmForPeer(const DmRing& r, const uint8_t pub[32], int* out, size_t max_out) {
     if (pub == nullptr || out == nullptr) return 0;
@@ -388,6 +570,53 @@ size_t dmForPeer(const DmRing& r, const uint8_t pub[32], int* out, size_t max_ou
         if (samePub(m->peer_pub, pub)) out[n++] = (int)i;
     }
     return n;
+}
+
+size_t dmDeletePeer(DmRing& r, ContactStore& s, const uint8_t pub[32]) {
+    if (pub == nullptr || r.m == nullptr) return 0;
+    size_t kept = 0;
+    for (size_t i = 0; i < r.count; i++) {
+        if (samePub(r.m[i].peer_pub, pub)) continue;   // this thread's line goes
+        if (kept != i) r.m[kept] = r.m[i];              // others keep their order
+        kept++;
+    }
+    const size_t removed = r.count - kept;
+    r.count              = kept;
+    if (removed == 0) return 0;   // an empty or unknown thread changes nothing
+
+    // The contact row is the thread's seen point; the node itself is NOT deleted and the radio list is untouched.
+    const int ci = contactsFind(s, pub);
+    if (ci >= 0) {
+        s.c[ci].dm_seen     = 0;
+        s.c[ci].dm_seen_log = 0;
+        s.c[ci].dm_log_next = 1;
+    }
+    return removed;
+}
+
+// S524 r2: drop a merged thread's OLDEST lines until it holds at most `keep`, leaving every other thread in its
+// own order. The pool is compacted in place, so the ring stays "oldest first, no holes" like every other writer.
+size_t dmTrimPeer(DmRing& r, const uint8_t pub[32], size_t keep) {
+    if (pub == nullptr || r.m == nullptr) return 0;
+    size_t thread = 0;
+    for (size_t i = 0; i < r.count; i++) {
+        if (samePub(r.m[i].peer_pub, pub)) thread++;
+    }
+    if (thread <= keep) return 0;   // within the per-thread cap: nothing to do
+
+    size_t first_drop = thread - keep;   // how many of this thread's oldest lines go
+    size_t kept       = 0;
+    for (size_t i = 0; i < r.count; i++) {
+        if (samePub(r.m[i].peer_pub, pub) && first_drop > 0) {
+            first_drop--;   // this is one of the thread's oldest: drop it
+            continue;
+        }
+        if (kept != i) r.m[kept] = r.m[i];   // everyone else keeps its order
+        kept++;
+    }
+    const size_t removed = r.count - kept;
+    r.count              = kept;
+    return removed;
 }
 
 uint32_t dmUnreadForPeer(const DmRing& r, const ContactStore& s, const uint8_t pub[32]) {

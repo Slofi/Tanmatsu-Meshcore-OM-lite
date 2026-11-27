@@ -36,12 +36,17 @@ constexpr size_t kMaxRadioNvs  = 32;
 // Kept as an alias so every existing user of kMaxContacts keeps working at the new capacity; the name is what
 // the pages and the codecs were written against, and renaming 30 call sites would only add diff noise.
 constexpr size_t kMaxContacts  = kMaxNodes;
-constexpr size_t kMaxMessages  = 64;    // across all channels; the oldest goes when it is full
+// S524: these two are now PER CHAT, not one ring across every chat. Each channel keeps its own newest 64, each
+// DM thread its own newest 64; the pools below are the RAM that makes that possible.
+constexpr size_t kMaxChannels  = 8;     // matches meshcore::kMaxChannels
+constexpr size_t kMaxMessages  = 64;    // per channel (and the per-view cap)
+constexpr size_t kMaxDms       = 64;    // per DM thread (and the per-view cap)
+constexpr size_t kMessagePool  = kMaxChannels * kMaxMessages;   // 8 * 64 = 512
+constexpr size_t kDmPool       = 512;   // 8 * 64: the same room for threads, allocated
 constexpr size_t kNameBytes    = 24;    // "TNMT (SI)" plus a NUL, the same width mc_link uses
 constexpr size_t kTextBytes    = 160;   // one MeshCore group text, in bytes
 constexpr size_t kMaxPathHops  = 8;
 constexpr uint8_t kOutPathUnknown = 0xFF;   // OUT_PATH_UNKNOWN (ContactInfo.h; MeshCore.h:19) — never a route
-constexpr size_t kMaxChannels  = 8;     // matches meshcore::kMaxChannels
 
 // MeshCore's advert type, low bits of the flags byte (AdvertDataHelpers: CHAT 1, REPEATER 2, ROOM 3, SENSOR 4).
 enum class NodeType : uint8_t { Chat = 1, Repeater = 2, Room = 3, Sensor = 4 };
@@ -187,6 +192,9 @@ struct Message {
     // Bytes and route are live-radio facts; the L2 record keeps neither, so they stay 0/Unknown after a restart.
     uint16_t  frame_len = 0;     // the number the RX/TX log prints
     RouteType route     = RouteType::Unknown;
+    // S524: the packet's SIGNAL RSSI in dBm (see chat_meta.h::signalDbmFromRaw), 0 = unknown. A live-radio fact:
+    // the L2's SD record does not carry it, so a restored line stays 0.
+    int8_t    signal_dbm = 0;
     // Copies heard: incoming = duplicate frames of this message; outgoing = our own frame heard back (the 0x42
     // self-echo). Counted by the seen ring, never invented for a restored line.
     uint16_t copies = 0;
@@ -203,22 +211,30 @@ struct Message {
     bool     restored = false;
 };
 
+// S524: a POOL of kMessagePool messages, held oldest-first (index 0 is the oldest). It is allocated, not a static
+// array: main/mc_link.cpp installs the PSRAM allocator through setContactAlloc() before this global is built, and
+// the host tests fall back to malloc. Push evicts the oldest message of the SAME channel first; only when the
+// whole pool is full does it take the oldest message of the chat that holds the most.
 struct MessageRing {
-    Message  m[kMaxMessages];
-    size_t   head = 0;      // index of the OLDEST
-    size_t   count = 0;
-    uint32_t next_seq = 0;  // the id the next pushed message gets
+    Message* m        = nullptr;   // kMessagePool slots (PSRAM on the device)
+    size_t   pool     = 0;         // slots `m` can hold; 0 means the allocation failed
+    size_t   count    = 0;         // messages held, oldest first
+    uint32_t next_seq = 0;         // the id the next pushed message gets
+
+    MessageRing();
+    ~MessageRing();
+    MessageRing(const MessageRing& o);
+    MessageRing& operator=(const MessageRing& o);
 };
 
 uint32_t       messagesPush(MessageRing& r, const Message& msg);   // returns the id the message got
 const Message* messagesAt(const MessageRing& r, size_t i);   // 0 = oldest retained
+Message*       messagesAt(MessageRing& r, size_t i);         // the same, for the copy counter
 
 // --------------------------------------------------------------------------------- direct-message threads (S513/EST-434)
 // A DM is not a channel message with a different label: it belongs to ONE contact, it is acknowledged on the air,
 // and it is stored in that contact's own log (item 4). The RAM shape matches: one ring of messages, each tagged
-// with the peer's full public key, so a thread is a filtered view and no per-thread ring has to be allocated.
-constexpr size_t kMaxDms = 64;   // all threads together; the oldest goes when it is full (the channel rule)
-
+// with the peer's full public key, so a thread is a filtered view over one allocated pool.
 struct DmMessage {
     uint32_t seq = 0;           // assigned by dmPush: monotonic, the thing unread is counted against
     uint8_t  peer_pub[32] = {0};
@@ -238,6 +254,7 @@ struct DmMessage {
     uint8_t  path[meshcore::kMaxPath] = {0};
     uint16_t  frame_len = 0;
     RouteType route     = RouteType::Unknown;
+    int8_t    signal_dbm = 0;   // S524: the packet's SIGNAL RSSI in dBm, 0 = unknown; not in the SD record
     uint16_t  copies    = 0;
     uint32_t  frame_fp  = 0;
     uint32_t log_id = 0;        // id in that contact's log file (item 4), 0 = not written
@@ -249,18 +266,41 @@ struct DmMessage {
     bool restored = false;
 };
 
+// S524: a POOL of kDmPool messages, oldest first, allocated exactly like MessageRing. A thread is identified the
+// same way dmForPeer() matches one: the peer bytes, compared in full (a prefix-only restored thread is its own
+// thread until an advert rebinds it).
 struct DmRing {
-    DmMessage m[kMaxDms];
-    size_t    head = 0;
-    size_t    count = 0;
-    uint32_t  next_seq = 0;
+    DmMessage* m        = nullptr;   // kDmPool slots (PSRAM on the device)
+    size_t     pool     = 0;
+    size_t     count    = 0;
+    uint32_t   next_seq = 0;
+
+    DmRing();
+    ~DmRing();
+    DmRing(const DmRing& o);
+    DmRing& operator=(const DmRing& o);
 };
 
 uint32_t        dmPush(DmRing& r, const DmMessage& msg);
 const DmMessage* dmAt(const DmRing& r, size_t i);
+DmMessage*       dmAt(DmRing& r, size_t i);
 
 // Indices of one peer's messages, oldest first. Returns how many were written.
 size_t dmForPeer(const DmRing& r, const uint8_t pub[32], int* out, size_t max_out);
+
+// S524: delete a whole DM conversation from RAM and reset the contact's log ids. Removes every message whose peer
+// matches `pub` exactly as dmForPeer() groups them; other threads keep their messages and order. When a contact
+// row exists and something was removed, dm_seen = dm_seen_log = 0 and dm_log_next = 1 (the node itself stays).
+// Returns how many messages were removed; an empty or unknown thread removes 0 and changes nothing.
+size_t dmDeletePeer(DmRing& r, ContactStore& s, const uint8_t pub[32]);
+
+// S524 r2: a MERGED thread can hold more than kMaxDms. rebindRestoredDmPeer() rewrites a prefix-only restored
+// thread's peer to the full key; when newer messages from that peer were already in the pool under the full key,
+// the two groups become ONE thread of up to 2 x kMaxDms. dmForPeer() is oldest first and the view caps at
+// max_out, so without a trim the user would see the OLDEST 64 and the newest would be hidden. Removes that peer's
+// oldest messages until the thread holds at most `keep`; every other thread keeps its order (the pool is
+// compacted). Returns how many were removed; a thread already within `keep` removes 0.
+size_t dmTrimPeer(DmRing& r, const uint8_t pub[32], size_t keep);
 
 // A peer's messages newer than its contact row's `dm_seen`. The contact row is the seen point (item 3); a peer
 // that is not in the table cannot have a thread yet, so the answer is 0 rather than a guess.
