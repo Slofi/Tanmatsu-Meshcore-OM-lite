@@ -12,18 +12,23 @@ uint32_t readLe32(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-// BaseChatMesh.cpp:244-248. The hash covers the plaintext UP TO the text (timestamp + flags + text, no NUL) and
-// then the SENDER's public key, so only the sender's own key can produce an ACK the sender will accept. Byte 4 is
-// the extended attempt byte that sits just after the text's NUL; byte 5 is random and is the caller's.
-void buildAck(const uint8_t* plain, size_t plain_len, size_t text_end, const uint8_t peer_pub[kPubKeyBytes],
-              uint8_t random_byte, uint8_t ack[kAckBytes]) {
-    uint8_t buf[5 + kMaxText + kPubKeyBytes];
-    const size_t n = text_end;   // 5 + text_len, checked by the caller
+// helpers/BaseChatMesh.cpp:244-248 (PLAIN) and :294-297 (SIGNED_PLAIN). Both hash the plaintext UP TO the text
+// (timestamp + flags [+ author prefix] + text, no NUL) and then a public key; which key differs:
+//   · PLAIN: the SENDER's (peer) key, so the peer's own node can produce the ACK it waits for;
+//   · SIGNED_PLAIN: OUR OWN key (`self_id.pub_key` in MeshCore, the receiver), because the peer we opened the
+//     frame against is the room server, not the author. The room server computes the same hash with the
+//     recipient's key, and only 4 bytes are hashed into the ACK — there is no extended-attempt byte and no
+//     random byte for this type (BaseChatMesh.cpp:296-305).
+void buildAck(const uint8_t* plain, size_t plain_len, size_t text_end, const uint8_t hash_pub[kPubKeyBytes],
+              uint8_t random_byte, uint8_t ack[kAckBytes], uint8_t* ack_len) {
+    uint8_t buf[9 + kMaxText + kPubKeyBytes];
+    const size_t n = text_end;   // 5 or 9 + text_len, checked by the caller
     memcpy(buf, plain, n);
-    memcpy(buf + n, peer_pub, kPubKeyBytes);
+    memcpy(buf + n, hash_pub, kPubKeyBytes);
     uint8_t full[32];
     (void)sha256(buf, n + kPubKeyBytes, full);
     memcpy(ack, full, 4);
+    if (ack_len != nullptr) *ack_len = 4;
     // One past the NUL is inside the (zero-padded) decrypted block; if a short frame left it outside, use 0
     // rather than reading past the buffer — the S513 rule.
     ack[4] = (text_end + 1 < plain_len) ? plain[text_end + 1] : 0;
@@ -69,18 +74,39 @@ bool dmOpen(const Identity& self, const View& pkt, const uint8_t* peer_pubs, siz
         m.txt_type  = (uint8_t)(plain[4] >> 2);
         m.attempt   = (uint8_t)(plain[4] & 0x03);
 
+        // S525: a SIGNED_PLAIN DM (what a MeshCore room server sends its clients, BaseChatMesh.cpp:290-293) puts
+        // the AUTHOR's 4-byte public-key prefix at plain[5..8] and the text from plain[9]; a PLAIN DM's text is
+        // at plain[5]. v94 read every type at 5, so a room message showed the author bytes as garbage text and
+        // answered with an ACK the room server never matches.
+        const size_t text_start = (m.txt_type == kTxtTypeSignedPlain) ? 9 : 5;
+        if (n < text_start + 1) continue;   // not even one text byte: refuse, never over-read
+
+        m.author_valid = (m.txt_type == kTxtTypeSignedPlain);
+        if (m.author_valid) memcpy(m.author, &plain[5], 4);
+
         // The text ends at the first NUL inside the decrypted block (MeshCore zero-pads the last block).
-        size_t end = 5;
+        size_t end = text_start;
         while (end < n && plain[end] != '\0') end++;
-        const size_t text_len = end - 5;
+        const size_t text_len = end - text_start;
         if (text_len > kMaxText) continue;   // longer than MeshCore's MAX_TEXT_LEN: refuse, do not cut blindly
+        // A signed-plain frame with only the timestamp/flags/author header (its tail is the cipher's zero padding)
+        // is not a message: refuse it rather than turn padding into an empty line.
+        if (m.txt_type == kTxtTypeSignedPlain && text_len == 0) continue;
 
         m.text_len = (uint16_t)text_len;
-        memcpy(m.text, &plain[5], text_len);
+        memcpy(m.text, &plain[text_start], text_len);
         m.text[text_len] = '\0';
 
         if (m.txt_type == kTxtTypePlain) {
-            buildAck(plain, n, end, peer, random_byte, m.ack);
+            m.ack_len = (uint8_t)kAckBytes;
+            buildAck(plain, n, end, peer, random_byte, m.ack, nullptr);
+            m.ack_valid = true;
+        } else if (m.txt_type == kTxtTypeSignedPlain) {
+            // BaseChatMesh.cpp:295-297: 4 bytes, hashed with OUR key (`self_id.pub_key`), no extended-attempt
+            // byte and no random byte. The room server checks exactly this against the recipient (us).
+            buildAck(plain, n, end, self.pub, random_byte, m.ack, &m.ack_len);
+            m.ack[4] = 0;
+            m.ack[5] = 0;
             m.ack_valid = true;
         }
         *out = m;
@@ -90,18 +116,20 @@ bool dmOpen(const Identity& self, const View& pkt, const uint8_t* peer_pubs, siz
 }
 
 size_t dmBuildAck(const uint8_t* out_path, uint8_t out_path_len, const uint8_t ack[kAckBytes], uint8_t* out,
-                  size_t out_size) {
+                  size_t out_size, uint8_t ack_len) {
     if (ack == nullptr || out == nullptr) return 0;
-    if (kAckBytes > kMaxPayload) return 0;
+    if (ack_len < 4 || ack_len > kAckBytes) return 0;
+    if (ack_len > kMaxPayload) return 0;
 
     if (out_path == nullptr) {
         // OUT_PATH_UNKNOWN: sendAckTo takes the createAck() branch and floods it (BaseChatMesh.cpp:44-47). A
-        // fresh 2-byte-hash flood, exactly like our other floods; the payload is the 6 ACK bytes and nothing else.
-        const size_t need = 2 + kAckBytes;
+        // fresh 2-byte-hash flood, exactly like our other floods; the payload is the ACK bytes and nothing else
+        // (6 for PLAIN, 4 for SIGNED_PLAIN — BaseChatMesh.cpp:256 and :305).
+        const size_t need = 2 + ack_len;
         if (need > out_size) return 0;
         out[0] = (uint8_t)((kTypeAck << 2) | kRouteFlood);
         out[1] = (uint8_t)((2 - 1) << 6);   // 2-byte hashes, count 0
-        memcpy(&out[2], ack, kAckBytes);
+        memcpy(&out[2], ack, ack_len);
         return need;
     }
 
@@ -110,33 +138,34 @@ size_t dmBuildAck(const uint8_t* out_path, uint8_t out_path_len, const uint8_t a
     const uint8_t hash_count = (uint8_t)(out_path_len & 63);
     const size_t  path_bytes = (size_t)hash_count * hash_size;
     if (path_bytes > kMaxPath) return 0;
-    const size_t need = 2 + path_bytes + kAckBytes;
+    const size_t need = 2 + path_bytes + ack_len;
     if (need > out_size) return 0;
 
     out[0] = (uint8_t)((kTypeAck << 2) | kRouteDirect);   // Mesh.cpp:565 + sendDirect's route bits
     out[1] = out_path_len;                                // the route the contact stored, copied back
     if (path_bytes > 0) memcpy(&out[2], out_path, path_bytes);
-    memcpy(&out[2 + path_bytes], ack, kAckBytes);
+    memcpy(&out[2 + path_bytes], ack, ack_len);
     return need;
 }
 
 size_t dmBuildPathReturn(const View& arrived, uint8_t peer_src_hash, const uint8_t self_pub[kPubKeyBytes],
                          const uint8_t secret[kSecretBytes], const uint8_t ack[kAckBytes], uint8_t* out,
-                         size_t out_size) {
+                         size_t out_size, uint8_t ack_len) {
     if (self_pub == nullptr || secret == nullptr || ack == nullptr || out == nullptr) return 0;
     if (arrived.path_bytes > 0 && arrived.path == nullptr) return 0;
+    if (ack_len < 4 || ack_len > kAckBytes) return 0;
 
     // createPathReturn's size check: path bytes + extra + path_len byte + extra_type byte + 2 hashes <= the
     // payload MeshCore will accept (MAX_PACKET_PAYLOAD - 2 - CIPHER_BLOCK_SIZE, Mesh.cpp:440).
-    const size_t data_len = 1 + arrived.path_bytes + 1 + kAckBytes;
-    if (arrived.path_bytes + kAckBytes + 5 > kMaxPayload - 2 - kBlockBytes) return 0;
+    const size_t data_len = 1 + arrived.path_bytes + 1 + ack_len;
+    if (arrived.path_bytes + (size_t)ack_len + 5 > kMaxPayload - 2 - kBlockBytes) return 0;
     if (data_len > kMaxPayload) return 0;
 
     uint8_t data[kMaxPayload];
     data[0] = arrived.path_len;   // the route TO us: this is what the sender stores as out_path
     if (arrived.path_bytes > 0) memcpy(&data[1], arrived.path, arrived.path_bytes);
     data[1 + arrived.path_bytes] = kTypeAck;   // extra_type (Mesh.cpp:466)
-    memcpy(&data[2 + arrived.path_bytes], ack, kAckBytes);
+    memcpy(&data[2 + arrived.path_bytes], ack, ack_len);
 
     uint8_t sealed[kMaxPayload];
     const size_t sealed_len = sealPayload(secret, sealed, sizeof(sealed), data, data_len);

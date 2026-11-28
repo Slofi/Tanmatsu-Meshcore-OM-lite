@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "mc_crypto.h"   // S525: the ACK rule is re-assembled here, independently of dmOpen/buildAck
 #include "mc_dm.h"
 #include "mc_identity.h"
 
@@ -101,6 +102,18 @@ const char* kPathReturn = "21402903ce1a62aab0bfad6d34b6f03762ad85f964f0";
 const char* kFloodAck = "0d40f976f1cc005a";
 // A stored route (path_len 0x41, bytes ab cd): the DIRECT ACK copies it back before the 6 ACK bytes.
 const char* kDirectAck = "0e41abcdf976f1cc005a";
+
+// S525: SIGNED_PLAIN (what a MeshCore room server sends its clients, BaseChatMesh.cpp:290-293). Plaintext:
+// ts 1750000000 LE + flags 0x09 (attempt 1, type 2) + A's 4-byte key prefix 29acbae1 + "hello from A".
+// v94 read plain[5..] for every type: the shifted bytes are 29 ac ba e1 "hello from A", i.e. garbage text.
+const char* kFrameSigned =
+    "094003295a95cf29f3fdedd058eaa796103e6629d215747ebce720a7063a3ed22d5d494c9f54";
+const char* kSignedPlainHex = "80e14e680929acbae168656c6c6f2066726f6d2041";
+// sha256(plaintext || OUR pub_key)[0..3] (MeshCore's signed-plain rule, :296-297), then the two zero bytes this
+// type does not use. Python hashlib oracle: 6083cd70.
+const char* kSignedAck = "6083cd700000";
+// The same signed-plain header with NO text (its tail is AES zero padding): must be refused, not shown empty.
+const char* kFrameSignedShort = "094003298befb9a1a1239f74522b16e9f9adbff9042d";
 
 meshcore::Identity g_self;
 uint8_t             g_a[32], g_b[32], g_c[32];
@@ -267,6 +280,55 @@ void testBounds() {
     CHECK(!meshcore::dmOpen(g_self, v, g_a, 1, 0x5A, nullptr));
 }
 
+// S525: a room server's SIGNED_PLAIN DM. Text at plain[9], author prefix at plain[5..8], ACK = 4 bytes hashed
+// with OUR key. The old decode read plain[5..] (got 29 ac ba e1 "hello from A"); the want is the text alone.
+void testSignedPlain() {
+    meshcore::DmMessage m;
+    CHECK(openFrame(kFrameSigned, g_a, 1, &m));
+    CHECK(m.peer == 0);
+    CHECK(m.timestamp == 1750000000u);
+    CHECK(m.txt_type == meshcore::kTxtTypeSignedPlain);
+    CHECK(m.attempt == 1);
+    CHECK_STR(m.text, "hello from A");   // got under v94: the four author bytes, then the text
+    CHECK(m.text_len == 12);
+    CHECK(m.author_valid);
+    CHECK(m.author[0] == 0x29 && m.author[1] == 0xac && m.author[2] == 0xba && m.author[3] == 0xe1);
+
+    // The ACK the room server expects: sha256(ts||flags||author||text || OUR pub_key)[0..3], 4 bytes only.
+    CHECK(m.ack_valid);
+    CHECK(m.ack_len == 4);
+    char hex[16];
+    toHex(hex, m.ack, 6);
+    CHECK_STR(hex, kSignedAck);
+
+    // Assemble the same hash here from the rule, NOT through buildAck: the bytes are fixed above and the key is
+    // g_self.pub, exactly what BaseChatMesh.cpp:296 passes as self_id.pub_key.
+    uint8_t plain[64];
+    const size_t plain_len = fromHex(plain, sizeof(plain), kSignedPlainHex);
+    CHECK(plain_len == 21);   // 4 ts + 1 flags + 4 author + 12 text
+    uint8_t buf[sizeof(plain) + 32];
+    memcpy(buf, plain, plain_len);
+    memcpy(buf + plain_len, g_self.pub, 32);
+    uint8_t full[32];
+    CHECK(meshcore::sha256(buf, plain_len + 32, full));
+    char ack_hex[9];
+    toHex(ack_hex, full, 4);
+    CHECK_STR(ack_hex, "6083cd70");
+
+    // Our own key as author = the room echoing our own line back: recognisable, so it is not a new incoming line.
+    CHECK(meshcore::dmAuthorIsSelf(g_self.pub, g_self.pub));
+    CHECK(!meshcore::dmAuthorIsSelf(m.author, g_self.pub));
+
+    // A header-only signed-plain frame: the decrypted tail is AES padding, not text. Refused.
+    meshcore::DmMessage empty;
+    CHECK(!openFrame(kFrameSignedShort, g_a, 1, &empty));
+
+    // A truncated signed-plain frame (half a cipher block) is refused by the layout check before any read.
+    char cut[24];
+    snprintf(cut, sizeof(cut), "%.20s", kFrameSigned);
+    CHECK(!openFrame(cut, g_a, 1, &empty));
+}
+
 }  // namespace
 
 int main() {
@@ -276,6 +338,7 @@ int main() {
     testDestHash();
     testTwoContactsOneHashByte();
     testNonPlainIsNotAcked();
+    testSignedPlain();
     testAckBuilders();
     testBounds();
     printf("test_dm: %d checks, %d failures\n", g_checks, g_failures);

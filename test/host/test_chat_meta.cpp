@@ -296,6 +296,35 @@ void test_clip_never_overlaps_you() {
     CHECK(right - max_w >= 76);                        // and never leaves the body column
 }
 
+// S525: the SIGNED_PLAIN author prefix (4 bytes) obeys pathHopLabel's honesty rule: a name only for exactly one
+// full-key contact, otherwise the 8 lowercase hex digits.
+void test_author_one_match_is_a_name() {
+    om::mc::ContactStore s;
+    const uint8_t        prefix[4] = {0x29, 0xac, 0xba, 0xe1};
+    addContact(s, prefix, 4, "ANNA");
+    char out[40];
+    CHECK_EQ(om::mc::authorLabel(s, prefix, out, sizeof(out)), true);
+    CHECK_STR(out, "ANNA");
+}
+
+void test_author_two_matches_is_hex() {
+    om::mc::ContactStore s;
+    const uint8_t        prefix[4] = {0x29, 0xac, 0xba, 0xe1};
+    addContact(s, prefix, 4, "ANNA", 0);
+    addContact(s, prefix, 4, "ANNA-2", 7);
+    char out[40];
+    CHECK_EQ(om::mc::authorLabel(s, prefix, out, sizeof(out)), false);
+    CHECK_STR(out, "29acbae1");   // never a guess between two
+}
+
+void test_author_no_match_is_hex() {
+    om::mc::ContactStore s;
+    const uint8_t        prefix[4] = {0x29, 0xac, 0xba, 0xe1};
+    char                 out[40];
+    CHECK_EQ(om::mc::authorLabel(s, prefix, out, sizeof(out)), false);
+    CHECK_STR(out, "29acbae1");
+}
+
 }  // namespace
 
 int main() {
@@ -320,6 +349,9 @@ int main() {
     test_formatter_own_restored_is_empty();
     test_clip_never_reaches_the_age_column();
     test_clip_never_overlaps_you();
+    test_author_one_match_is_a_name();
+    test_author_two_matches_is_hex();
+    test_author_no_match_is_hex();
 
     printf("test_chat_meta: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

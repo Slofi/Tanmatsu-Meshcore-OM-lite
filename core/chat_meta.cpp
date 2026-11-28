@@ -48,7 +48,8 @@ int signalDbmFromSnrX10(int snr_x10) {
 bool pathHopLabel(const ContactStore& s, const uint8_t* hash, uint8_t len, char* out, size_t cap) {
     if (out == nullptr || cap == 0) return false;
     out[0] = '\0';
-    if (hash == nullptr || len < 1 || len > 3) return false;
+    // 4 bytes too: S525's SIGNED_PLAIN author prefix uses the same rule through authorLabel() below.
+    if (hash == nullptr || len < 1 || len > 4) return false;
 
     int    match = -1;
     size_t found = 0;
@@ -73,6 +74,13 @@ bool pathHopLabel(const ContactStore& s, const uint8_t* hash, uint8_t len, char*
         n += (size_t)w;
     }
     return false;
+}
+
+bool authorLabel(const ContactStore& s, const uint8_t prefix[4], char* out, size_t cap) {
+    // S525: the author of a SIGNED_PLAIN room message is only a 4-byte public-key prefix on the air
+    // (BaseChatMesh.cpp:293). Same honesty rule as a path hop: a name only when EXACTLY ONE full-key contact
+    // starts with those bytes, otherwise the 8 lowercase hex digits themselves. Never a guess.
+    return pathHopLabel(s, prefix, 4, out, cap);
 }
 
 void chatMetaText(const MsgMeta& m, char* out, size_t cap) {

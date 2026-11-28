@@ -57,6 +57,11 @@ struct MsgMeta {
 // nobody, because picking one would be a guess. Returns true when the label is a contact's name.
 bool pathHopLabel(const ContactStore& s, const uint8_t* hash, uint8_t len, char* out, size_t cap);
 
+// S525: a SIGNED_PLAIN room message names its author with a 4-byte public-key prefix. The label follows the
+// SAME rule as a path hop: the contact's name only when exactly one full-key contact starts with those bytes,
+// else the 8 lowercase hex digits. Returns true when it is a name.
+bool authorLabel(const ContactStore& s, const uint8_t prefix[4], char* out, size_t cap);
+
 // The dim text drawn after the sender (incoming) or left of "you" (our own), WITHOUT a leading separator:
 //   incoming: "direct" / "3 hops via TEST-RPT-A" [+ " · -98 dBm"] [+ " · heard 2×"]
 //   our own:  [" · repeated 2×"]                     (no bytes; the delivery word stays after the time)

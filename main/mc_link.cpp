@@ -36,6 +36,7 @@
 #include "channel_scope.h"   // S513/EST-440: per-channel flood scope, ported from the L2's S509
 #include "channel_admin.h"    // S514/EST-446: add/rename/remove a channel, and the safe NVS rewrite
 #include "mc_dm.h"      // S513/EST-433/434: TXT_MSG open + the two reply frames
+#include "chat_meta.h"  // S525: authorLabel, the signed-plain author's name-or-hex rule
 #include "dm_send.h"    // S513/EST-436/439: compose, the PATH parser, the pending/ACK table and the retry rule
 #include "radio_link.h"
 #include "audio_out.h"     // S514/EST-450: the notification sounds (queue-only, never blocks this task)
@@ -1849,6 +1850,26 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
             return;
         }
 
+        // S525: a SIGNED_PLAIN DM is what a MeshCore room server sends its subscribers. `dm.peer` is the ROOM
+        // SERVER (the contact that sealed the frame); the person is only the 4-byte public-key prefix the frame
+        // carries. Name it when exactly one contact matches, else its 8 hex digits, and show "Name: text" — the
+        // SD record has no field for a second key (mc_store.h DmMessage / historyEncodeDm carry the peer only),
+        // so the displayed form IS the stored text; the format does not change.
+        char        line_text[sizeof(dm.text) + 40];
+        const char* shown_text = dm.text;
+        if (dm.author_valid) {
+            char author[kNameBytes];
+            {
+                StoreLock l;
+                om::mc::authorLabel(g_contacts, dm.author, author, sizeof(author));
+            }
+            snprintf(line_text, sizeof(line_text), "%s: %s", author, dm.text);
+            shown_text = line_text;
+        }
+        // Our own line echoed back by the room (author == our key): it is already stored once as outgoing, so it
+        // must not become a second, incoming line. It is still ACKed below — the room server waits for that.
+        const bool own_echo = dm.author_valid && meshcore::dmAuthorIsSelf(dm.author, g_id.pub);
+
         const uint8_t* peer_pub = &peer_pubs[(size_t)dm.peer * meshcore::kPubKeyBytes];
         char           peer_name[kNameBytes];
         snprintf(peer_name, sizeof(peer_name), "%s", &peer_names[(size_t)dm.peer * kNameBytes]);
@@ -1857,10 +1878,15 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
             snprintf(peer_name, sizeof(peer_name), "%02x%02x%02x%02x", peer_pub[0], peer_pub[1], peer_pub[2],
                      peer_pub[3]);
         }
-        ESP_LOGI(TAG, "DM from \"%s\": %s  (ts %u, %d dBm, snr %d dB, %u B, %s)", peer_name, dm.text,
+        ESP_LOGI(TAG, "DM from \"%s\": %s  (ts %u, %d dBm, snr %d dB, %u B, %s)", peer_name, shown_text,
                  (unsigned)dm.timestamp, rssi_dbm, snr_db, (unsigned)len,
                  v.path_bytes == 0 ? "direct" : "flood");
 
+        if (own_echo) {
+            // The room server's copy of OUR line (author == us): no second line, no sound, no pop-up. It still
+            // reaches the ACK below, which is what the room server waits for.
+            ESP_LOGI(TAG, "DM: own line echoed back by the room, not shown again");
+        } else {
         {
             StoreLock l;
             rxLogAnnotate(g_rx, meshcore::frameFingerprint(v), (uint8_t)RxKind::Dm, peer_name);
@@ -1874,7 +1900,7 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
             m.signal_dbm = signalForLine(signal_dbm);   // S524: the time row's -98 dBm
             // S515/EST-462: the DM's own real path and frame length, exactly as the RX log line prints it.
             takeWirePath(v, len, m);
-            snprintf(m.text, sizeof(m.text), "%.*s", (int)(sizeof(m.text) - 1), dm.text);
+            snprintf(m.text, sizeof(m.text), "%.*s", (int)(sizeof(m.text) - 1), shown_text);
             // Item 4: the thread's log is dm-<pubkey[0..3] 8 hex>. Its id is per file, kept on the contact row so
             // evicting the ring cannot reset the numbering; a message that could not be written keeps log_id 0
             // and can never be what the seen point names (the same rule as channels, S503).
@@ -1899,10 +1925,11 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
         // same chat is open" and "not while the screen is off"; our own echo never got here (seen ring).
         // S516/EST-481: a message that mentions US says so (the "@[<us>]" form or the plain L2 form).
         {
-            const bool mentions_me = om::ui::mentionsUs(dm.text, nodeName());
+            const bool mentions_me = om::ui::mentionsUs(shown_text, nodeName());
             char       head[64];
             snprintf(head, sizeof(head), "DM \xc2\xb7 %s%s", peer_name, mentions_me ? " \xc2\xb7 mentions you" : "");
-            om::ui::msgPopupOffer(head, dm.text, om::ui::PopupChat::Dm, 0, peer_pub);
+            om::ui::msgPopupOffer(head, shown_text, om::ui::PopupChat::Dm, 0, peer_pub);
+        }
         }
 
         if (!dm.ack_valid) {
@@ -1918,7 +1945,8 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
             // A flood arrival gets a PATH packet carrying the route back plus the ACK (createPathReturn).
             uint8_t secret[meshcore::kSecretBytes];
             if (meshcore::identitySharedSecret(g_id, peer_pub, secret)) {
-                n = meshcore::dmBuildPathReturn(v, peer_pub[0], g_id.pub, secret, dm.ack, frame, sizeof(frame));
+                n = meshcore::dmBuildPathReturn(v, peer_pub[0], g_id.pub, secret, dm.ack, frame, sizeof(frame),
+                                                dm.ack_len);
             }
         } else {
             // A direct arrival is answered with createAck (BaseChatMesh.cpp:43-58). If we have learned a route to
@@ -1936,7 +1964,7 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
                 }
             }
             n = meshcore::dmBuildAck(ack_path_len == kOutPathUnknown ? nullptr : ack_path, ack_path_len, dm.ack,
-                                     frame, sizeof(frame));
+                                     frame, sizeof(frame), dm.ack_len);
         }
         if (n == 0) {
             ESP_LOGW(TAG, "DM: could not build the %s reply", v.route() == meshcore::kRouteFlood ? "path return"

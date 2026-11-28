@@ -49,7 +49,7 @@ inline bool isRepeaterCliText(uint8_t txt_type) {
     return txt_type == kTxtTypeCliData || txt_type == kTxtTypeCliCommand;
 }
 
-constexpr size_t kAckBytes     = 6;   // BaseChatMesh.cpp:244-248
+constexpr size_t kAckBytes     = 6;   // BaseChatMesh.cpp:244-248 (PLAIN; SIGNED_PLAIN sends only 4)
 constexpr size_t kPathHashSize = 1;   // PATH_HASH_SIZE (MeshCore.h:18), the dest/src hashes in the payload
 
 // One opened TXT_MSG. `peer` is the index into the caller's contact array, never a hash (two contacts can share
@@ -61,10 +61,24 @@ struct DmMessage {
     uint8_t  attempt   = 0;
     uint16_t text_len  = 0;
     char     text[kMaxText + 1] = {0};
-    // Valid only for TXT_TYPE_PLAIN, which is the only type MeshCore acknowledges (BaseChatMesh.cpp:244).
+    // S525: SIGNED_PLAIN only — the author's 4-byte public-key prefix, plain[5..8]. The peer we opened against is
+    // the ROOM SERVER; the person who wrote the line is named by these bytes (BaseChatMesh.cpp:293).
+    bool     author_valid = false;
+    uint8_t  author[4] = {0};
+    // Valid for TXT_TYPE_PLAIN and TXT_TYPE_SIGNED_PLAIN, the two types MeshCore acknowledges
+    // (BaseChatMesh.cpp:244-256 and :295-305). `ack_len` is 6 for PLAIN, 4 for SIGNED_PLAIN.
     bool     ack_valid = false;
+    uint8_t  ack_len   = 0;
     uint8_t  ack[kAckBytes] = {0};
 };
+
+// True when a signed-plain author prefix is OUR OWN key: the room server echoing back a line we sent. The caller
+// can then skip the new-incoming-line path (we store our own posts once, on send).
+inline bool dmAuthorIsSelf(const uint8_t author[4], const uint8_t self_pub[kPubKeyBytes]) {
+    return author != nullptr && self_pub != nullptr &&
+           author[0] == self_pub[0] && author[1] == self_pub[1] && author[2] == self_pub[2] &&
+           author[3] == self_pub[3];
+}
 
 // Open a TXT_MSG frame against `peer_count` contacts packed as 32-byte public keys (`peer_pubs + 32*i`).
 // False when: the frame is not TXT_MSG, dest_hash is not ours, no contact with that src_hash exists, or no MAC
@@ -73,23 +87,23 @@ struct DmMessage {
 bool dmOpen(const Identity& self, const View& pkt, const uint8_t* peer_pubs, size_t peer_count,
             uint8_t random_byte, DmMessage* out);
 
-// The plain ACK of a DIRECT arrival, as BaseChatMesh::sendAckTo (BaseChatMesh.cpp:43-58) sends it:
+// The ACK of a DIRECT arrival, as BaseChatMesh::sendAckTo (BaseChatMesh.cpp:43-58) sends it:
 //   · `out_path` nullptr = the contact's route is still OUT_PATH_UNKNOWN (we do not store PATH packets yet):
 //     upstream then sends createAck() as a FLOOD (Mesh.cpp:560-573 + sendFloodScoped), so the frame is
-//         header (ACK << 2) | flood, path_len 0x40 (2-byte hashes, count 0), payload = the 6 ACK bytes.
+//         header (ACK << 2) | flood, path_len 0x40 (2-byte hashes, count 0), payload = the ACK bytes.
 //   · otherwise `out_path_len` is the contact's stored path_len byte (hash mode in bits 6-7, count in 0-5) and
 //     `out_path` its path bytes; the frame is a DIRECT one that copies that route back (Mesh.cpp:693-712).
-// The later PATH-slice only has to pass the stored route in; nothing else here changes.
+// `ack_len` defaults to the 6-byte PLAIN ACK; a SIGNED_PLAIN arrival passes its DmMessage::ack_len (4).
 size_t dmBuildAck(const uint8_t* out_path, uint8_t out_path_len, const uint8_t ack[kAckBytes], uint8_t* out,
-                  size_t out_size);
+                  size_t out_size, uint8_t ack_len = kAckBytes);
 
 // The path return of a FLOOD arrival: a PATH packet that carries the route back TO us and the ACK as its extra
 // data, exactly as createPathReturn builds it (Mesh.cpp:448-486):
-//   payload = dest_hash(1) src_hash(1) + encryptThenMAC(secret, path_len || path || 0x03 || ack6)
+//   payload = dest_hash(1) src_hash(1) + encryptThenMAC(secret, path_len || path || 0x03 || ack)
 // The frame itself is a fresh flood (2-byte path hashes, count 0), which is what sendFlood does to it
 // (Mesh.cpp:641-676). `peer_src_hash` is the sender's pub_key[0] from the received payload, `self_pub` ours.
 size_t dmBuildPathReturn(const View& arrived, uint8_t peer_src_hash, const uint8_t self_pub[kPubKeyBytes],
                          const uint8_t secret[kSecretBytes], const uint8_t ack[kAckBytes], uint8_t* out,
-                         size_t out_size);
+                         size_t out_size, uint8_t ack_len = kAckBytes);
 
 }  // namespace meshcore

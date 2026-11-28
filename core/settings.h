@@ -735,6 +735,6 @@ constexpr bool advertScheduleDue(uint32_t interval_s, uint32_t elapsed_s, bool e
 }
 
 // The image's version, shown in General > DEVICE. One constant: the next ticket bumps this line.
-constexpr const char* kAppVersion = "94";   // S525 v94 (DeepSeek r6): Settings › General › Screen brightness (10..100 %, default 100, applied at once, one coalesced NVS byte mcset/bright, restored after a screen-off). v93: OUR own receive SNR shown as signal dBm
+constexpr const char* kAppVersion = "95";   // S525 v95 (DeepSeek r7): a MeshCore room server's SIGNED_PLAIN DM is decoded at plain[9] (author prefix plain[5..8]), shown "Name: text" in the room's thread, and ACKed with the 4-byte hash over the plaintext + OUR key (BaseChatMesh.cpp:290-305). v94: Settings › General › Screen brightness (10..100 %, default 100, applied at once, one coalesced NVS byte mcset/bright, restored after a screen-off). v93: OUR own receive SNR shown as signal dBm
 
 }  // namespace tm
