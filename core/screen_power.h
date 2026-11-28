@@ -33,7 +33,9 @@ namespace ui {
 // S525: how long the power button must be held for the app to start a power-off. The CH32 cuts power at
 // ~550 ms (its own 10 x 50 ms scan count); this leaves ~300 ms for the sound, the frame and the call. Named
 // here, not in main.cpp, because the state machine is what decides; the [power] up log is how we tune it.
-constexpr uint32_t kPowerHoldMs = 250;
+// S525 v90 (Claude): 250 -> 220. Filip's six taps on v89 measured 101-155 ms; every ms saved here is goodbye time
+// before the CH32's cut. 65 ms of margin covers the CH32's 50 ms input-register step.
+constexpr uint32_t kPowerHoldMs = 220;
 
 // One input fact. The caller classifies the BSP event; nothing here knows a key code.
 enum class ScreenEv : uint8_t {

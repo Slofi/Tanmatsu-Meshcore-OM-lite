@@ -3523,11 +3523,11 @@ extern "C" void app_main(void) {
     auto powerOffSequence = [&](bool clean) {
         if (powering_off) return;
         const int64_t t0_us = esp_timer_get_time();
+        // a. the goodbye phrase FIRST, before even the log line (v89 on the glass: the hold queued it 60 ms after
+        //    its own log, and the cut came before a sample played). It is pre-rendered since v90.
+        const uint32_t sound_ms = om::audioout::playShutdown();
         powering_off = true;   // no new SD/NVS write from the main task past this line
         ESP_LOGI(TAG, "[power] %s: powering off", clean ? "sheet" : "hold");
-
-        // a. the goodbye phrase first, at the stored volume.
-        const uint32_t sound_ms = om::audioout::playShutdown();
         // b. if the screen was off, light it: the frame below is for the user, not for a dark panel.
         if (g_screen_power.off) {
             g_screen_power.off = false;
@@ -3552,8 +3552,14 @@ extern "C" void app_main(void) {
         //    function never returns and the bsp_power_off line never appears — that is the expected case.
         //    S525 review: at least 300 ms from the start, so the frame is readable with the sound off too.
         uint32_t want_ms = sound_ms > 0 ? sound_ms + om::audioout::kAmpSettleMs + 30u : 0u;
-        if (want_ms < 300u) want_ms = 300u;
-        if (want_ms > 400u) want_ms = 400u;
+        if (clean) {
+            // v90 (Filip on v89: "notice is up for very short time, no time to read"): the sheet path has no CH32
+            // cut behind it, so the frame stays 1.5 s, the S501 rule for the "Back to the menu" frame.
+            if (want_ms < 1500u) want_ms = 1500u;
+        } else {
+            if (want_ms < 300u) want_ms = 300u;
+            if (want_ms > 400u) want_ms = 400u;
+        }
         const uint32_t spent_ms = (uint32_t)((esp_timer_get_time() - t0_us) / 1000);
         if (spent_ms < want_ms) vTaskDelay(pdMS_TO_TICKS(want_ms - spent_ms));
         const esp_err_t rc = bsp_power_off(false);

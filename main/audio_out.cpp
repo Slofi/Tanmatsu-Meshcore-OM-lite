@@ -63,6 +63,13 @@ uint32_t          s_lastVolumeTickMs = 0;   // S516/EST-478
 bool              s_volumeTickEver = false;
 uint32_t          s_played = 0;
 uint32_t          s_dropped = 0;
+// S525 (Claude, after Filip's "there is no sound"): the goodbye phrase is rendered ONCE at begin(), because
+// "Soft Lo" takes ~62 ms to render (render_us=61678 in the S524 logs) and the CH32 cuts a hold ~550 ms after
+// the press: the v89 hold queued it at +320 ms and the cut came first. A request with this event byte plays
+// the ready buffer and skips the render.
+constexpr uint8_t kPrerenderedEvent = 0xFF;
+int16_t*          s_shutBuf = nullptr;
+int               s_shutN   = 0;
 
 uint32_t nowMs() { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -125,7 +132,10 @@ void audioTask(void*) {
 
     om::sound::RenderInfo info{};
     const int64_t renderStart = esp_timer_get_time();
-    const int n = om::sound::renderSound(soundId, s_buf, s_bufSamples, &info);
+    const bool    pre = (req.event == kPrerenderedEvent && s_shutBuf != nullptr && s_shutN > 0);
+    const int16_t* src = pre ? s_shutBuf : s_buf;
+    const int n = pre ? s_shutN : om::sound::renderSound(soundId, s_buf, s_bufSamples, &info);
+    if (pre) info.samples = s_shutN;
     const int64_t renderUs = esp_timer_get_time() - renderStart;
     if (n <= 0) {
       ESP_LOGW(TAG, "render failed for sound %u", (unsigned)soundId);
@@ -135,13 +145,13 @@ void audioTask(void*) {
     bsp_audio_set_volume(tm::soundcfg::bspVolumeForRegister(tm::soundcfg::volumeRegister(om::soundstore::settings().volume)));
     bsp_audio_set_amplifier(true);
     vTaskDelay(pdMS_TO_TICKS(kAmpSettleMs));
-    const bool wrote = writeMono(s_buf, n);
+    const bool wrote = writeMono(src, n);
     if (wrote) writeTailSilence();
     bsp_audio_set_amplifier(false);
 
     ++s_played;
     ESP_LOGI(TAG, "play %s sound=%u \"%s\" samples=%d peak=%d render_us=%lld stack=%u",
-             tm::soundcfg::eventKey((tm::soundcfg::Event)req.event), (unsigned)soundId,
+             pre ? "shutdown" : tm::soundcfg::eventKey((tm::soundcfg::Event)req.event), (unsigned)soundId,
              om::sound::soundName(soundId) != nullptr ? om::sound::soundName(soundId) : "?",
              info.samples, info.peak, (long long)renderUs,
              (unsigned)(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t)));
@@ -225,6 +235,20 @@ bool begin() {
     return false;
   }
 
+  // S525: the goodbye phrase, rendered now so a power-off hold plays it without the ~62 ms render.
+  {
+    const int cap = (int)((om::sound::kRate * 400u) / 1000u);   // 400 ms is ample for the 250 ms phrase
+    s_shutBuf = (int16_t*)heap_caps_malloc((size_t)cap * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_shutBuf != nullptr) {
+      s_shutN = om::sound::renderSound(tm::soundcfg::kShutdownSound, s_shutBuf, cap, nullptr);
+      if (s_shutN <= 0) {
+        heap_caps_free(s_shutBuf);
+        s_shutBuf = nullptr;
+        s_shutN   = 0;
+      }
+    }
+    ESP_LOGI(TAG, "shutdown phrase %s (%d samples)", s_shutN > 0 ? "pre-rendered" : "NOT pre-rendered", s_shutN);
+  }
   s_lastPlayMs = nowMs() - tm::soundcfg::kSoundMinGapMs;
   s_ready      = true;
   ESP_LOGI(TAG, "audio up: %u Hz, %d samples (%u B) in %s, queue %d, volume %u", (unsigned)om::sound::kRate,
@@ -292,7 +316,7 @@ uint32_t playShutdown() {
     return 0;
   }
   const uint8_t id = tm::soundcfg::kShutdownSound;
-  if (!enqueue(id, (uint8_t)tm::soundcfg::Event::Sent)) return 0;
+  if (!enqueue(id, s_shutN > 0 ? kPrerenderedEvent : (uint8_t)tm::soundcfg::Event::Sent)) return 0;
   s_lastPlayMs = nowMs();
   const uint32_t ms = (uint32_t)om::sound::soundMs(id);
   ESP_LOGI(TAG, "shutdown sound queued: sound=%u \"%s\" %lu ms", (unsigned)id,

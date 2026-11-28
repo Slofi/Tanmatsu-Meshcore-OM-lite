@@ -190,8 +190,8 @@ void shutdownPhraseIsSoftLo() {
         CHECK(strcmp(om::sound::soundName(tm::soundcfg::kShutdownSound), "Soft Lo") == 0);
     }
     CHECK_EQ(om::sound::soundMs(tm::soundcfg::kShutdownSound), 250);
-    // The hold mark itself: 250 ms is ~half the CH32's ~550 ms cut, leaving the app its ~300 ms.
-    CHECK_EQ((int)om::ui::kPowerHoldMs, 250);
+    // The hold mark itself: 220 ms since v90 (Filip's taps measured 101-155 ms), well before the CH32's ~550 ms cut.
+    CHECK_EQ((int)om::ui::kPowerHoldMs, 220);
 }
 
 }  // namespace
