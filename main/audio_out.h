@@ -39,12 +39,25 @@ bool preview(uint8_t soundId);
 // 0..100, the BSP's codec volume.
 void setVolume(uint8_t percent);
 
+// The amplifier's settle time before the first sample. The L2 waits 250 ms after enabling its ES8311
+// amplifier; this is a different amp behind the CH32, and 30 ms is the first value to verify on the glass
+// (the synth's own 2..14 ms attack is the rest of the anti-click story). Public because the S525 shutdown
+// waits for it too: one number, not two.
+constexpr uint32_t kAmpSettleMs = 30;
+
 // S516/EST-478: a volume key changed the level. Apply the new codec volume and play ONE short tick at it
 // through the existing queue/synth path ("Soft Tick", the L2's Sent default). Nothing is played when the
 // level is 0 (Muted) or the Sound master switch is Off — the volume still moves; the caller's pop-up says
 // so. Its own ~10/s ceiling is only a guard against a repeating key; it does not touch the notification
 // events' 400 ms gate.
 bool volumeTick(uint8_t percent);
+
+// S525: the goodbye phrase on a power-off hold, queued FIRST (before the screen and the frame) because the CH32
+// may cut power ~300 ms later. The L2's fixed "Soft Lo" (sound_events.h::kShutdownSound), bypassing the 400 ms
+// notification gate (this is an explicit state change, not a burst) but NOT the Sound master switch or volume 0.
+// Returns the phrase's length in ms when it was queued, and 0 when it was not (not ready, Sound off, volume 0,
+// or a full queue): the caller waits exactly that long plus the amp settle and then powers off.
+uint32_t playShutdown();
 
 uint32_t playedCount();
 uint32_t droppedCount();

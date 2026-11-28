@@ -41,10 +41,7 @@ const char* TAG = "tm/aud";
 
 constexpr int kQueueLen = 3;   // one playing + a couple waiting; a full queue drops the newest
 constexpr int kStageFrames = 256;
-// The L2 waits 250 ms after enabling its ES8311 amplifier. This is a different amp behind the CH32;
-// 30 ms is the first value to verify on the glass, and the synth's own 2..14 ms attack is the rest of
-// the anti-click story. No sound ever starts or ends on a non-zero sample.
-constexpr int kAmpSettleMs = 30;
+// kAmpSettleMs is the header's: a caller that must not cut a phrase short (the S525 shutdown) waits for it too.
 constexpr int kTailSilenceMs = 30;
 // S516/EST-478: the volume tick's own floor. The key repeat is capped at ~6/s, so this is only a guard
 // against a repeat arriving twice; it is separate from the 400 ms notification gate.
@@ -282,6 +279,25 @@ bool volumeTick(uint8_t percent) {
   s_lastVolumeTickMs = now;
   s_volumeTickEver   = true;
   return true;
+}
+
+// S525: the hold's goodbye. No 400 ms gate (an explicit state change, and a burst cannot reach this path), but
+// the Sound master switch and volume 0 are silence: the caller still draws the frame and powers off. The event
+// byte is only the audio task's log key; "Sent" is the closest existing key and no policy reads it here.
+uint32_t playShutdown() {
+  if (!s_ready) return 0;
+  const tm::soundcfg::SoundSettings& st = om::soundstore::settings();
+  if (!st.master || st.volume == 0) {
+    ESP_LOGI(TAG, "shutdown sound skipped (%s)", !st.master ? "Sound off" : "volume 0");
+    return 0;
+  }
+  const uint8_t id = tm::soundcfg::kShutdownSound;
+  if (!enqueue(id, (uint8_t)tm::soundcfg::Event::Sent)) return 0;
+  s_lastPlayMs = nowMs();
+  const uint32_t ms = (uint32_t)om::sound::soundMs(id);
+  ESP_LOGI(TAG, "shutdown sound queued: sound=%u \"%s\" %lu ms", (unsigned)id,
+           om::sound::soundName(id) != nullptr ? om::sound::soundName(id) : "?", (unsigned long)ms);
+  return ms;
 }
 
 uint32_t playedCount() { return s_played; }

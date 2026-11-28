@@ -76,7 +76,16 @@ struct SettingsView {
   bool confirm_danger = false;
   // S515/EST-467: the sheet opens with Cancel focused; Left/Right move it. The drawer shows where the focus is.
   bool confirm_cancel = true;
+  // S525: an OPTIONAL third button, used ONLY by the Launcher's "Leave OM Lite?" sheet. nullptr is the old
+  // two-button sheet, drawn exactly as before (no other sheet passes this). When set, the row is
+  // Cancel (left), this button (middle), Apply (right), and `confirm_pick` says which is focused:
+  // kConfirmPickCancel / kConfirmPickAlt / kConfirmPickApply.
+  const char* confirm_alt  = nullptr;
+  uint8_t     confirm_pick = 2;   // kConfirmPickApply: Enter's default is the sheet's main action
 };
+
+// S525: the three-button sheet's focus indices (only read when confirm_alt != nullptr).
+enum ConfirmPick : uint8_t { kConfirmPickCancel = 0, kConfirmPickAlt = 1, kConfirmPickApply = 2 };
 
 // Draws a whole Settings frame into `s` (does not present it).
 void drawSettings(Screen& s, const SettingsView& v);

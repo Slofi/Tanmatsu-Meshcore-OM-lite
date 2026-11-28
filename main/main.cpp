@@ -1647,8 +1647,14 @@ extern "C" void app_main(void) {
     // S516 (Claude; Filip: "ESC on our launcher restarts Tanmatsu.. So pls add confirmation pop-up", and "this
     // time 'OK' can be default"): Esc on the Launcher asks first. The sheet opens on Leave (the one sheet that
     // does not start on Cancel); Left/Right move, Enter answers, a second Esc cancels. Closed on any page change.
-    bool              leave_confirm_open   = false;
-    bool              leave_confirm_cancel = false;   // false = "Leave" focused
+    bool              leave_confirm_open = false;
+    // S525: three choices now — 0 Cancel, 1 Power off, 2 Leave (om::ui::ConfirmPick). It opens on LEAVE, the
+    // one sheet that does not start on Cancel (Filip's rule for this sheet).
+    uint8_t           leave_confirm_pick = om::ui::kConfirmPickApply;
+    // S525: a hold's PowerOff is a one-way door. Once the goodbye has started, NOTHING on the main task may
+    // START a new SD/NVS write (the CH32 may cut mid-write; the files are cut-safe, but a new record is not
+    // wanted). Read by contactsPersistTick/saveMapLastView/volumeTick below.
+    bool              powering_off = false;
 
     auto refreshOmNumbers = [&]() {
         const size_t bytes = core.alloc().stats("om-lite").bytes;
@@ -3507,21 +3513,126 @@ extern "C" void app_main(void) {
         settings_frame.beginConfirm(row);
         dirty = true;
     };
+
+    // ---- S525: the one goodbye. Called from the hold tick and from the Launcher's "Power off" button.
+    // ORDER matters: the CH32 may cut ~300 ms after the hold, so the sound is queued FIRST, then the lights,
+    // then ONE full-screen frame, then the write flag, then the wait and the power-off call.
+    //  * `clean` is the Launcher path: a full save + unmount of /int happens BEFORE the sound (it writes).
+    //  * the hold path does NOT call nodeStorageShutdown: the cut may land mid-write, and the files are
+    //    cut-safe by design; it only stops the main task from STARTING a new write.
+    auto powerOffSequence = [&](bool clean) {
+        if (powering_off) return;
+        const int64_t t0_us = esp_timer_get_time();
+        powering_off = true;   // no new SD/NVS write from the main task past this line
+        ESP_LOGI(TAG, "[power] %s: powering off", clean ? "sheet" : "hold");
+
+        // a. the goodbye phrase first, at the stored volume.
+        const uint32_t sound_ms = om::audioout::playShutdown();
+        // b. if the screen was off, light it: the frame below is for the user, not for a dark panel.
+        if (g_screen_power.off) {
+            g_screen_power.off = false;
+            screenLightsOn();
+            om::led::setScreenOff(false);
+            ESP_LOGI(TAG, "[screen] on (power-off)");
+        }
+        // c. one full-screen frame.
+        g_screen.clear((uint16_t)kBg);
+        drawTextCentred(g_screen, Face::Row, kTmW / 2, 236, "Powering off", kInk);
+        drawTextCentred(g_screen, Face::Body, kTmW / 2, 268,
+                        "OM Lite is off the mesh until you switch the Tanmatsu on again.", kDim);
+        const bool shown = g_screen.present();
+        ESP_LOGI(TAG, "power-off frame drawn (panel blit %s)", shown ? "ok" : "REFUSED");
+        // d. the sheet path saves AFTER the words are on the glass (say it first, the leaveToLauncher rule), so
+        //    the sheet never sits frozen during the save. The hold path does not save (see above).
+        if (clean) {
+            om::mc::nodeStorageShutdown();
+            ESP_LOGI(TAG, "[power] sheet: storage shut down (full save, /int unmounted)");
+        }
+        // e. let the phrase play, then ask the CH32 to cut. If the hold's own ~550 ms cut comes first, this
+        //    function never returns and the bsp_power_off line never appears — that is the expected case.
+        //    S525 review: at least 300 ms from the start, so the frame is readable with the sound off too.
+        uint32_t want_ms = sound_ms > 0 ? sound_ms + om::audioout::kAmpSettleMs + 30u : 0u;
+        if (want_ms < 300u) want_ms = 300u;
+        if (want_ms > 400u) want_ms = 400u;
+        const uint32_t spent_ms = (uint32_t)((esp_timer_get_time() - t0_us) / 1000);
+        if (spent_ms < want_ms) vTaskDelay(pdMS_TO_TICKS(want_ms - spent_ms));
+        const esp_err_t rc = bsp_power_off(false);
+        ESP_LOGI(TAG, "[power] bsp_power_off rc=%d", (int)rc);
+        // S525 review: if the CH32 refused, do not leave the app stuck on "Powering off" with writes stopped
+        // and a dead power button. Hand everything back and say so.
+        vTaskDelay(pdMS_TO_TICKS(200));
+        powering_off                = false;
+        g_screen_power.powered_off  = false;
+        g_screen_power.held         = false;
+        om::ui::noticeSet("Power off failed: hold the power button", 3000);
+        dirty = true;
+        ESP_LOGW(TAG, "[power] still running after bsp_power_off: back to the app");
+    };
     for (;;) {
+        // S525: the hold clock, checked every pass. While the button is down the queue wait below is 20 ms, so
+        // this runs often enough that PowerOff lands at ~250 ms, before the CH32's ~550 ms cut.
+        // S525 review: only with the input queue EMPTY (a queued release must be seen first: the events carry no
+        // timestamp, so a busy loop would otherwise turn a tap into a hold) and only while a LIVE read of the
+        // button says it is still down. A failed read never powers off (the CH32 still cuts a real hold).
+        if (g_screen_power.heldDown() && g_input_queue && uxQueueMessagesWaiting(g_input_queue) == 0) {
+            const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+            if (g_screen_power.heldMs(now_ms) >= om::ui::kPowerHoldMs) {
+                bool live_down = false;
+                const esp_err_t rr = bsp_input_read_action(BSP_INPUT_ACTION_TYPE_POWER_BUTTON, &live_down);
+                if (rr == ESP_OK && live_down) {
+                    if (g_screen_power.tick(now_ms) == om::ui::ScreenAct::PowerOff) powerOffSequence(false);
+                } else if (rr == ESP_OK) {
+                    // The button is UP but its release is not queued yet (or was lost). It was a tap: act on it as
+                    // the release, here. The real release, if it comes, finds nothing held and is ignored.
+                    ESP_LOGI(TAG, "[power] up after %lu ms (tap, by live read)",
+                             (unsigned long)g_screen_power.heldMs(now_ms));
+                    const om::ui::ScreenAct a = g_screen_power.onEvent(om::ui::ScreenEv::PowerRelease, now_ms);
+                    if (a == om::ui::ScreenAct::Off) {
+                        screenLightsOff();
+                        om::led::setScreenOff(true);
+                        (void)om::ui::msgPopupPoll(now_ms, true, false, om::ui::PopupChat::None, 0, nullptr);
+                        ESP_LOGI(TAG, "[screen] off");
+                    } else if (a == om::ui::ScreenAct::OnByPower) {
+                        (void)om::ui::msgPopupPoll(now_ms, true, false, om::ui::PopupChat::None, 0, nullptr);
+                        om::led::setScreenOff(false);
+                        screenLightsOn();
+                        ESP_LOGI(TAG, "[screen] on (by power)");
+                        dirty = true;
+                    }
+                }
+                // A failed read: keep waiting for the event (20 ms passes); the CH32 still cuts a real hold.
+            }
+        }
         bsp_input_event_t ev = {};
         // While the map is filling in, wake up often so a decoded tile reaches the panel within a frame instead of
-        // waiting for the next 250 ms poll (S506). With nothing being fetched this is the old 250 ms.
-        const TickType_t wait = om::maplink::busy() ? pdMS_TO_TICKS(30) : pdMS_TO_TICKS(250);
+        // waiting for the next 250 ms poll (S506). With nothing being fetched this is the old 250 ms. S525: while
+        // the power button is down it is at most 20 ms, so the hold clock above is checked in time.
+        const TickType_t wait = g_screen_power.heldDown()
+                                    ? pdMS_TO_TICKS(20)
+                                    : (om::maplink::busy() ? pdMS_TO_TICKS(30) : pdMS_TO_TICKS(250));
         if (g_input_queue && xQueueReceive(g_input_queue, &ev, wait) == pdTRUE) {
             logInputEvent(ev);
-            // ---- S515/EST-461: the power button and the screen-off state machine (core/screen_power.h).
-            // Press toggles; the release edge is never acted on; while OFF every KEY is SWALLOWED and the screen
-            // stays dark (Filip, S515: the power button is also a key-lock for transport, only it wakes the
-            // screen). An arriving message never comes through here at all, so it cannot wake the panel.
+            // ---- S515/EST-461 / S525: the power button and the screen state machine (core/screen_power.h).
+            // A PRESS only remembers the time; a SHORT TAP toggles the screen on the RELEASE; a HOLD (250 ms)
+            // calls PowerOff ONCE, performed by powerOffSequence() below. While OFF every KEY is SWALLOWED and
+            // the screen stays dark (Filip, S515: the power button is also a key-lock for transport, only it
+            // wakes the screen). An arriving message never comes through here at all, so it cannot wake the
+            // panel.
             if (ev.type == INPUT_EVENT_TYPE_ACTION) {
                 if (ev.args_action.type == BSP_INPUT_ACTION_TYPE_POWER_BUTTON) {
+                    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+                    const bool     down   = ev.args_action.state;
+                    if (down) {
+                        ESP_LOGI(TAG, "[power] down");
+                    } else {
+                        // Read the held time BEFORE the event moves the state. The suffix is how we tune
+                        // kPowerHoldMs from real taps: a hold that already started the goodbye says so.
+                        const uint32_t held = g_screen_power.heldMs(now_ms);
+                        ESP_LOGI(TAG, "[power] up after %lu ms (%s)", (unsigned long)held,
+                                 g_screen_power.powered_off ? "after power-off started" : "tap");
+                    }
                     const om::ui::ScreenAct act = g_screen_power.onEvent(
-                        ev.args_action.state ? om::ui::ScreenEv::PowerPress : om::ui::ScreenEv::PowerRelease);
+                        down ? om::ui::ScreenEv::PowerPress : om::ui::ScreenEv::PowerRelease, now_ms);
                     if (act == om::ui::ScreenAct::Off) {
                         screenLightsOff();
                         // S515/EST-468: tell the LED task at the EDGE, not at the next 250 ms poll, so a blink
@@ -3543,6 +3654,9 @@ extern "C" void app_main(void) {
                         screenLightsOn();
                         ESP_LOGI(TAG, "[screen] on (by power)");
                         dirty = true;   // one repaint of the page the user left
+                    } else if (act == om::ui::ScreenAct::PowerOff) {
+                        // A hold whose release reached kPowerHoldMs before tick() did: still a hold, never a tap.
+                        powerOffSequence(false);
                     }
                 }
                 continue;   // no other action event is a key (audio jack, PMIC faults)
@@ -3550,7 +3664,7 @@ extern "C" void app_main(void) {
             if (g_screen_power.off &&
                 (ev.type == INPUT_EVENT_TYPE_NAVIGATION || ev.type == INPUT_EVENT_TYPE_KEYBOARD ||
                  ev.type == INPUT_EVENT_TYPE_SCANCODE)) {
-                (void)g_screen_power.onEvent(om::ui::ScreenEv::Key);   // Swallow: locked, stays dark
+                (void)g_screen_power.onEvent(om::ui::ScreenEv::Key, 0);   // Swallow: locked, stays dark
                 continue;   // a key while locked does NOTHING
             }
             const tm::Page page_now = core.router().current();
@@ -5264,13 +5378,33 @@ extern "C" void app_main(void) {
                         // is S501's, untouched.
                         if (leave_confirm_open) {
                             // S516: the sheet owns every key while it is up (nothing behind it moves).
-                            if (k == tm::Key::Left || k == tm::Key::Right) {
-                                leave_confirm_cancel = !leave_confirm_cancel;
-                                dirty                = true;
-                            } else if (k == tm::Key::Enter && !leave_confirm_cancel) {
-                                ESP_LOGI(TAG, "leaving to the stock launcher (confirmed)");
-                                leaveToLauncher();
-                            } else if (k == tm::Key::Enter || k == tm::Key::Esc) {
+                            // S525: THREE buttons now. Default is LEAVE (kConfirmPickApply); Left/Right walk
+                            // Cancel -> Power off -> Leave and wrap; Esc is Cancel exactly as before.
+                            if (k == tm::Key::Left) {
+                                leave_confirm_pick = (leave_confirm_pick == om::ui::kConfirmPickCancel)
+                                                         ? (uint8_t)om::ui::kConfirmPickApply
+                                                         : (uint8_t)(leave_confirm_pick - 1);
+                                dirty = true;
+                            } else if (k == tm::Key::Right) {
+                                leave_confirm_pick = (leave_confirm_pick == om::ui::kConfirmPickApply)
+                                                         ? (uint8_t)om::ui::kConfirmPickCancel
+                                                         : (uint8_t)(leave_confirm_pick + 1);
+                                dirty = true;
+                            } else if (k == tm::Key::Enter) {
+                                if (leave_confirm_pick == om::ui::kConfirmPickAlt) {
+                                    leave_confirm_open = false;
+                                    ESP_LOGI(TAG, "power off from the launcher sheet (confirmed)");
+                                    powerOffSequence(true);   // full save + unmount /int first
+                                } else if (leave_confirm_pick == om::ui::kConfirmPickApply) {
+                                    leave_confirm_open = false;
+                                    ESP_LOGI(TAG, "leaving to the stock launcher (confirmed)");
+                                    leaveToLauncher();
+                                } else {
+                                    leave_confirm_open = false;
+                                    dirty              = true;
+                                    ESP_LOGI(TAG, "leave: cancelled, OM Lite stays");
+                                }
+                            } else if (k == tm::Key::Esc) {
                                 leave_confirm_open = false;
                                 dirty              = true;
                                 ESP_LOGI(TAG, "leave: cancelled, OM Lite stays");
@@ -5279,9 +5413,9 @@ extern "C" void app_main(void) {
                             ev.args_keyboard.ascii == 'a') {
                             pressAdvert();   // the advert key still works on the menu
                         } else if (k == tm::Key::Esc) {
-                            leave_confirm_open   = true;
-                            leave_confirm_cancel = false;   // Leave focused: Esc, Enter leaves (Filip's choice)
-                            dirty                = true;
+                            leave_confirm_open = true;
+                            leave_confirm_pick = om::ui::kConfirmPickApply;   // Leave focused (Filip's choice)
+                            dirty              = true;
                             ESP_LOGI(TAG, "leave: asking first");
                         } else if (k == tm::Key::Left || k == tm::Key::Right || k == tm::Key::Up ||
                                    k == tm::Key::Down) {
@@ -5387,7 +5521,7 @@ extern "C" void app_main(void) {
         //  * the 1.5 s pop-up going away is one repaint of the page underneath.
         {
             const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
-            om::soundstore::volumeTick(now_ms);
+            if (!powering_off) om::soundstore::volumeTick(now_ms);   // S525: no NEW NVS write after PowerOff
             if (om::ui::volumePopupTick(now_ms)) dirty = true;
         }
 
@@ -5425,12 +5559,14 @@ extern "C" void app_main(void) {
             // A message that arrives while its channel is open is being READ, not waiting: the badge means
             // "you have not seen this", and you are looking at it (Filip, S502). The seen point on the card moves
             // with it, so after a restart it is still read (S503) — and it only costs a write when it moved.
-            if (chat_open && core.router().current() == tm::Page::Chat) {
+            // S525: both calls append a seen point to the SD card, so they stop once the goodbye has started.
+            if (!powering_off && chat_open && core.router().current() == tm::Page::Chat) {
                 if (chat_dm_open) om::mc::noteDmRead(chat_dm_pub);
                 else om::mc::noteChannelRead((uint8_t)chat_focus);
             }
             // S502: apply a time the radio task heard (and correct the CH32 RTC / store the floor), then show it.
-            om::time_source::service();
+            // S525: the floor is an NVS write; no NEW write after the goodbye has started.
+            if (!powering_off) om::time_source::service();
             snprintf(view.clock, sizeof(view.clock), "%s", om::time_source::hhmm());
             dirty = true;
             core.tick();
@@ -5439,12 +5575,14 @@ extern "C" void app_main(void) {
 
         // S514/EST-447: while the Map page is on screen, a moved view is written at most once a minute. The
         // RULE is core/map_settings.h (time passed in); this only supplies the monotonic clock and the view.
-        if (core.router().current() == tm::Page::Map) saveMapLastView(false);
+        // S525: after a PowerOff no NEW SD write may start.
+        if (!powering_off && core.router().current() == tm::Page::Map) saveMapLastView(false);
 
         // S513/EST-437: the contact table's one NVS write, on the MAIN task. The radio task only raised a flag;
         // a structural change goes on this pass, last-heard/SNR waits for the blob's 10-minute floor. Cheap when
-        // nothing is dirty, which is almost always.
-        om::mc::contactsPersistTick();
+        // nothing is dirty, which is almost always. S525: stopped once the goodbye has started (the hold's cut
+        // may land mid-write; the files are cut-safe, but a new write is not wanted).
+        if (!powering_off) om::mc::contactsPersistTick();
 
         // S513/EST-439: the DM retry rule, on the MAIN task — it composes the next attempt and QUEUES it, and
         // marks "no confirmation" when the attempts are spent. True = a message's state moved, so repaint.
@@ -5613,10 +5751,16 @@ extern "C" void app_main(void) {
                         om::ui::SettingsView sv;   // 96 B: only the shared sheet's fields are read
                         sv.confirm        = true;
                         sv.confirm_title  = "Leave OM Lite?";
-                        sv.confirm_text   = "The Tanmatsu restarts into its menu; OM Lite is off the mesh until you start it again.";
+                        // S525: both choices named. Measured with the sheet's Face::Body (13 px): 732 px in all,
+                        // wrapping at the sheet's 596 px into 580 + 148 px, two of the three body lines.
+                        sv.confirm_text   = "Leave: restart into the menu. Power off: switch the Tanmatsu off. OM Lite is off the mesh until you start it again.";
                         sv.confirm_apply  = "Leave";
                         sv.confirm_danger = false;
-                        sv.confirm_cancel = leave_confirm_cancel;
+                        // S525: the sheet's ONLY third button. Cancel left, Power off middle, Leave right; the
+                        // sheet opens on Leave (Filip's rule for this sheet).
+                        sv.confirm_alt    = "Power off";
+                        sv.confirm_pick   = leave_confirm_pick;
+                        sv.confirm_cancel = (leave_confirm_pick == om::ui::kConfirmPickCancel);
                         om::ui::drawConfirmSheet(g_screen, sv);
                     }
                     break;

@@ -145,14 +145,17 @@ void test_locked_ignores() {
   om::ui::ScreenPower p;
   CHECK(tm::volume::volumeKeyActs(p.off));   // unlocked: the keys act
 
-  CHECK(p.onEvent(om::ui::ScreenEv::PowerPress) == om::ui::ScreenAct::Off);
+  // S525: a SHORT TAP toggles on the release (the press only remembers the time).
+  CHECK(p.onEvent(om::ui::ScreenEv::PowerPress, 0) == om::ui::ScreenAct::None);
+  CHECK_EQ(p.off, 0);
+  CHECK(p.onEvent(om::ui::ScreenEv::PowerRelease, 50) == om::ui::ScreenAct::Off);
   CHECK_EQ(p.off, 1);
   CHECK(!tm::volume::volumeKeyActs(p.off));   // locked: the keys do NOT act
-  CHECK(p.onEvent(om::ui::ScreenEv::Key) == om::ui::ScreenAct::Swallow);
+  CHECK(p.onEvent(om::ui::ScreenEv::Key, 60) == om::ui::ScreenAct::Swallow);
   CHECK_EQ(p.off, 1);                         // still dark
-  CHECK(p.onEvent(om::ui::ScreenEv::PowerRelease) == om::ui::ScreenAct::None);
 
-  CHECK(p.onEvent(om::ui::ScreenEv::PowerPress) == om::ui::ScreenAct::OnByPower);
+  CHECK(p.onEvent(om::ui::ScreenEv::PowerPress, 100) == om::ui::ScreenAct::None);
+  CHECK(p.onEvent(om::ui::ScreenEv::PowerRelease, 150) == om::ui::ScreenAct::OnByPower);
   CHECK(!p.off);
   CHECK(tm::volume::volumeKeyActs(p.off));
 }

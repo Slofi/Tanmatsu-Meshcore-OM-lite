@@ -56,11 +56,12 @@ WIFIBOOT="$(mktemp /tmp/tm-wifi-boot.XXXXXX)"
 RXLOG="$(mktemp /tmp/tm-rx-log.XXXXXX)"
 MAPFOCUS="$(mktemp /tmp/tm-map-focus.XXXXXX)"
 RXPATH="$(mktemp /tmp/tm-rx-path.XXXXXX)"
+SCREENPOWER="$(mktemp /tmp/tm-screen-power.XXXXXX)"
 RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$VOLUME" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$RXPATH" "$SELECT" "$MENTIONS" "$MENTIONSASAN"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$VOLUME" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$RXPATH" "$SCREENPOWER" "$SELECT" "$MENTIONS" "$MENTIONSASAN"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -574,3 +575,14 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
     ../../core/rx_log.cpp \
     -o "$MAPFOCUS"
 "$MAPFOCUS"
+
+# S525: the power button's tap/hold rules (core/screen_power.h) and the goodbye phrase's id. A short tap toggles
+# on the RELEASE, a release with no press seen is ignored, a 250 ms hold gives PowerOff exactly ONCE (also while
+# the screen is off), nothing toggles after it, the 32-bit ms wrap is measured by unsigned subtraction, the
+# key-lock is unchanged, and kShutdownSound is the L2's own "Soft Lo" (250 ms) BY NAME. The first check is ARMED
+# against the old press-edge rule: old code returned Off (1) where this wants None (0).
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_screen_power.cpp \
+    ../../../firmware/src/sound_synth.cpp \
+    -o "$SCREENPOWER"
+"$SCREENPOWER"

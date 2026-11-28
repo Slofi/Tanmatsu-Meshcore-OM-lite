@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-// Host tests for S515/EST-461 / S516/EST-482: the top status bar's icons, the NEW contact (order + ack + the frozen list) and the power
-// button's screen state machine. Every rule here is one the device runs: core/nodes_fresh.h, core/screen_power.h
-// and core/mc_store.h's counters are the same headers main.cpp includes.
+// Host tests for S515/EST-461 / S516/EST-482: the top status bar's icons and the NEW contact (order + ack + the
+// frozen list). Every rule here is one the device runs: core/nodes_fresh.h and core/mc_store.h's counters are the
+// same headers main.cpp includes. S525 moved the power button's screen state machine to test_screen_power.cpp
+// (it gained a hold and a PowerOff, so it has its own file now).
 #include <stdio.h>
 #include <string.h>
 
@@ -9,7 +10,6 @@
 #include "mc_store.h"
 #include "nodes_fresh.h"
 #include "nodes_search.h"
-#include "screen_power.h"
 
 namespace {
 
@@ -250,40 +250,8 @@ void frozenOrder() {
     CHECK_EQ(om::ui::nodeSearchFilter(&s, f.order, f.count, "", shown), 3);
 }
 
-// ------------------------------------------------------------- item 3: the screen state machine
-void screenMachine() {
-    om::ui::ScreenPower p;
-    CHECK(!p.off);
-
-    // A key while the screen is ON is an ordinary key: no action, no swallow.
-    CHECK(om::ui::ScreenAct::None == p.onEvent(om::ui::ScreenEv::Key));
-
-    // PRESS toggles off; the RELEASE never does anything (not even turning it back on).
-    CHECK(om::ui::ScreenAct::Off == p.onEvent(om::ui::ScreenEv::PowerPress));
-    CHECK(p.off);
-    CHECK(om::ui::ScreenAct::None == p.onEvent(om::ui::ScreenEv::PowerRelease));
-    CHECK(p.off);
-
-    // A MESSAGE does not wake it (the sound still plays).
-    CHECK(om::ui::ScreenAct::None == p.onEvent(om::ui::ScreenEv::Message));
-    CHECK(p.off);
-
-    // KEY-LOCK (Filip, S515): a key while off is SWALLOWED and the screen STAYS OFF, however many keys.
-    CHECK(om::ui::ScreenAct::Swallow == p.onEvent(om::ui::ScreenEv::Key));
-    CHECK(p.off);
-    CHECK(om::ui::ScreenAct::Swallow == p.onEvent(om::ui::ScreenEv::Key));
-    CHECK(p.off);
-
-    // ONLY the power button wakes it, and says so.
-    CHECK(om::ui::ScreenAct::OnByPower == p.onEvent(om::ui::ScreenEv::PowerPress));
-    CHECK(!p.off);
-    // Once on, a key is an ordinary key again.
-    CHECK(om::ui::ScreenAct::None == p.onEvent(om::ui::ScreenEv::Key));
-    CHECK(!p.off);
-    // …and the release after a press that turned it ON does nothing.
-    CHECK(om::ui::ScreenAct::None == p.onEvent(om::ui::ScreenEv::PowerRelease));
-    CHECK(!p.off);
-}
+// (S525: the screen state machine's tests moved to test_screen_power.cpp — it now has a tap/hold split and a
+// PowerOff action, which deserve their own file.)
 
 // ------------------------------------- S516 (EST-473): a node DELETED while the page is open
 // `Delete everywhere` removes one row and contactRemoveAt() shifts the rows after it DOWN one, while the frozen
@@ -353,7 +321,6 @@ int main() {
     ackRules();
     frozenOrder();
     frozenOrderAfterDelete();
-    screenMachine();
     printf("test_nodes_fresh: %d checks, %d failure%s\n", g_checks, g_failures, g_failures == 1 ? "" : "s");
     return g_failures == 0 ? 0 : 1;
 }

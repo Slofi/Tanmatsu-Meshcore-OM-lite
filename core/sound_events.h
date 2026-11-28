@@ -47,6 +47,12 @@ constexpr uint32_t kSoundMinGapMs = 400;
 // The L2's volume default (`sound_events.cpp`: getUChar("vol", 60)); the settings row walks it by 10.
 constexpr uint8_t kDefaultVolume = 60;
 
+// S525: the goodbye phrase on a power-off hold. It is the L2's "Soft Lo" (firmware/src/sound_synth.cpp:186),
+// library id 70 in picker order, NOT a notification event: no Settings row, no stored id.
+// 250 ms, two falling soft notes — long enough to be heard before the CH32's ~550 ms hold cut, short enough to
+// fit in the ~300 ms the app has. test/host/test_screen_power.cpp pins this id to the name and the length.
+constexpr uint8_t kShutdownSound = 70;
+
 // S514 (Claude; Filip: "I have it set to 100% and it is still barely hearable"). The volume CURVE is the L2's
 // (firmware/src/audio.cpp:279-285): the codec's DAC volume register runs -95.5 dB (0x00) .. +32 dB (0xFF) in
 // 0.5 dB steps on both the L2's ES8311 and the Tanmatsu's ES8156 (es8156.c:796-798), and the L2 maps
