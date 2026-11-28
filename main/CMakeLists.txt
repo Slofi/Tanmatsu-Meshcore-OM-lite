@@ -37,6 +37,8 @@ idf_component_register(
         "sound_store.cpp"
         # S515/EST-468: the message LED's NVS choice and low-priority task (rule in core/message_led_rule.h).
         "message_led.cpp"
+        # S525 r6: the screen brightness' one NVS byte (rule in core/brightness.h).
+        "bright_store.cpp"
     INCLUDE_DIRS
         "."
     # The six Tanmatsu faces (tools/mkfonts.py -> main/fonts/*.bin, decoded by font.cpp).

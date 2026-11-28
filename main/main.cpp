@@ -82,6 +82,8 @@ extern "C" {
 #include "message_led.h"     // S516/EST-477: the LED task + the two switches and the message colour (NVS)
 #include "message_led_rule.h"   // S516/EST-477: the pure LED rules (modes, colours, register 146, blink)
 #include "wifi_boot.h"          // S516/EST-480: the "Wi-Fi at boot" rule (mcset/wifiboot vs system/ntp)
+#include "brightness.h"         // S525 r6: the screen brightness rule (10..100, default 100, coalesced save)
+#include "bright_store.h"       // S525 r6: its one NVS byte (mcset/bright)
 #include "tm_theme.h"
 #include "../../firmware/src/ui/theme.h"   // the L2 palette (kBg/kInk/kDim): one source of truth, never copied
 
@@ -324,6 +326,9 @@ static void leaveToLauncher() {
     // S515/EST-468: hand the LEDs back BEFORE the handover, like the backlight: all dark, then automatic mode,
     // so the launcher's Wi-Fi/power indicators are not left dim or off.
     om::led::restoreAutomatic();
+    // S525 r6: the chosen brightness is already on the panel; persist a step that is still inside its 2 s
+    // coalescing window. Nothing here forces 100 — the launcher inherits what the user chose.
+    om::brightstore::flush();
     // S515/EST-461: the launcher must never start DARK. Esc with the screen off is a wake as well as an exit.
     if (g_screen_power.off) {
         g_screen_power.off = false;
@@ -445,6 +450,8 @@ enum : uint16_t {
     kSetRowMessageColour,
     // S516/EST-480: the WI-FI section. One row: our own stored choice, never the launcher's system/ntp.
     kSetRowWifiBoot = 40,
+    // S525 r6: the SCREEN BRIGHTNESS row, directly under Volume (its own id, so no row can be mistaken).
+    kSetRowScreenBright = 50,
 };
 
 static char gset_name[32], gset_pub[32], gset_adv[8], gset_freq[24], gset_bw[16];
@@ -654,6 +661,43 @@ bool adjustSoundVolume(int delta) {
     return true;
 }
 
+// ---- S525 r6: Settings › General › Screen brightness ----------------------------------------------------
+// The row sits directly under Volume. One step changes the panel IN THE SAME CALL (the user must see it) and
+// g_disp_bright follows, so screenLightsOn() after a screen-off restores the CHOSEN value. The NVS byte is
+// coalesced like the volume: every step moves the live value, one write ~2 s after the last step.
+const char* gsetScreenBright(tm::Core&) {
+    static char buf[16];
+    snprintf(buf, sizeof(buf), "- %u %% +", (unsigned)om::brightstore::value());
+    return buf;
+}
+
+static void applyScreenBrightness(uint8_t v) {
+    g_disp_bright = v;
+    bsp_display_set_backlight_brightness(v);
+}
+
+void generalCycleScreenBright(tm::Core&, const tm::SettingRow&) {
+    const uint8_t next = tm::bright::next(om::brightstore::value());
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    om::brightstore::setLive(next, now_ms);
+    applyScreenBrightness(next);
+    ESP_LOGI(TAG, "settings: brightness -> %u%% (Enter)", (unsigned)next);
+}
+
+// Left/Right and '+'/'-' on the row: a clamped 10 % step. At a clamp the panel does not move, but the key is
+// still swallowed and the coalesced write window is re-armed, exactly like the Volume row's keys.
+static bool adjustScreenBright(int delta) {
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    const uint8_t  cur    = om::brightstore::value();
+    const uint8_t  next   = tm::bright::step(cur, delta);
+    om::brightstore::touch(now_ms);
+    if (next == cur) return false;
+    om::brightstore::setLive(next, now_ms);
+    applyScreenBrightness(next);
+    ESP_LOGI(TAG, "settings: brightness -> %u%% (step)", (unsigned)next);
+    return true;
+}
+
 // ---- S516/EST-477: the LED section (General › LED) -------------------------------------------------------
 // Power LED and Radio LED keep the coprocessor's own meanings (LED 1 = power/PMIC, LED 2 = the C6 radio); the
 // switches only say whether OM Lite may turn them dark while it runs. The message LED is the SYSTEM's LED 3,
@@ -708,6 +752,10 @@ static const tm::SettingRow kGeneralAdvertRows[] = {
 static const tm::SettingRow kGeneralSoundRows[] = {
     {tm::SettingKind::Toggle, kSetRowSoundMaster, "Sound", "", gsetSoundMaster, generalToggleSound},
     {tm::SettingKind::Cycle, kSetRowSoundVolume, "Volume", "", gsetSoundVolume, generalCycleSoundVolume},
+    // S525 r6: the user's ask — brightness adjustment in Settings, DIRECTLY under Volume (same section, so
+    // the two adjacent rows are what the eye finds). Values 10..100 % in 10 % steps; never 0.
+    {tm::SettingKind::Cycle, kSetRowScreenBright, "Screen brightness", "", gsetScreenBright,
+     generalCycleScreenBright},
     {tm::SettingKind::SubPage, (uint16_t)(kSetRowSoundEventBase + (int)tm::soundcfg::Event::Message),
      "Message", "", tm::RowValueFn(gsetSoundChoiceValue), nullptr},
     {tm::SettingKind::SubPage, (uint16_t)(kSetRowSoundEventBase + (int)tm::soundcfg::Event::Dm),
@@ -1555,7 +1603,12 @@ extern "C" void app_main(void) {
         ESP_LOGE(TAG, "no input queue");
         g_input_queue = nullptr;
     }
-    bsp_display_set_backlight_brightness(100);
+    // S525 r6: the user's chosen brightness, not a fixed 100. begin() reads mcset/bright (an absent key is
+    // 100, an out-of-range stored byte is clamped into 10..100) and the SAME value is what screenLightsOn()
+    // will restore after a screen-off.
+    g_disp_bright = om::brightstore::begin();
+    bsp_display_set_backlight_brightness(g_disp_bright);
+    ESP_LOGI(TAG, "[screen] brightness %u %% at start", (unsigned)g_disp_bright);
 
     // S515/EST-468: the LEDs belong to the system in automatic mode; a previous run (or the launcher's own
     // state) must never leave them dark, so automatic mode is re-asserted here and owned only while blinking.
@@ -3588,6 +3641,9 @@ extern "C" void app_main(void) {
         // a. the goodbye phrase FIRST, before even the log line (v89 on the glass: the hold queued it 60 ms after
         //    its own log, and the cut came before a sample played). It is pre-rendered since v90.
         const uint32_t sound_ms = om::audioout::playShutdown();
+        // S525 r6: a brightness step from the last seconds must survive the cut. One u8, written BEFORE the
+        // "no new NVS write" flag below; NVS is crash-safe by design.
+        om::brightstore::flush();
         powering_off = true;   // no new SD/NVS write from the main task past this line
         ESP_LOGI(TAG, "[power] %s: powering off", clean ? "sheet" : "hold");
         // b. if the screen was off, light it: the frame below is for the user, not for a dark panel.
@@ -4420,21 +4476,30 @@ extern "C" void app_main(void) {
                         // S514/EST-451: '+' (and '=' where '+' needs Shift) raises the Volume row by ten,
                         // '-' lowers it. The store and the audio are the shell's, so the key is decided here,
                         // before the frame; it is swallowed even at a clamp. Enter keeps the frame's cycle.
-                        bool volume_key = false;
-                        if (is_char && settings_frame.tab == tm::kSettingsGeneralTab &&
-                            !settings_frame.confirmOpen() && !settings_frame.subPage() &&
-                            (ch == '+' || ch == '=' || ch == '-')) {
+                        // S525 r6: the Screen brightness row uses the same +/- keys AND Left/Right as a
+                        // stepper (Left = darker, Right = brighter), swallowed while that row is focused,
+                        // so its steps never switch the Settings tab.
+                        bool row_key = false;
+                        const bool step_char = is_char && (ch == '+' || ch == '=' || ch == '-');
+                        const bool arrow_key = (k == tm::Key::Left || k == tm::Key::Right);
+                        if ((step_char || arrow_key) && settings_frame.tab == tm::kSettingsGeneralTab &&
+                            !settings_frame.confirmOpen() && !settings_frame.subPage()) {
                             int vn = 0;
                             const tm::SettingsSection* vs = settingsSectionsForTab(settings_frame.tab, &vn);
                             const tm::SettingRow* vr = tm::settingsRowAt(vs, vn, settings_frame.focus);
-                            if (vr != nullptr && vr->id == kSetRowSoundVolume) {
+                            if (vr != nullptr && vr->id == kSetRowSoundVolume && step_char) {
                                 adjustSoundVolume(ch == '-' ? -10 : 10);
-                                volume_key = true;
-                                dirty      = true;
+                                row_key = true;
+                                dirty   = true;
+                            } else if (vr != nullptr && vr->id == kSetRowScreenBright) {
+                                const int dir = step_char ? (ch == '-' ? -1 : 1) : (k == tm::Key::Left ? -1 : 1);
+                                adjustScreenBright(dir * tm::bright::kStep);
+                                row_key = true;
+                                dirty   = true;
                             }
                         }
 
-                        if (volume_key) {
+                        if (row_key) {
                             // Handled above: the focused row did not move.
                         } else if (settings_frame.confirmOpen()) {
                             // The shared sheet owns every key: it opens on Cancel (S515/EST-467), Left/Right
@@ -5698,6 +5763,7 @@ extern "C" void app_main(void) {
         {
             const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
             if (!powering_off) om::soundstore::volumeTick(now_ms);   // S525: no NEW NVS write after PowerOff
+            if (!powering_off) om::brightstore::tick(now_ms);        // S525 r6: the brightness byte, same rule
             if (om::ui::volumePopupTick(now_ms)) dirty = true;
         }
 

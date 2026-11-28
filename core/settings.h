@@ -735,6 +735,6 @@ constexpr bool advertScheduleDue(uint32_t interval_s, uint32_t elapsed_s, bool e
 }
 
 // The image's version, shown in General > DEVICE. One constant: the next ticket bumps this line.
-constexpr const char* kAppVersion = "93";   // S525 v93 (DeepSeek r5): OUR own receive SNR is shown as signal dBm (Nodes list/details, trace "at this node", RPTR scan out), reported SNRs untouched. v92: manual My position
+constexpr const char* kAppVersion = "94";   // S525 v94 (DeepSeek r6): Settings › General › Screen brightness (10..100 %, default 100, applied at once, one coalesced NVS byte mcset/bright, restored after a screen-off). v93: OUR own receive SNR shown as signal dBm
 
 }  // namespace tm
