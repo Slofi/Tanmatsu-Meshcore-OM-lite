@@ -287,6 +287,22 @@ int drawPath(Screen& s, const MapView& v, const mc::RxPathResult& p, int sender_
         ++segs;
     }
 
+    // S525 r4: the last leg ends at US. A hop path gets last-hop -> me; a direct row gets sender -> me (only
+    // when the sender is known). Same style as every other segment on this row.
+    if (v.my_set) {
+        int mx = 0, my = 0;
+        if (projectRaw(v, v.my_lat_e6, v.my_lon_e6, &mx, &my)) {
+            const TracePt mp = traceScreenPoint(mx, my, kMapAreaX, kMapAreaY);
+            if (p.count > 0 && hok[p.count - 1]) {
+                drawSeg(s, drawW, hp[p.count - 1].x, hp[p.count - 1].y, mp.x, mp.y, col, bold);
+                ++segs;
+            } else if (p.count == 0 && sok) {
+                drawSeg(s, drawW, sp.x, sp.y, mp.x, mp.y, col, bold);
+                ++segs;
+            }
+        }
+    }
+
     if (dots) {
         for (int i = 0; i < (int)p.count; ++i) {
             if (!hok[i]) continue;
@@ -682,6 +698,17 @@ void drawMap(Screen& s, const MapView& v) {
                 }
             }
             drawMapNodes(s, v, drawW);
+            // S525 r4: ME, above the node markers and every label, below the trace dots. A distinct 2 px accent
+            // ring with a small centre dot, so it is never mistaken for a node's own disc.
+            if (v.my_set) {
+                int mx = 0, my = 0;
+                if (om::map::projectForView(v.z, v.wx, v.wy, drawW, kMapAreaH, v.my_lat_e6, v.my_lon_e6, &mx,
+                                            &my)) {
+                    s.disc(kMapAreaX + mx, kMapAreaY + my, 3, (uint16_t)kBg);
+                    s.ring(kMapAreaX + mx, kMapAreaY + my, 7, 2, (uint16_t)kAcc);
+                    s.disc(kMapAreaX + mx, kMapAreaY + my, 1, (uint16_t)kAcc);
+                }
+            }
             // S525 r3: the dots and rings ABOVE markers and labels (L2's two-pass order).
             drawTraceAbove(s);
         }
@@ -691,6 +718,9 @@ void drawMap(Screen& s, const MapView& v) {
         s.fillRect(cx - 12, cy, 24, 1, kAcc);
         s.fillRect(cx, cy - 12, 1, 24, kAcc);
         s.frame(cx - 3, cy - 3, 6, 6, 1, kAcc);
+        // S525 r4: after 'p' the centre that was just taken is marked for 2 s: a 1 px accent ring round the
+        // permanent crosshair, so the user sees exactly which point became "me". Nothing is drawn after that.
+        if (v.show_my_centre) s.ring(cx, cy, 10, 1, (uint16_t)kAcc);
         composed_us = (long)(esp_timer_get_time() - t0);
         g_trace_compose_ms = composed_us / 1000;
     }

@@ -199,6 +199,43 @@ void testSenderUniqueNameOnly() {
 
 }  // namespace
 
+// S525 r4: with My position set, the LAST hop's cost ends at us, so the repeater on our side of the same
+// hash wins. Without it the answer is exactly the old one (the nearer candidate to the previous hop).
+void testOwnPositionEndAnchor() {
+    om::mc::ContactStore s;
+    uint8_t             k1[32], ka[32], kb[32];
+    key2(k1, 0x21, 0x22);
+    key2(ka, 0x55, 0x66);
+    key2(kb, 0x55, 0x66);   // the SAME last hash: two candidate repeaters
+    kb[5] = 0x77;           // ... with different full keys, as two real repeaters would have
+    // First hop near (46.00, 14.00). Candidate A is next to it; candidate B is ~40 km away towards me.
+    addContact(s, k1, (uint8_t)om::mc::NodeType::Repeater, "R-FIRST", 46000000, 14000000);
+    const int ia = addContact(s, ka, (uint8_t)om::mc::NodeType::Repeater, "R-NEAR-HOP", 46010000, 14010000);
+    const int ib = addContact(s, kb, (uint8_t)om::mc::NodeType::Repeater, "R-NEAR-ME", 46500000, 14500000);
+    CHECK(ia >= 0 && ib >= 0 && ib != ia);
+
+    // One hop, hash 2 bytes: only the two shared-hash repeaters are candidates.
+    const uint8_t path[] = {0x55, 0x66};
+    om::mc::RxPathResult r;
+    CHECK(om::mc::resolveRxPath(s, path, 1, 2, &r));
+    CHECK_EQ(r.hop[0].node, ia);   // old behaviour: the only anchor is nothing, tie -> first candidate
+
+    // Two hops: first repeater unique, last hash ambiguous. Without me A (nearer the first hop) wins.
+    const uint8_t path2[] = {0x21, 0x22, 0x55, 0x66};
+    CHECK(om::mc::resolveRxPath(s, path2, 2, 2, &r));
+    CHECK_EQ(r.count, 2);
+    CHECK_EQ(r.hop[1].node, ia);
+
+    // With me at (46.70, 14.70) — next to B — the end anchor flips the choice to B.
+    CHECK(om::mc::resolveRxPath(s, path2, 2, 2, &r, true, 46700000, 14700000));
+    CHECK_EQ(r.count, 2);
+    CHECK_EQ(r.hop[1].node, ib);
+
+    // Refusing a non-drawable own position keeps the old answer (never a guessed anchor).
+    CHECK(om::mc::resolveRxPath(s, path2, 2, 2, &r, true, 0, 0));
+    CHECK_EQ(r.hop[1].node, ia);
+}
+
 int main() {
     testUniquePath2Byte();
     testUniquePath3Byte();
@@ -207,6 +244,7 @@ int main() {
     testLinkPenaltyAndNearerCandidate();
     testRepeaterPreferred();
     testSenderUniqueNameOnly();
+    testOwnPositionEndAnchor();
     if (g_failures == 0) printf("rx_path: %d checks OK\n", g_checks);
     return g_failures == 0 ? 0 : 1;
 }

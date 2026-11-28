@@ -46,7 +46,7 @@ double distKm(const Cand& a, const Cand& b) {
 // silent reordering, it is simply not considered (the panel has already made the honest point when it says the
 // hop is ambiguous).
 
-void resolveRun(RxPathResult* out, int first, int last) {
+void resolveRun(RxPathResult* out, int first, int last, bool anchor_me, const Cand& me) {
     const int n = last - first + 1;
     if (n <= 0) return;
 
@@ -72,8 +72,13 @@ void resolveRun(RxPathResult* out, int first, int last) {
         }
     }
 
-    // Backward: the cheapest chain from each candidate to the run's end.
-    for (int j = 0; j < g_cand_count[last]; ++j) g_bck[n - 1][j] = 0.0;
+    // Backward: the cheapest chain from each candidate to the run's end. S525 r4: when the run reaches the
+    // PACKET's last hop and My position is set, the end costs the leg to US — the same link cost as any hop, so
+    // the nearest repeater to us wins. Every other run keeps the old 0 terminal.
+    for (int j = 0; j < g_cand_count[last]; ++j)
+        g_bck[n - 1][j] = (anchor_me && me.node != -1)
+                              ? rxPathLinkCostKm(distKm(g_cand[last][j], me))
+                              : 0.0;
     for (int i = n - 2; i >= 0; --i) {
         const int cur  = first + i;
         const int next = first + i + 1;
@@ -86,20 +91,23 @@ void resolveRun(RxPathResult* out, int first, int last) {
         }
     }
 
+    // S525 r4: the end's total cost includes the backward terminal (0 without My position, the leg to us with
+    // it), so the anchor really chooses the chain. strict `<` keeps the old first-minimum tie-break.
     double best = kInf;
-    for (int j = 0; j < g_cand_count[last]; ++j) {
-        if (g_fwd[n - 1][j] < best) best = g_fwd[n - 1][j];
+    int    j    = -1;
+    for (int k = 0; k < g_cand_count[last]; ++k) {
+        if (g_fwd[n - 1][k] >= kInf) continue;
+        const double c = g_fwd[n - 1][k] + g_bck[n - 1][k];
+        if (c < best) {
+            best = c;
+            j    = k;
+        }
     }
-    if (best >= kInf) return;
+    if (best >= kInf || j < 0) return;
 
     // The chosen chain: backtrack from the best end, so every chosen hop really is on ONE route (not the
     // independent per-hop minimum, which can pick candidates from two different routes).
     int chosen[kRxPathMaxHops];
-    int j = -1;
-    for (int k = 0; k < g_cand_count[last]; ++k) {
-        if (g_fwd[n - 1][k] == best) { j = k; break; }
-    }
-    if (j < 0) return;
     chosen[n - 1] = j;
     for (int i = n - 1; i > 0; --i) {
         const int prev = first + i - 1;
@@ -144,7 +152,7 @@ double rxPathLinkCostKm(double km) {
 }
 
 bool resolveRxPath(const ContactStore& s, const uint8_t* path, uint8_t hops, uint8_t hash_size,
-                   RxPathResult* out) {
+                   RxPathResult* out, bool have_me, int32_t me_lat_e6, int32_t me_lon_e6) {
     if (out == nullptr) return false;
     *out = RxPathResult{};
     if (path == nullptr || hops == 0 || hash_size < 1 || hash_size > 3) return false;
@@ -184,6 +192,15 @@ bool resolveRxPath(const ContactStore& s, const uint8_t* path, uint8_t hops, uin
         }
     }
 
+    // S525 r4: OUR end, when the user set one. node = -1 means "not set"; it is only ever a COST, never a
+    // drawn hop or a candidate.
+    Cand me;
+    if (have_me && om::map::positionDrawable(true, me_lat_e6, me_lon_e6)) {
+        me.node = -2;
+        me.lat  = (double)me_lat_e6 / 1000000.0;
+        me.lon  = (double)me_lon_e6 / 1000000.0;
+    }
+
     // Resolve each contiguous run of hops that have candidates; an empty hop is a GAP and splits the chain.
     int i = 0;
     while (i < n) {
@@ -191,7 +208,7 @@ bool resolveRxPath(const ContactStore& s, const uint8_t* path, uint8_t hops, uin
         if (i >= n) break;
         const int first = i;
         while (i + 1 < n && g_cand_count[i + 1] > 0) ++i;
-        resolveRun(out, first, i);
+        resolveRun(out, first, i, i == n - 1, me);
         ++i;
     }
 

@@ -865,6 +865,7 @@ static const tm::SettingRow kOmNodesRows[] = {
 enum : uint16_t {
     kMapRowStartPos = 20,
     kMapRowStartZoom,
+    kMapRowMyPosition,   // S525 r4: the manual position (local only, never sent)
 };
 
 const char* mapStartPositionValue(tm::Core&) {
@@ -885,6 +886,14 @@ const char* mapStartZoomValue(tm::Core&) {
 void mapCycleStartZoom(tm::Core&, const tm::SettingRow&) {
     const int next = om::map::startZoomCycle((int)om::maplink::mapStartZoom());
     if (!om::maplink::setMapStartZoom((uint8_t)next)) om::ui::noticeSet("Start zoom not saved", 3000);
+}
+
+// S525 r4: "Not set" or "46.05123, 14.50567". The value is local only; it never enters an advert.
+const char* mapMyPositionValue(tm::Core&) {
+    static char buf[40];
+    om::map::MyPosition p;
+    om::maplink::loadMyPosition(&p);
+    return om::map::myPositionText(buf, sizeof(buf), p);
 }
 
 // The read-only pack rows. The tile count is the index file's size / one record; `bytes` is the pack file.
@@ -931,6 +940,8 @@ static const tm::SettingRow kOmMapRows[] = {
     {tm::SettingKind::Cycle, kMapRowStartPos, "Start position", "", mapStartPositionValue,
      mapCycleStartPosition},
     {tm::SettingKind::Cycle, kMapRowStartZoom, "Start zoom", "", mapStartZoomValue, mapCycleStartZoom},
+    // S525 r4: Action, because Enter raises the sheet (Set to the map centre / Clear when set / Cancel).
+    {tm::SettingKind::Action, kMapRowMyPosition, "My position", "", mapMyPositionValue, nullptr},
     {tm::SettingKind::Info, 0, "slo (z9-15)", "", mapPackSloValue, nullptr},
     {tm::SettingKind::Info, 0, "slo16 (z16)", "", mapPackSlo16Value, nullptr},
     {tm::SettingKind::Info, 0, "slo17 (z17)", "", mapPackSlo17Value, nullptr},
@@ -981,7 +992,8 @@ enum class ChatField : uint8_t { None = 0, Tag, KeyName, KeyB64, ScopeRegion, Re
 enum class ConfirmTarget : uint8_t { Name = 0, RemoveChannel, ShowKey, RemoveContact, ClearContacts, ForgetRptr,
                                      DeleteEverywhere, ClearRadio, RemoveFromRadio,
                                      RptrSetting,     // EST-470: one sheet for every safe setting
-                                     DeleteDmConversation };   // S524: the Chat list's Backspace
+                                     DeleteDmConversation,   // S524: the Chat list's Backspace
+                                     MyPosition };           // S525 r4: Set / Clear the manual position
 
 // S514/EST-453: the RPTR page's UI state. The link owns the found list, the login machine and the status;
 // these are only where the cursor and the typed password are.
@@ -1051,6 +1063,7 @@ int           g_confirm_channel = -1;
 char          g_confirm_title[48] = "Change the node name?";
 char          g_confirm_text[224] = "Other nodes will see the new name after the next advert";
 char          g_confirm_apply[16] = "Apply";
+char          g_confirm_alt[16]  = "";   // S525 r4: the optional third button ("Clear"); empty = none
 bool          g_confirm_danger  = false;
 
 // One getter per row, with the ROW's id naming the slot (core/settings_model.h's row-aware getter). It
@@ -1759,6 +1772,8 @@ extern "C" void app_main(void) {
     // whether the view has moved since. The RULE is core/map_settings.h::lastPositionWriteDue (time passed in).
     uint32_t map_last_write_ms = 0;
     bool     map_view_changed  = false;
+    // S525 r4: 'p' marks the centre it took for 2 s (0 = no mark); then one repaint clears it.
+    uint32_t map_my_centre_until_ms = 0;
     // S515/EST-466: the node the node menu's Map item centred on. Its marker carries a gold ring until the user
     // pans or zooms (then the map is no longer "about" that node). The key is copied, never a row index: a store
     // write can move a row but never a key.
@@ -1962,6 +1977,10 @@ extern "C" void app_main(void) {
         sv.confirm_apply = g_confirm_apply;
         sv.confirm_danger = g_confirm_danger;
         sv.confirm_cancel = settings_frame.confirm_cancel;
+        if (settings_frame.confirm_has_alt) {
+            sv.confirm_alt  = g_confirm_alt;
+            sv.confirm_pick = settings_frame.confirm_pick;
+        }
         om::ui::drawSettings(g_screen, sv);
         if (sv.confirm) om::ui::drawConfirmSheet(g_screen, sv);
     };
@@ -3171,6 +3190,15 @@ extern "C" void app_main(void) {
         mv.highlight_pub = map_highlight ? map_highlight_pub : nullptr;
         mv.rx            = &om::mc::rxLog();
         mv.panel_open    = map_panel_open;
+        // S525 r4: the manual position (cached; no flash read on a draw) and the 2 s 'p' centre mark.
+        om::map::MyPosition myp;
+        om::maplink::loadMyPosition(&myp);
+        mv.my_set    = myp.set;
+        mv.my_lat_e6 = myp.lat_e6;
+        mv.my_lon_e6 = myp.lon_e6;
+        const uint32_t mynow = (uint32_t)(esp_timer_get_time() / 1000);
+        mv.show_my_centre = map_my_centre_until_ms != 0 &&
+                            (int32_t)(mynow - map_my_centre_until_ms) < 0;
         mv.traces        = map_traces;
         mv.screen_on     = !g_screen_power.off;   // S525: a dark panel samples no trace frames
         mv.show_all      = map_show_all;
@@ -3212,6 +3240,37 @@ extern "C" void app_main(void) {
             map_last_write_ms = now_ms;
             map_view_changed  = false;
         }
+    };
+
+    // S525 r4: the centre of the CURRENT view, or (never opened this boot) the view the Map would open at:
+    // Last position at the Start zoom when that is the MAP choice, else Ljubljana — the MAP start position.
+    // The inverse is map_pack's own slippy maths (core/my_position.h), never a second formula.
+    auto mapCentreLatLon = [&](int32_t* out_lat, int32_t* out_lon) -> bool {
+        if (out_lat == nullptr || out_lon == nullptr) return false;
+        int64_t wx = map_wx, wy = map_wy;
+        int     z  = map_z;
+        int     w  = om::ui::mapDrawW(map_panel_open);
+        if (wx < 0 || wy < 0) {
+            z = (int)om::maplink::mapStartZoom();
+            w = om::ui::kMapAreaW;
+            bool placed = false;
+            if (om::map::startPositionFromStored(om::maplink::mapStartPosition(), true) ==
+                om::map::kStartLast) {
+                om::map::SavedView sv;
+                if (om::maplink::loadLastView(&sv))
+                    placed = om::map::startViewFromSaved(sv, z, w, om::ui::kMapAreaH, &wx, &wy);
+            }
+            if (!placed) {
+                wx = om::map::worldPxXForLon(14.5060, z) - w / 2;
+                wy = om::map::worldPxYForLat(46.0514, z) - om::ui::kMapAreaH / 2;
+            }
+            om::map::clampWorldPixel(z, &wx, &wy, w, om::ui::kMapAreaH);
+        }
+        om::map::MyPosition mp;
+        if (!om::map::myPositionCentre(z, wx, wy, w, om::ui::kMapAreaH, &mp)) return false;
+        *out_lat = mp.lat_e6;
+        *out_lon = mp.lon_e6;
+        return true;
     };
 
     auto drawPlaceholder = [&](tm::Page p) {
@@ -4452,11 +4511,29 @@ extern "C" void app_main(void) {
                                         om::ui::noticeSet("Radio cleared; the SD card keeps every node", 3000);
                                     else
                                         om::ui::noticeSet("The radio is already empty", 3000);
+                                } else if (g_confirm_target == ConfirmTarget::MyPosition) {
+                                    int32_t lat = 0, lon = 0;
+                                    om::map::MyPosition mp;
+                                    if (mapCentreLatLon(&lat, &lon) &&
+                                        om::map::myPositionFromStored(true, lat, lon, &mp) &&
+                                        om::maplink::saveMyPosition(mp)) {
+                                        om::ui::noticeSet("My position saved", 3000);
+                                    } else {
+                                        om::ui::noticeSet("My position not saved", 3000);
+                                    }
                                 } else if (om::mc::setNodeName(settings_pending_name)) {
                                     om::ui::noticeSet("Node name saved", 3000);
                                     ESP_LOGI(TAG, "settings: node name saved");
                                 } else {
                                     om::ui::noticeSet("Name not saved", 3000);
+                                }
+                            } else if (r.event == tm::SettingsEvent::ConfirmAltApplied) {
+                                // S525 r4: the third button. Only My position has one ("Clear").
+                                if (g_confirm_target == ConfirmTarget::MyPosition) {
+                                    if (om::maplink::clearMyPosition())
+                                        om::ui::noticeSet("My position cleared", 3000);
+                                    else
+                                        om::ui::noticeSet("My position not saved", 3000);
                                 }
                             } else if (r.event == tm::SettingsEvent::ConfirmCancelled) {
                                 ESP_LOGI(TAG, "settings: change cancelled; the old value stays");
@@ -4723,6 +4800,28 @@ extern "C" void app_main(void) {
                                         raiseClearRadio(r.row);
                                     } else if (row != nullptr && row->id == kNodesRowClear) {
                                         raiseClearContacts(r.row);
+                                    } else if (row != nullptr && row->id == kMapRowMyPosition) {
+                                        // S525 r4: the shared sheet. Cancel / Clear (only when set) / Set to
+                                        // the map centre. The value does not change until Apply.
+                                        om::map::MyPosition cur;
+                                        om::maplink::loadMyPosition(&cur);
+                                        snprintf(g_confirm_title, sizeof(g_confirm_title), "My position");
+                                        snprintf(g_confirm_text, sizeof(g_confirm_text),
+                                                 "Set to the centre of the map view? Stored on this device "
+                                                 "only and never sent on the air.");
+                                        snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Set");
+                                        g_confirm_alt[0] = '\0';
+                                        g_confirm_danger = false;
+                                        g_confirm_target = ConfirmTarget::MyPosition;
+                                        settings_frame.beginConfirm(r.row);
+                                        if (cur.set) {
+                                            snprintf(g_confirm_alt, sizeof(g_confirm_alt), "Clear");
+                                            settings_frame.confirm_has_alt = true;
+                                            // The shared sheet's safety rule (EST-467): it opens on CANCEL,
+                                            // so a key pressed out of habit changes nothing.
+                                            settings_frame.confirm_pick =
+                                                (uint8_t)om::ui::kConfirmPickCancel;
+                                        }
                                     } else {
                                         if (row != nullptr && row->on_enter != nullptr)
                                             row->on_enter(core, *row);
@@ -5055,6 +5154,24 @@ extern "C" void app_main(void) {
                                 handled = true;
                                 dirty   = true;
                                 break;
+                            case MapAction::SetMyPosition: {
+                                // S525 r4: 'p' takes the map centre as OUR position (local only, never sent)
+                                // and marks the exact point for 2 s so the user sees what was taken.
+                                int32_t lat = 0, lon = 0;
+                                om::map::MyPosition mp;
+                                if (mapCentreLatLon(&lat, &lon) &&
+                                    om::map::myPositionFromStored(true, lat, lon, &mp) &&
+                                    om::maplink::saveMyPosition(mp)) {
+                                    om::ui::noticeSet("My position saved", 2000);
+                                    map_my_centre_until_ms =
+                                        (uint32_t)(esp_timer_get_time() / 1000) + 2000u;
+                                } else {
+                                    om::ui::noticeSet("My position not saved", 2500);
+                                }
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            }
                             case MapAction::None:
                             default:
                                 handled = false;
@@ -5537,6 +5654,14 @@ extern "C" void app_main(void) {
 
         // A tile the worker finished: repaint, so the map fills in from the centre out while the keys stay live.
         if (om::maplink::takeLanded() && core.router().current() == tm::Page::Map) dirty = true;
+        // S525 r4: the 'p' centre mark lives 2 s; this pass clears it and repaints exactly once.
+        if (map_my_centre_until_ms != 0 && core.router().current() == tm::Page::Map) {
+            const uint32_t mynow = (uint32_t)(esp_timer_get_time() / 1000);
+            if ((int32_t)(mynow - map_my_centre_until_ms) >= 0) {
+                map_my_centre_until_ms = 0;
+                dirty                  = true;
+            }
+        }
         // S524 r5: new traffic while the HEARD panel (or the trace overlay) is on screen. The ring's rev is the
         // one counter, so a duplicate copy bumping a row also repaints its +n.
         {

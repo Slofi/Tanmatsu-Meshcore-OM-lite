@@ -88,8 +88,9 @@ bool enqueue(uint8_t sound, uint8_t event) {
 
 // The BSP configures the I2S slot as 16-bit STEREO (badge_bsp_audio.c:32-34), so one mono synth
 // sample becomes the same value in the left and right slot.
-bool writeMono(const int16_t* mono, int n) {
+bool writeMono(const int16_t* mono, int n, bool diag = false, int64_t t0_us = 0) {
   static int16_t stage[kStageFrames * 2];
+  bool firstLogged = false;
   for (int off = 0; off < n; off += kStageFrames) {
     int frames = n - off;
     if (frames > kStageFrames) frames = kStageFrames;
@@ -100,11 +101,22 @@ bool writeMono(const int16_t* mono, int n) {
     size_t    written = 0;
     esp_err_t err = i2s_channel_write(s_i2s, stage, (size_t)frames * 2 * sizeof(int16_t), &written,
                                       pdMS_TO_TICKS(1000));
+    if (diag && !firstLogged) {
+      firstLogged = true;
+      // S525 r4: the silent-power-off diagnostic. Whether the FIRST write even RETURNED separates "the phrase
+      // never started" from "the CH32 cut in mid-phrase"; absolute esp_timer ms + ms since the request.
+      ESP_LOGI(TAG, "shutdown diag: first i2s write returned %s at %lld ms (+%lld ms), %u frames, written=%u",
+               esp_err_to_name(err), (long long)(esp_timer_get_time() / 1000),
+               (long long)((esp_timer_get_time() - t0_us) / 1000), (unsigned)frames, (unsigned)written);
+    }
     if (err != ESP_OK || written == 0) {
       ESP_LOGW(TAG, "i2s write stopped at %d/%d frames (%s)", off + frames, n, esp_err_to_name(err));
       return false;
     }
   }
+  if (diag)
+    ESP_LOGI(TAG, "shutdown diag: last i2s write returned at %lld ms (+%lld ms)",
+             (long long)(esp_timer_get_time() / 1000), (long long)((esp_timer_get_time() - t0_us) / 1000));
   return true;
 }
 
@@ -129,6 +141,14 @@ void audioTask(void*) {
     if (xQueueReceive(s_queue, &req, portMAX_DELAY) != pdTRUE) continue;
     const uint8_t soundId = req.sound;
     if (!om::sound::validSound(soundId)) continue;
+    // S525 r4: the shutdown phrase only. These four lines (dequeued, amp on, first write returned, last write
+    // returned) say whether the phrase started before the CH32 cut (~550 ms after the hold). Behaviour is
+    // unchanged: logging only.
+    // Claude, S525 review: keyed on the goodbye REQUEST, not the id: "Soft Lo" (70) is also the New node default.
+    const bool shutDiag = (req.event == kPrerenderedEvent);
+    const int64_t t_deq = esp_timer_get_time();
+    if (shutDiag)
+      ESP_LOGI(TAG, "shutdown diag: request dequeued at %lld ms", (long long)(t_deq / 1000));
 
     om::sound::RenderInfo info{};
     const int64_t renderStart = esp_timer_get_time();
@@ -144,8 +164,11 @@ void audioTask(void*) {
 
     bsp_audio_set_volume(tm::soundcfg::bspVolumeForRegister(tm::soundcfg::volumeRegister(om::soundstore::settings().volume)));
     bsp_audio_set_amplifier(true);
+    if (shutDiag)
+      ESP_LOGI(TAG, "shutdown diag: amplifier on at %lld ms (+%lld ms)",
+               (long long)(esp_timer_get_time() / 1000), (long long)((esp_timer_get_time() - t_deq) / 1000));
     vTaskDelay(pdMS_TO_TICKS(kAmpSettleMs));
-    const bool wrote = writeMono(src, n);
+    const bool wrote = writeMono(src, n, shutDiag, t_deq);
     if (wrote) writeTailSilence();
     bsp_audio_set_amplifier(false);
 

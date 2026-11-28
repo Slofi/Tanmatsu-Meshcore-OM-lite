@@ -107,6 +107,10 @@ int64_t worldPxYForLat(double lat, int z);
 // The inverse, for the centre of tile (x, y): the coordinate the tile sits on.
 double lonForTileX(uint32_t x, int z);
 double latForTileY(uint32_t y, int z);
+// S525: the inverse of worldPxXForLon / worldPxYForLat, for an ARBITRARY world pixel (the Map centre). Same
+// slippy maths, so a pixel -> coordinate -> pixel round trip is exact to the pixel (host-tested in test_map.cpp).
+double lonForWorldPx(int64_t px, int z);
+double latForWorldPx(int64_t py, int z);
 
 }  // namespace map
 }  // namespace om

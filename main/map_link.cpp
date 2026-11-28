@@ -904,6 +904,9 @@ uint8_t            g_start_zoom         = (uint8_t)om::map::kStartZoomDefault;
 bool               g_map_settings_loaded = false;
 om::map::SavedView g_last_view;
 bool               g_last_view_loaded   = false;
+// S525 r4: the manual "My position" (local only, never in an advert).
+om::map::MyPosition g_my_position;
+bool                g_my_position_loaded = false;
 
 void loadMapSettings() {
     if (g_map_settings_loaded) return;
@@ -1015,6 +1018,68 @@ bool saveLastView(const om::map::SavedView& view) {
     g_last_view_loaded = true;
     ESP_LOGI(TAG, "map settings: last view saved (z%u, w%u at %ld,%ld)", (unsigned)view.z, (unsigned)view.w,
              (long)view.wx, (long)view.wy);
+    return true;
+}
+
+bool loadMyPosition(om::map::MyPosition* out) {
+    if (out == nullptr) return false;
+    if (!g_my_position_loaded) {
+        g_my_position_loaded = true;
+        nvs_handle_t h;
+        if (nvs_open("mcset", NVS_READONLY, &h) == ESP_OK) {
+            uint8_t set = 0;
+            int32_t lat = 0;
+            int32_t lon = 0;
+            const bool present = nvs_get_u8(h, "myset", &set) == ESP_OK && set == 1 &&
+                                 nvs_get_i32(h, "mylat", &lat) == ESP_OK &&
+                                 nvs_get_i32(h, "mylon", &lon) == ESP_OK;
+            om::map::myPositionFromStored(present, lat, lon, &g_my_position);
+            nvs_close(h);
+        }
+    }
+    *out = g_my_position;
+    return g_my_position.set;
+}
+
+bool saveMyPosition(const om::map::MyPosition& p) {
+    om::map::MyPosition checked;
+    if (!om::map::myPositionFromStored(p.set, p.lat_e6, p.lon_e6, &checked)) return false;
+    nvs_handle_t h;
+    if (nvs_open("mcset", NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t r = nvs_set_i32(h, "mylat", checked.lat_e6);
+    if (r == ESP_OK) r = nvs_set_i32(h, "mylon", checked.lon_e6);
+    if (r == ESP_OK) r = nvs_set_u8(h, "myset", 1);
+    if (r == ESP_OK) r = nvs_commit(h);
+    nvs_close(h);
+    if (r != ESP_OK) {
+        ESP_LOGE(TAG, "map settings: my position write failed (%s)", esp_err_to_name(r));
+        return false;
+    }
+    g_my_position        = checked;
+    g_my_position_loaded = true;
+    ESP_LOGI(TAG, "map settings: my position saved (%ld,%ld e6; local only, never sent)", (long)checked.lat_e6,
+             (long)checked.lon_e6);
+    return true;
+}
+
+bool clearMyPosition() {
+    nvs_handle_t h;
+    if (nvs_open("mcset", NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t r = nvs_erase_key(h, "myset");
+    if (r == ESP_ERR_NVS_NOT_FOUND) r = ESP_OK;   // already absent: the wanted end state
+    if (r == ESP_OK) r = nvs_erase_key(h, "mylat");
+    if (r == ESP_ERR_NVS_NOT_FOUND) r = ESP_OK;
+    if (r == ESP_OK) r = nvs_erase_key(h, "mylon");
+    if (r == ESP_ERR_NVS_NOT_FOUND) r = ESP_OK;
+    if (r == ESP_OK) r = nvs_commit(h);
+    nvs_close(h);
+    if (r != ESP_OK) {
+        ESP_LOGE(TAG, "map settings: my position clear failed (%s)", esp_err_to_name(r));
+        return false;
+    }
+    g_my_position        = om::map::MyPosition{};
+    g_my_position_loaded = true;
+    ESP_LOGI(TAG, "map settings: my position cleared");
     return true;
 }
 

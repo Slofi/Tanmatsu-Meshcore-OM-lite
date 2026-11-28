@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "map_settings.h"   // S514/EST-447: the MAP rows' choices and the last-position write rule
+#include "my_position.h"    // S525 r4: the manual "My position" (local only, never sent)
 #include "map_view.h"
 
 namespace om {
@@ -67,6 +68,13 @@ bool     setMapStartZoom(uint8_t zoom);
 // Ljubljana. `saveLastView` is a no-op for an invalid view, and updates the cache only after NVS accepted it.
 bool loadLastView(om::map::SavedView* out);
 bool saveLastView(const om::map::SavedView& view);
+
+// S525 r4: the manual MY POSITION, in the same NVS "mcset" namespace (mylat/mylon/myset). Absent = not set.
+// Never sent on the air: this board has no GPS and an advert carrying a hand-typed position would be a claim
+// the user did not make. Cached like the rows above, so a draw opens no flash.
+bool loadMyPosition(om::map::MyPosition* out);
+bool saveMyPosition(const om::map::MyPosition& p);   // refused (and the old value kept) when not drawable
+bool clearMyPosition();
 
 // One pack's presence and size, for the read-only rows in the MAP section. `dir` is the pack directory name
 // ("slo", "slo16", "slo17"). The tile count comes from the index file's size / one record, so it needs no

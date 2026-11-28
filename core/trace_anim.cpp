@@ -105,7 +105,8 @@ void ringAt(const TracePt& p, double t, TraceAnimFrame* out) {
 
 }  // namespace
 
-bool traceBuildRoute(const mc::ContactStore& store, const mc::RxRow& row, TraceRoute* out) {
+bool traceBuildRoute(const mc::ContactStore& store, const mc::RxRow& row, TraceRoute* out, bool have_me,
+                     int32_t me_lat_e6, int32_t me_lon_e6) {
     if (out == nullptr) return false;
     out->count  = 0;
     out->hops   = row.hops;
@@ -121,10 +122,15 @@ bool traceBuildRoute(const mc::ContactStore& store, const mc::RxRow& row, TraceR
         appendPoint(out, store.c[sender].lat_e6, store.c[sender].lon_e6);
     }
 
+    // S525 r4: OUR end, when set. It is the END anchor of the resolver too (the last hop is the one nearest us),
+    // and it is appended below as the route's final point. Local only: nothing here is ever sent.
+    const bool me_ok = have_me && om::map::positionDrawable(true, me_lat_e6, me_lon_e6);
+
     // The hops, in path order (path[0] nearest the SENDER, last nearest us). Unresolved or unpositioned hops are
     // SKIPPED: the line breaks, it is never bridged through a guess (OM's rule).
     mc::RxPathResult p;
-    if (row.hops > 0 && mc::resolveRxPath(store, row.path, row.hops, row.hash_size, &p)) {
+    if (row.hops > 0 &&
+        mc::resolveRxPath(store, row.path, row.hops, row.hash_size, &p, me_ok, me_lat_e6, me_lon_e6)) {
         for (int i = 0; i < (int)p.count; ++i) {
             const int node = p.hop[i].node;
             if (node < 0 || (size_t)node >= store.count) continue;
@@ -134,8 +140,14 @@ bool traceBuildRoute(const mc::ContactStore& store, const mc::RxRow& row, TraceR
         }
     }
 
+    // The last leg ends at US (OM: sender -> hops -> me). A direct packet with a known sender becomes ONE leg
+    // sender -> me (no ring); with no sender it stays a ring, and the ring is drawn at ME when set (below), else
+    // at the sender as before.
+    if (me_ok) appendPoint(out, me_lat_e6, me_lon_e6);
+    if (out->direct && me_ok && out->count >= 2) out->direct = false;
+
     // Fewer than two points and not a direct arrival = nothing to animate. A direct arrival with its one point
-    // still animates: the expanding ring.
+    // still animates: the expanding ring. With me set and no sender, that one point IS me.
     if (out->count < 2 && !(out->direct && out->count == 1)) return false;
     return true;
 }

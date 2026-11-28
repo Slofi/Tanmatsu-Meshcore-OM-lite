@@ -31,6 +31,7 @@ enum class MapAction : uint8_t {
     ZoomOut,
     ToggleTraces,
     ToggleAll,
+    SetMyPosition,   // S525 r4: 'p' = take the map centre as the manual "My position" (local only, never sent)
     SelUp,
     SelDown,
     OpenMenu,    // Enter on the selected row
@@ -49,6 +50,7 @@ inline MapAction mapKeyAction(bool panel_open, MapFocus focus, tm::Key key, char
             case tm::Key::Char:
                 if (ch == 'd' || ch == 'D') return MapAction::OpenPanel;
                 if (ch == 't' || ch == 'T') return MapAction::ToggleTraces;
+                if (ch == 'p' || ch == 'P') return MapAction::SetMyPosition;
                 if (ch == '+' || ch == '=') return MapAction::ZoomIn;
                 if (ch == '-') return MapAction::ZoomOut;
                 return MapAction::None;
@@ -70,7 +72,8 @@ inline MapAction mapKeyAction(bool panel_open, MapFocus focus, tm::Key key, char
         }
     }
 
-    // MAP focus with the panel open: all four arrows pan, +/- zoom, T traces, A all, D closes, Tab -> LIST.
+    // MAP focus with the panel open: all four arrows pan, +/- zoom, T traces, A all, P my position, D closes,
+    // Tab -> LIST.
     switch (key) {
         case tm::Key::Up: return MapAction::PanUp;
         case tm::Key::Down: return MapAction::PanDown;
@@ -82,6 +85,7 @@ inline MapAction mapKeyAction(bool panel_open, MapFocus focus, tm::Key key, char
             if (ch == 'd' || ch == 'D') return MapAction::ClosePanel;
             if (ch == 't' || ch == 'T') return MapAction::ToggleTraces;
             if (ch == 'a' || ch == 'A') return MapAction::ToggleAll;
+            if (ch == 'p' || ch == 'P') return MapAction::SetMyPosition;
             if (ch == '+' || ch == '=') return MapAction::ZoomIn;
             if (ch == '-') return MapAction::ZoomOut;
             return MapAction::None;

@@ -52,6 +52,7 @@ void testPanelClosed() {
     CHECK_EQ(act(false, MapFocus::Map, tm::Key::Esc), MapAction::LeavePage);
     CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, 'd'), MapAction::OpenPanel);
     CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, 't'), MapAction::ToggleTraces);
+    CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, 'p'), MapAction::SetMyPosition);
     CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, '+'), MapAction::ZoomIn);
     CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, '-'), MapAction::ZoomOut);
     CHECK_EQ(act(false, MapFocus::Map, tm::Key::Enter), MapAction::None);
@@ -68,6 +69,7 @@ void testMapFocus() {
     CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, 'd'), MapAction::ClosePanel);
     CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, 't'), MapAction::ToggleTraces);
     CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, 'a'), MapAction::ToggleAll);
+    CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, 'p'), MapAction::SetMyPosition);
     CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, '+'), MapAction::ZoomIn);
     CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, '-'), MapAction::ZoomOut);
     // Enter does NOT pin a path: the path follows the selection from the first moment.
@@ -83,6 +85,7 @@ void testListFocus() {
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Left), MapAction::None);
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Right), MapAction::None);
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Char, 'd'), MapAction::ClosePanel);
+    CHECK_EQ(act(true, MapFocus::List, tm::Key::Char, 'p'), MapAction::None);   // the LIST owns Up/Down/Enter
 }
 
 void testMenuRows() {

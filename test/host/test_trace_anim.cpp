@@ -322,6 +322,60 @@ void testConcurrencyCap() {
 
 }  // namespace
 
+// S525 r4: the route ends at US. No own position = the old last-hop end; sender -> hops -> me with one;
+// direct + known sender + me = ONE leg; direct with no sender = the ring, at me when set.
+void testRouteEndsAtMe() {
+    om::mc::ContactStore s;
+    uint8_t             ks[32], ka[32], kb[32];
+    key1(ks, 0x31);
+    key1(ka, 0x3A);
+    key1(kb, 0x3B);
+    addContact(s, ks, (uint8_t)om::mc::NodeType::Chat, "SENDER2", 10000000, 20000000);
+    addContact(s, ka, (uint8_t)om::mc::NodeType::Repeater, "RPTR-A2", 11000000, 21000000);
+    addContact(s, kb, (uint8_t)om::mc::NodeType::Repeater, "RPTR-B2", 12000000, 22000000);
+
+    om::mc::RxRow row;
+    row.kind      = (uint8_t)om::mc::RxKind::Msg;
+    row.fp        = 0x5151;
+    row.hops      = 2;
+    row.hash_size = 1;
+    row.path[0]   = 0x3A;
+    row.path[1]   = 0x3B;
+    snprintf(row.label, sizeof(row.label), "SENDER2");
+
+    om::ui::TraceRoute r;
+    CHECK(om::ui::traceBuildRoute(s, row, &r));
+    CHECK_EQ(r.count, 3);   // sender + A + B, no me (old behaviour)
+
+    // Me at 13,23: appended LAST (the packet arrives at us), and the resolver uses it as the end anchor.
+    CHECK(om::ui::traceBuildRoute(s, row, &r, true, 13000000, 23000000));
+    CHECK_EQ(r.count, 4);
+    CHECK_EQ(r.pts[3].lat_e6, 13000000);
+    CHECK_EQ(r.pts[3].lon_e6, 23000000);
+    CHECK(!r.direct);
+
+    // Direct + known sender + me: one leg sender -> me, animated as a line (no ring).
+    om::mc::RxRow direct;
+    direct.kind = (uint8_t)om::mc::RxKind::Advert;
+    direct.fp   = 0x5252;
+    direct.hops = 0;
+    snprintf(direct.label, sizeof(direct.label), "SENDER2");
+    CHECK(om::ui::traceBuildRoute(s, direct, &r, true, 13000000, 23000000));
+    CHECK(!r.direct);
+    CHECK_EQ(r.count, 2);
+    CHECK_EQ(r.pts[1].lat_e6, 13000000);
+
+    // Direct + UNKNOWN sender + me: still a ring, and the ring's one point is ME.
+    snprintf(direct.label, sizeof(direct.label), "NOBODY");
+    CHECK(om::ui::traceBuildRoute(s, direct, &r, true, 13000000, 23000000));
+    CHECK(r.direct);
+    CHECK_EQ(r.count, 1);
+    CHECK_EQ(r.pts[0].lat_e6, 13000000);
+
+    // Direct + unknown sender + NO me: exactly the old ring at the (absent) sender point = nothing to draw.
+    CHECK(!om::ui::traceBuildRoute(s, direct, &r));
+}
+
 int main() {
     testScreenPointInvariant();
     testReanchor();
@@ -330,6 +384,7 @@ int main() {
     testAnimation();
     testDirectRing();
     testConcurrencyCap();
+    testRouteEndsAtMe();
     if (g_failures != 0) {
         printf("test_trace_anim: %d checks, %d failures\n", g_checks, g_failures);
         return 1;

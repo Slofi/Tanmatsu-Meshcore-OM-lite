@@ -10,8 +10,10 @@
 //
 // Hop order (verified in the vendored MeshCore, Mesh.cpp:344-350): every forwarding repeater APPENDS its own hash
 // at the end of the path, so path[0] is the repeater nearest the SENDER and the last hash is nearest us. The dot
-// therefore travels sender -> hop[0] -> ... -> last hop. Tanmatsu has no own position yet, so the route ends at
-// the last resolved hop.
+// therefore travels sender -> hop[0] -> ... -> last hop -> US. When the user has set a manual My position
+// (core/my_position.h), the last leg is the last hop -> me, exactly OM's sender -> hops -> me order; without
+// one the route ends at the last resolved hop (the old behaviour). A direct packet with a known sender and a
+// My position is ONE leg sender -> me; without a sender it stays a ring, drawn at me when set.
 //
 // Plain C++17, no LovyanGFX and no IDF: test/host/test_trace_anim.cpp drives every timing and the projection.
 #pragma once
@@ -87,9 +89,11 @@ struct TraceRoute {
 
 // Resolve one HEARD row into georeferenced points ONCE. The sender is used when a UNIQUE full-key contact has its
 // name (the resolver's own rule); then every hop the whole-route resolver placed, in path order; a hop with no
-// positioned contact is skipped, never guessed. The route ends at the last resolved hop (no own position yet).
-// False when there is nothing to animate: fewer than 2 points and not a direct route with one point.
-bool traceBuildRoute(const mc::ContactStore& store, const mc::RxRow& row, TraceRoute* out);
+// positioned contact is skipped, never guessed. S525 r4: when `have_me`, the manual My position is appended as
+// the LAST point and is also the resolver's end anchor, so the dot arrives at us.
+// False when there is nothing to animate: fewer than 2 points and not a direct route with (at least) one point.
+bool traceBuildRoute(const mc::ContactStore& store, const mc::RxRow& row, TraceRoute* out, bool have_me = false,
+                     int32_t me_lat_e6 = 0, int32_t me_lon_e6 = 0);
 
 // The caller's current view: lat/lon e6 -> SCREEN pixel. False = this frame cannot be placed (draw nothing, keep
 // the clock running).

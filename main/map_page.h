@@ -50,6 +50,13 @@ struct MapView {
     // focus too), so the old separate "pin" state is gone. 0 = nothing drawn.
     uint32_t sel_fp = 0;
 
+    // S525 r4: the manual My position (local only, never sent). Drawn as a 2 px accent ring with a dot when
+    // `my_set`; `show_my_centre` adds the "centre taken" crosshair for 2 s after 'p'.
+    bool    my_set         = false;
+    int32_t my_lat_e6      = 0;
+    int32_t my_lon_e6      = 0;
+    bool    show_my_centre = false;
+
     // The transmission menu and its two sheets. The rows/lines are file-scope buffers in main.cpp (no large
     // object on a task stack); this view only points at them.
     bool                menu_open = false;

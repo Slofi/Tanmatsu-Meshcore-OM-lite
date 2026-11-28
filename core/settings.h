@@ -313,6 +313,7 @@ enum class SettingsEvent : uint8_t {
   ConfirmCancelled, // Esc or Enter-on-Cancel on the shared sheet: nothing changes
   ConfirmApplied,   // Enter on the focused Apply: `row` is the row the shell must now apply
   ConfirmFocusMoved,// S515/EST-467: Left/Right moved the sheet's focus between Cancel and Apply
+  ConfirmAltApplied,// S525 r4: the optional THIRD button (My position's "Clear"); `row` is the same row
 };
 
 struct SettingsFrame {
@@ -326,6 +327,10 @@ struct SettingsFrame {
   // buttons has the focus. It ALWAYS opens on Cancel, so a key pressed out of habit cancels and changes
   // nothing; Left/Right move it to Apply.
   bool confirm_cancel = true;
+  // S525 r4: the OPTIONAL third button. Off by every default, so every old sheet behaves exactly as before.
+  // When on, the row is Cancel (0) / Alt (1) / Apply (2) and `confirm_pick` is the focused one.
+  bool    confirm_has_alt = false;
+  uint8_t confirm_pick    = 2;   // 0 = Cancel, 1 = Alt, 2 = Apply
   bool tab_running = true; // false = the tab's module is stopped; action rows with needs_running refuse
 
   bool confirmOpen() const { return confirm_row >= 0; }
@@ -382,18 +387,24 @@ struct SettingsFrame {
     if (row < 0) return false;
     confirm_row = row;
     confirm_cancel = true;   // S515/EST-467: every destructive sheet opens with Cancel focused
+    confirm_has_alt = false; // S525 r4: the old two-button sheet unless the caller asks for the third
+    confirm_pick    = 2;
     return true;
   }
 
   void cancelConfirm() {
     confirm_row = -1;
     confirm_cancel = true;
+    confirm_has_alt = false;
+    confirm_pick    = 2;
   }
 
   int applyConfirm() {
     const int row = confirm_row;
     confirm_row    = -1;
     confirm_cancel = true;
+    confirm_has_alt = false;
+    confirm_pick    = 2;
     return row;
   }
 
@@ -421,12 +432,25 @@ inline SettingsKeyResult settingsKey(SettingsFrame& f, SetKey k, const SettingsS
   // question's page never sees any of these keys, so a held arrow cannot move the list behind it.
   if (f.confirmOpen()) {
     if (k == SetKey::Left || k == SetKey::Right) {
-      f.confirm_cancel = !f.confirm_cancel;
+      if (!f.confirm_has_alt) {
+        f.confirm_cancel = !f.confirm_cancel;   // the old two-button sheet, unchanged
+      } else {
+        // S525 r4: walk Cancel <-> Alt <-> Apply; there is no wrap (Apply is the right edge).
+        if (k == SetKey::Left)
+          f.confirm_pick = (f.confirm_pick == 0) ? 0 : (uint8_t)(f.confirm_pick - 1);
+        else
+          f.confirm_pick = (f.confirm_pick >= 2) ? 2 : (uint8_t)(f.confirm_pick + 1);
+        f.confirm_cancel = (f.confirm_pick == 0);
+      }
       r.event = SettingsEvent::ConfirmFocusMoved;
     } else if (k == SetKey::Enter) {
-      if (f.confirm_cancel) {
+      const bool cancel = f.confirm_has_alt ? (f.confirm_pick == 0) : f.confirm_cancel;
+      if (cancel) {
         f.cancelConfirm();
         r.event = SettingsEvent::ConfirmCancelled;
+      } else if (f.confirm_has_alt && f.confirm_pick == 1) {
+        r.row = f.applyConfirm();
+        r.event = SettingsEvent::ConfirmAltApplied;
       } else {
         r.row = f.applyConfirm();
         r.event = SettingsEvent::ConfirmApplied;
@@ -711,6 +735,6 @@ constexpr bool advertScheduleDue(uint32_t interval_s, uint32_t elapsed_s, bool e
 }
 
 // The image's version, shown in General > DEVICE. One constant: the next ticket bumps this line.
-constexpr const char* kAppVersion = "91";   // S525 v91 (DeepSeek r3): live animated traces (georeferenced, 8 in flight), path segments on their hop dots, panel-width view anchor, saved view width. v90 (Claude): shutdown phrase pre-rendered, hold 220 ms, sheet frame 1.5 s
+constexpr const char* kAppVersion = "92";   // S525 v92 (DeepSeek r4): manual My position (local only, never sent; Map 'p' = centre, Settings row + Set/Clear sheet), traces end at me, last-hop cost anchored to me, shutdown timing diag. v91: live animated traces
 
 }  // namespace tm

@@ -225,6 +225,17 @@ int64_t worldPxYForLat(double lat, int z) {
     return (int64_t)v;
 }
 
+double lonForWorldPx(int64_t px, int z) {
+    const double n = (double)(1u << z) * 256.0;
+    return ((double)px + 0.5) / n * 360.0 - 180.0;
+}
+
+double latForWorldPx(int64_t py, int z) {
+    const double n = (double)(1u << z) * 256.0;
+    const double v = 3.14159265358979323846 * (1.0 - 2.0 * ((double)py + 0.5) / n);
+    return atan(sinh(v)) * 180.0 / 3.14159265358979323846;
+}
+
 uint32_t tileYForLat(double lat, int z) {
     const double n     = (double)(1u << z);
     const double rad   = lat * 3.14159265358979323846 / 180.0;

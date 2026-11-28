@@ -11,9 +11,11 @@
 // The NAME follows core/chat_meta.cpp::pathHopLabel's honesty: a name only when exactly one full-key contact
 // starts with the hash, else the lowercase hex. Two matching keys name nobody.
 //
-// There is deliberately no own-position anchor: this board has no GPS yet, so a path is drawn hop to hop. The
-// sender end is a separate question (DM peer / advert signer / a channel sender whose name is unique) and is
-// answered by rxPathSenderNode().
+// S525 r4: this board still has no GPS, but the user may set a MANUAL "My position" (core/my_position.h). When
+// `have_me` is passed, it is the END anchor of the whole-route cost: the last hop is the one nearest us, so a
+// hash with two candidate repeaters resolves to the one on this side. Without it the resolver is exactly the
+// old one (hops linked to each other) — the sender end remains a separate question answered by
+// rxPathSenderNode(). A hand-typed position never leaves the board.
 #pragma once
 
 #include <stdint.h>
@@ -48,8 +50,10 @@ struct RxPathResult {
 
 // Resolve `hops` hashes of `hash_size` bytes from `path`. False when the inputs are unusable (then the result is
 // empty and the caller draws nothing); true otherwise, including a partial result.
+// `have_me` + `me_lat_e6`/`me_lon_e6`: the manual own position as the END anchor of the last hop's cost.
+// Defaults are "no own position", byte-for-byte the old behaviour for every existing caller.
 bool resolveRxPath(const ContactStore& s, const uint8_t* path, uint8_t hops, uint8_t hash_size,
-                   RxPathResult* out);
+                   RxPathResult* out, bool have_me = false, int32_t me_lat_e6 = 0, int32_t me_lon_e6 = 0);
 
 // The sender end, when the store can prove it: exactly ONE complete-key contact with this exact name. Empty
 // names, no match and two matches all answer -1 (the same "never guess" rule as pathHopLabel).

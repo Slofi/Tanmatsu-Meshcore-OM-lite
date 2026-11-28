@@ -616,6 +616,51 @@ void test_confirm_sheet() {
   CHECK(f.confirm_cancel);
 }
 
+// S525 r4: the optional THIRD button (My position's "Clear"). It is off by default, so every old sheet is
+// byte-for-byte the old two-button one; when on, Left/Right walk Cancel <-> Alt <-> Apply and Enter on Alt is
+// its own event, never the row's Apply.
+void test_confirm_alt_sheet() {
+  printf("test  the third sheet button: Cancel / Alt / Apply, and Alt is not Apply\n");
+  tm::SettingsFrame f;
+  f.setBodyHeight(100);
+  f.reset(0, 4);
+  // Old behaviour first: with no alt requested, Right + Enter is still Apply.
+  CHECK(f.beginConfirm(3));
+  CHECK(!f.confirm_has_alt);
+  (void)tm::settingsKey(f, tm::SetKey::Right, nullptr, 0);
+  tm::SettingsKeyResult r = tm::settingsKey(f, tm::SetKey::Enter, nullptr, 0);
+  CHECK(r.event == tm::SettingsEvent::ConfirmApplied);
+  CHECK_EQ(r.row, 3);
+
+  // Now the three-button sheet. It opens on Apply (the row's main action), as the Launcher sheet does.
+  CHECK(f.beginConfirm(3));
+  f.confirm_has_alt = true;
+  f.confirm_pick    = 2;
+  r = tm::settingsKey(f, tm::SetKey::Left, nullptr, 0);
+  CHECK(r.event == tm::SettingsEvent::ConfirmFocusMoved);
+  CHECK_EQ(f.confirm_pick, 1);   // Alt
+  r = tm::settingsKey(f, tm::SetKey::Enter, nullptr, 0);
+  CHECK(r.event == tm::SettingsEvent::ConfirmAltApplied);
+  CHECK_EQ(r.row, 3);
+  CHECK(!f.confirmOpen());
+  CHECK(!f.confirm_has_alt);     // the next sheet starts as the old two-button one
+
+  // Left from Alt reaches Cancel and Enter there cancels (nothing is applied).
+  CHECK(f.beginConfirm(3));
+  f.confirm_has_alt = true;
+  f.confirm_pick    = 1;
+  (void)tm::settingsKey(f, tm::SetKey::Left, nullptr, 0);
+  CHECK_EQ(f.confirm_pick, 0);
+  r = tm::settingsKey(f, tm::SetKey::Enter, nullptr, 0);
+  CHECK(r.event == tm::SettingsEvent::ConfirmCancelled);
+
+  // Right from Apply stays on Apply: no wrap.
+  CHECK(f.beginConfirm(3));
+  f.confirm_has_alt = true;
+  (void)tm::settingsKey(f, tm::SetKey::Right, nullptr, 0);
+  CHECK_EQ(f.confirm_pick, 2);
+}
+
 // ------------------------------------------------------------------------------------------ 5. menu bar
 void test_menu_cards_only() {
   printf("test  Up/Down stay on the card row; the Settings bar is gone\n");
@@ -797,6 +842,7 @@ int main() {
   test_tab_move();
   test_frame_keys();
   test_confirm_sheet();
+  test_confirm_alt_sheet();
   test_menu_cards_only();
   test_sub_page_keys();
   test_sub_page_list_scroll();

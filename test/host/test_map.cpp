@@ -12,6 +12,7 @@
 #include "map_clmt.h"   // S514/EST-452: the Fast Seek link map's sizing, retry rule and owner
 #include "map_pack.h"
 #include "map_view.h"
+#include "my_position.h"   // S525 r4
 
 namespace {
 
@@ -783,6 +784,43 @@ void test_clmt_reuse() {
     CHECK(!om::map::clmtReusable(empty, 514, 0, 0, 0));
 }
 
+// S525 r4: the manual My position's geometry and text. The inverse must be the SAME slippy maths as the
+// forward projection, or "set to the map centre" stores a place one pixel off from what the crosshair showed.
+void test_my_position() {
+    printf("test  My position: inverse projection round trip, centre, 5-decimal text\n");
+    // A world pixel -> coordinate -> world pixel round trip is exact (the +0.5 pixel-centre convention is
+    // consistent in both directions).
+    for (int z = 9; z <= 17; z += 2) {
+        const int64_t px = om::map::worldPxXForLon(14.50567, z);
+        const int64_t py = om::map::worldPxYForLat(46.05123, z);
+        CHECK_EQ(om::map::worldPxXForLon(om::map::lonForWorldPx(px, z), z), px);
+        CHECK_EQ(om::map::worldPxYForLat(om::map::latForWorldPx(py, z), z), py);
+    }
+    // A view whose CENTRE is a known coordinate gives it back to within a pixel (at z17 one px is ~2.4e-5 deg).
+    const int z = 17, w = 800, h = 430;
+    const double lat = 46.0514, lon = 14.5060;
+    const int64_t wx = om::map::worldPxXForLon(lon, z) - w / 2;
+    const int64_t wy = om::map::worldPxYForLat(lat, z) - h / 2;
+    om::map::MyPosition mp;
+    CHECK(om::map::myPositionCentre(z, wx, wy, w, h, &mp));
+    CHECK(mp.set);
+    CHECK(fabs((double)mp.lat_e6 / 1000000.0 - lat) < 0.0001);
+    CHECK(fabs((double)mp.lon_e6 / 1000000.0 - lon) < 0.0001);
+
+    // The row text is 5 decimals, sign kept; absent and (0,0) are "Not set"; a bad range is refused.
+    char text[48];
+    om::map::MyPosition p;
+    CHECK(om::map::myPositionFromStored(true, 46051230, 14505670, &p));
+    CHECK(strcmp(om::map::myPositionText(text, sizeof(text), p), "46.05123, 14.50567") == 0);
+    CHECK(om::map::myPositionFromStored(true, -33500000, 18500000, &p));
+    CHECK(strcmp(om::map::myPositionText(text, sizeof(text), p), "-33.50000, 18.50000") == 0);
+    CHECK(!om::map::myPositionFromStored(false, 46051230, 14505670, &p));
+    CHECK(strcmp(om::map::myPositionText(text, sizeof(text), p), "Not set") == 0);
+    CHECK(!om::map::myPositionFromStored(true, 0, 0, &p));                 // a wiped field, never a place
+    CHECK(!om::map::myPositionFromStored(true, 91000000, 14505670, &p));   // out of range
+    CHECK(!om::map::myPositionCentre(8, wx, wy, w, h, &mp));               // outside the map's zooms
+}
+
 int main() {
     test_decode_entry();
     test_clmt_reuse();
@@ -803,6 +841,7 @@ int main() {
     test_clmt_sizing();
     test_clmt_retry();
     test_clmt_ownership_frees_once();
+    test_my_position();
 
     printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
