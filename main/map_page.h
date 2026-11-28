@@ -40,6 +40,7 @@ struct MapView {
     const mc::RxLog* rx = nullptr;
     bool     panel_open   = false;
     bool     traces       = false;
+    bool     screen_on    = true;    // S525: no animation sampling while the panel is dark (nothing costs)
     bool     show_all     = false;   // A: every decoded packet, not only messages + DMs + adverts
     int      panel_sel    = 0;       // index into the newest-first filtered view
     int      panel_scroll = 0;
@@ -65,6 +66,17 @@ struct MapView {
 };
 
 void drawMap(Screen& s, const MapView& v);
+
+// S525 round 3: the LIVE trace engine's glue. main.cpp owns the T toggle, the clock and the page/screen state;
+// these functions resolve a row once, feed the engine and answer the loop's questions. All are main-task only.
+// `show_all` is the panel's A filter (messages + adverts, or every packet).
+void mapTracesEnable(uint32_t now_ms, bool show_all);   // T on: replay the newest 12 rows, oldest first, 260 ms apart
+void mapTracesDisable();                                // T off: drop everything, spend nothing
+void mapTracesFeed(uint32_t now_ms, bool show_all);     // a new HEARD row the panel lists starts its animation
+void mapTracesMarkSeenAndDrop(bool show_all);          // away/screen off: drop queued work, never replay it later
+bool mapTraceAnimating();                               // in flight or a staggered route still waiting to start
+int  mapTraceInFlight();
+long mapTraceLastComposeMs();                           // the last frame's compose time, for the cost log
 
 // The map area on the panel, below the chrome. Shared with the key handler so panning and drawing agree.
 // S516/EST-482: the Map page has NO page-head band any more (it only said "Map" and "z16"); the canvas now

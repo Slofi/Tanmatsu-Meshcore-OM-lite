@@ -92,9 +92,12 @@ constexpr int kSavedZoomMax = 17;
 
 struct SavedView {
     bool    valid = false;
-    int32_t wx    = 0;
+    int32_t wx    = 0;     // the top-left world pixel AT THE WIDTH `w`
     int32_t wy    = 0;
     uint8_t z     = 0;
+    // S525: the width the top-left was taken at. Records written before this field (no `lastw` key) are 800 wide:
+    // that was the only width the map had. A view saved with the HEARD panel open is 600 wide.
+    uint16_t w    = 800;
 };
 
 // The top-left world pixel for `start_z` that keeps the saved view's CENTRE in the same place. World pixels
@@ -108,7 +111,11 @@ inline bool startViewFromSaved(const SavedView& saved, int start_z, int area_w, 
     if ((int)saved.z < kSavedZoomMin || (int)saved.z > kSavedZoomMax) return false;
     if (start_z < kSavedZoomMin || start_z > kSavedZoomMax) return false;
 
-    int64_t cx = (int64_t)saved.wx + area_w / 2;
+    // S525: the saved top-left belongs to the saved WIDTH. A view saved with the HEARD panel open must restore at
+    // the same CENTRE when the panel is closed (and the reverse), so the centre is derived from saved.w, not from
+    // today's area_w. Old records have w = 800, which is exactly the old behaviour.
+    const int saved_w = saved.w > 0 ? (int)saved.w : area_w;
+    int64_t cx = (int64_t)saved.wx + saved_w / 2;
     int64_t cy = (int64_t)saved.wy + area_h / 2;
     const int dz = start_z - (int)saved.z;
     if (dz > 0) {

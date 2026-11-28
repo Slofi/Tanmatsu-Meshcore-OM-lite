@@ -2803,7 +2803,8 @@ extern "C" void app_main(void) {
             if ((size_t)store_index >= cs.count) return false;
             memcpy(pub, cs.c[store_index].pub, sizeof(pub));
             if (!om::map::centreOnNode(cs.c[store_index].lat_e6, cs.c[store_index].lon_e6, 15,
-                                       om::ui::kMapAreaW, om::ui::kMapAreaH, &nz, &nwx, &nwy))
+                                       om::ui::mapDrawW(map_panel_open), om::ui::kMapAreaH, &nz, &nwx,
+                                       &nwy))
                 return false;
         }
         map_z            = nz;
@@ -3171,6 +3172,7 @@ extern "C" void app_main(void) {
         mv.rx            = &om::mc::rxLog();
         mv.panel_open    = map_panel_open;
         mv.traces        = map_traces;
+        mv.screen_on     = !g_screen_power.off;   // S525: a dark panel samples no trace frames
         mv.show_all      = map_show_all;
         mv.panel_sel     = map_panel_sel;
         mv.panel_scroll  = map_panel_scroll;
@@ -3205,6 +3207,7 @@ extern "C" void app_main(void) {
         saved.wx    = (int32_t)map_wx;
         saved.wy    = (int32_t)map_wy;
         saved.z     = (uint8_t)map_z;
+        saved.w     = (uint16_t)om::ui::mapDrawW(map_panel_open);   // S525: the width this top-left belongs to
         if (om::maplink::saveLastView(saved)) {
             map_last_write_ms = now_ms;
             map_view_changed  = false;
@@ -3540,6 +3543,8 @@ extern "C" void app_main(void) {
         drawTextCentred(g_screen, Face::Row, kTmW / 2, 236, "Powering off", kInk);
         drawTextCentred(g_screen, Face::Body, kTmW / 2, 268,
                         "OM Lite is off the mesh until you switch the Tanmatsu on again.", kDim);
+        // Filip, S525: the CH32 firmware's own comment on its power-off call (main.c:358), on the glass.
+        drawTextCentred(g_screen, Face::Body, kTmW / 2, 300, "So long, and thanks for all the fish.", kAcc);
         const bool shown = g_screen.present();
         ESP_LOGI(TAG, "power-off frame drawn (panel blit %s)", shown ? "ok" : "REFUSED");
         // d. the sheet path saves AFTER the words are on the glass (say it first, the leaveToLauncher rule), so
@@ -3613,9 +3618,12 @@ extern "C" void app_main(void) {
         // While the map is filling in, wake up often so a decoded tile reaches the panel within a frame instead of
         // waiting for the next 250 ms poll (S506). With nothing being fetched this is the old 250 ms. S525: while
         // the power button is down it is at most 20 ms, so the hold clock above is checked in time.
+        const bool trace_frame = map_traces && core.router().current() == tm::Page::Map &&
+                                 !g_screen_power.off && om::ui::mapTraceAnimating();
         const TickType_t wait = g_screen_power.heldDown()
                                     ? pdMS_TO_TICKS(20)
-                                    : (om::maplink::busy() ? pdMS_TO_TICKS(30) : pdMS_TO_TICKS(250));
+                                    : (trace_frame ? pdMS_TO_TICKS(50)
+                                                   : (om::maplink::busy() ? pdMS_TO_TICKS(30) : pdMS_TO_TICKS(250)));
         if (g_input_queue && xQueueReceive(g_input_queue, &ev, wait) == pdTRUE) {
             logInputEvent(ev);
             // ---- S515/EST-461 / S525: the power button and the screen state machine (core/screen_power.h).
@@ -4934,6 +4942,12 @@ extern "C" void app_main(void) {
                             map_panel_open, map_panel_list ? om::ui::MapFocus::List : om::ui::MapFocus::Map, k, ch);
                         switch (act) {
                             case MapAction::OpenPanel:
+                                // S525: the canvas narrows 800 -> 600; shift the top-left so the visible CENTRE
+                                // stays put (the real widths, never the 100 px literal).
+                                om::map::reanchorViewForWidth(&map_wx, om::ui::mapDrawW(map_panel_open),
+                                                              om::ui::mapDrawW(true));
+                                om::map::clampWorldPixel(map_z, &map_wx, &map_wy, om::ui::mapDrawW(true),
+                                                         om::ui::kMapAreaH);
                                 map_panel_open   = true;
                                 map_panel_list   = false;   // D opens it ON THE MAP
                                 map_panel_sel    = 0;
@@ -4943,6 +4957,11 @@ extern "C" void app_main(void) {
                                 dirty   = true;
                                 break;
                             case MapAction::ClosePanel:
+                                // S525: 600 -> 800; the same re-anchor in reverse.
+                                om::map::reanchorViewForWidth(&map_wx, om::ui::mapDrawW(true),
+                                                              om::ui::mapDrawW(false));
+                                om::map::clampWorldPixel(map_z, &map_wx, &map_wy, om::ui::mapDrawW(false),
+                                                         om::ui::kMapAreaH);
                                 map_panel_open = false;
                                 map_panel_list = false;
                                 map_panel_fp   = 0;   // closing removes the drawn path
@@ -5016,6 +5035,13 @@ extern "C" void app_main(void) {
                                 break;
                             case MapAction::ToggleTraces:
                                 map_traces = !map_traces;
+                                // S525 r3: ON replays the newest 12 HEARD rows, oldest first, 260 ms apart; OFF
+                                // drops the engine so nothing animates (or costs) behind the notice.
+                                if (map_traces) {
+                                    om::ui::mapTracesEnable((uint32_t)(esp_timer_get_time() / 1000), map_show_all);
+                                } else {
+                                    om::ui::mapTracesDisable();
+                                }
                                 om::ui::noticeSet(map_traces ? "Traces on" : "Traces off", 1500);
                                 handled = true;
                                 dirty   = true;
@@ -5197,7 +5223,8 @@ extern "C" void app_main(void) {
                                         int     nz = 15;
                                         int64_t nwx = 0, nwy = 0;
                                         if (have_position &&
-                                            om::map::centreOnNode(lat_e6, lon_e6, 15, om::ui::kMapAreaW,
+                                            om::map::centreOnNode(lat_e6, lon_e6, 15,
+                                                                  om::ui::mapDrawW(map_panel_open),
                                                                   om::ui::kMapAreaH, &nz, &nwx, &nwy)) {
                                             map_z = nz;
                                             map_wx = nwx;
@@ -5512,13 +5539,31 @@ extern "C" void app_main(void) {
         if (om::maplink::takeLanded() && core.router().current() == tm::Page::Map) dirty = true;
         // S524 r5: new traffic while the HEARD panel (or the trace overlay) is on screen. The ring's rev is the
         // one counter, so a duplicate copy bumping a row also repaints its +n.
-        if (core.router().current() == tm::Page::Map && (map_panel_open || map_traces)) {
-            static uint32_t s_rx_rev = 0;
-            const uint32_t  rev      = om::mc::rxLogRevision();
-            if (rev != s_rx_rev) {
-                s_rx_rev = rev;
-                dirty    = true;
+        {
+            const bool map_now  = core.router().current() == tm::Page::Map;
+            const bool trace_ok = map_traces && map_now && !g_screen_power.off;
+            // The rev is read whenever T is on, even away or dark: rows that arrive then must be MARKED SEEN so
+            // returning to the Map cannot replay them ("animations queued while away are dropped, not replayed").
+            if (map_traces || (map_now && map_panel_open)) {
+                static uint32_t s_rx_rev = 0;
+                const uint32_t  rev      = om::mc::rxLogRevision();
+                if (rev != s_rx_rev) {
+                    s_rx_rev = rev;
+                    if (map_now) dirty = true;   // the panel's +n and the repaint only matter on screen
+                    // S525 r3: every NEWLY heard row the panel would list starts its animation ONCE, here on the
+                    // main task (the engine is main-task only). While away or dark: mark seen, queue nothing.
+                    if (trace_ok)
+                        om::ui::mapTracesFeed((uint32_t)(esp_timer_get_time() / 1000), map_show_all);
+                    else if (map_traces)
+                        om::ui::mapTracesMarkSeenAndDrop(map_show_all);
+                }
             }
+            // Leaving the Map page (or the screen going off) with T on: drop what is queued, remember the rows.
+            static bool s_trace_armed = false;
+            if (!trace_ok && s_trace_armed) om::ui::mapTracesMarkSeenAndDrop(map_show_all);
+            s_trace_armed = trace_ok;
+            // 20 fps while a route animates: the loop must come back for the next frame.
+            if (trace_ok && om::ui::mapTraceAnimating()) dirty = true;
         }
         if (om::ui::noticeNeedsRepaint()) dirty = true;   // S513 (Claude): a notice set by the radio task, or one that ran out
 
@@ -5799,6 +5844,17 @@ extern "C" void app_main(void) {
                 // it is measured, not assumed: a fill-in only looks smooth if compose + present stays short.
                 if (core.router().current() == tm::Page::Map) {
                     ESP_LOGI(TAG, "map frame: present %ld ms", present_us / 1000);
+                    // S525 r3: the animation's own cost line, at most once every 5 s while a route is in flight.
+                    if (map_traces && om::ui::mapTraceAnimating()) {
+                        static uint32_t s_trace_log_ms = 0;
+                        const uint32_t  now_ms         = (uint32_t)(esp_timer_get_time() / 1000);
+                        if (s_trace_log_ms == 0 || (uint32_t)(now_ms - s_trace_log_ms) >= 5000) {
+                            ESP_LOGI("tm/map", "trace frames: %d in flight, compose %ld ms, present %ld ms",
+                                     om::ui::mapTraceInFlight(), om::ui::mapTraceLastComposeMs(),
+                                     present_us / 1000);
+                            s_trace_log_ms = now_ms;
+                        }
+                    }
                 }
             }
             dirty = false;

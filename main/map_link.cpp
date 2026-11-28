@@ -980,10 +980,15 @@ bool loadLastView(om::map::SavedView* out) {
             if (nvs_get_u8(h, "lastz", &z) == ESP_OK && nvs_get_i32(h, "lastwx", &wx) == ESP_OK &&
                 nvs_get_i32(h, "lastwy", &wy) == ESP_OK && z >= om::map::kSavedZoomMin &&
                 z <= om::map::kSavedZoomMax) {
+                // S525: the width the top-left belongs to. An old record has no `lastw`: 800 was the only width
+                // then, exactly what SavedView{}.w defaults to.
+                uint16_t w = 800;
+                if (nvs_get_u16(h, "lastw", &w) != ESP_OK || w == 0) w = 800;
                 g_last_view.valid = true;
                 g_last_view.z     = z;
                 g_last_view.wx    = wx;
                 g_last_view.wy    = wy;
+                g_last_view.w     = w;
             }
             nvs_close(h);
         }
@@ -999,6 +1004,7 @@ bool saveLastView(const om::map::SavedView& view) {
     esp_err_t r = nvs_set_u8(h, "lastz", view.z);
     if (r == ESP_OK) r = nvs_set_i32(h, "lastwx", view.wx);
     if (r == ESP_OK) r = nvs_set_i32(h, "lastwy", view.wy);
+    if (r == ESP_OK) r = nvs_set_u16(h, "lastw", view.w > 0 ? view.w : 800);
     if (r == ESP_OK) r = nvs_commit(h);
     nvs_close(h);
     if (r != ESP_OK) {
@@ -1007,8 +1013,8 @@ bool saveLastView(const om::map::SavedView& view) {
     }
     g_last_view        = view;
     g_last_view_loaded = true;
-    ESP_LOGI(TAG, "map settings: last view saved (z%u, %ld,%ld)", (unsigned)view.z, (long)view.wx,
-             (long)view.wy);
+    ESP_LOGI(TAG, "map settings: last view saved (z%u, w%u at %ld,%ld)", (unsigned)view.z, (unsigned)view.w,
+             (long)view.wx, (long)view.wy);
     return true;
 }
 

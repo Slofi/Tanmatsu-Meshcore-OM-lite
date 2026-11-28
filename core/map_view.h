@@ -41,6 +41,14 @@ int zoomTo(int from_z, int to_z, int64_t* wx, int64_t* wy, int w, int h);
 // Keep a world pixel inside the map at zoom z.
 void clampWorldPixel(int z, int64_t* wx, int64_t* wy, int w, int h);
 
+// S525: the canvas WIDTH changes when the HEARD panel opens (800 -> 600) or closes. The view is a top-left, so
+// keeping the visible CENTRE still is one shift of half the width difference: open +100, close -100. The caller
+// clamps afterwards exactly as it does for a pan.
+inline void reanchorViewForWidth(int64_t* wx, int old_w, int new_w) {
+    if (wx == nullptr || old_w <= 0 || new_w <= 0) return;
+    *wx += (int64_t)(old_w - new_w) / 2;
+}
+
 // ----------------------------------------------------------------------------------------------- tile cache
 // A fixed number of decoded 256x256 RGB565 tiles (128 KiB each: 2.5 MB of PSRAM at 20 slots), least-recently-used
 // evicted. The pixels live with the caller; this only decides WHICH slot holds what.

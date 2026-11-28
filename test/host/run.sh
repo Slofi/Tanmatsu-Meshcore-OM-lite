@@ -57,11 +57,12 @@ RXLOG="$(mktemp /tmp/tm-rx-log.XXXXXX)"
 MAPFOCUS="$(mktemp /tmp/tm-map-focus.XXXXXX)"
 RXPATH="$(mktemp /tmp/tm-rx-path.XXXXXX)"
 SCREENPOWER="$(mktemp /tmp/tm-screen-power.XXXXXX)"
+TRACEANIM="$(mktemp /tmp/tm-trace-anim.XXXXXX)"
 RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$VOLUME" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$RXPATH" "$SCREENPOWER" "$SELECT" "$MENTIONS" "$MENTIONSASAN"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$VOLUME" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -586,3 +587,16 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
     ../../../firmware/src/sound_synth.cpp \
     -o "$SCREENPOWER"
 "$SCREENPOWER"
+
+# S525 round 3: the live trace model + the two viewport fixes. Pins: the screen-point invariant (a segment's end
+# equals its hop dot's centre; v90's raw view-local y was 0 where this wants 26), the panel re-anchor (+100 open,
+# -100 close, at the real widths), the saved view's width (an old 800 record unchanged; a 600 wide record restored
+# at 800 keeps the CENTRE: got 1100 before, want 1000), the sender -> hop order with an unpositioned hop SKIPPED,
+# the 420/35 %/900 timings, the direct 3 -> 26 px ring over 1400 ms, re-projection after a pan, and the 8-route cap.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_trace_anim.cpp \
+    ../../core/trace_anim.cpp ../../core/rx_path.cpp ../../core/chat_meta.cpp \
+    ../../core/map_nodes.cpp ../../core/map_pack.cpp ../../core/map_view.cpp ../../core/mc_store.cpp \
+    -lm \
+    -o "$TRACEANIM"
+"$TRACEANIM"

@@ -18,6 +18,7 @@
 #include "nodes_page.h"   // drawTextClipped, drawTextRightClipped, nodeTypeColour
 #include "rx_path.h"      // S524 r5: hash -> positioned hop (whole-route rule)
 #include "time_source.h"  // hhmmOf: the panel row's HH:MM
+#include "trace_anim.h"   // S525 r3: the live animated traces (pure, host-tested)
 #include "tm_theme.h"
 #include "../../firmware/src/ui/theme.h"
 
@@ -249,11 +250,14 @@ void drawHopLabels(Screen& s, const MapView& v, const mc::RxPathResult& p, int d
 }
 
 // Returns how many segments were drawn (0 = nothing drawable, so a trace is not counted).
+// S525 item 1: the segment endpoints, the hop dots and the labels all come from tracePathScreen(), which adds the
+// map area's origin ONCE. v90 fed the view-local pixels straight to drawSeg/dots, so every line sat kMapAreaY px
+// above its own hop dots (26 px) and the labels.
 int drawPath(Screen& s, const MapView& v, const mc::RxPathResult& p, int sender_node, int drawW, bool bold,
              bool dots, bool labels, uint16_t col) {
-    int hx[mc::kRxPathMaxHops], hy[mc::kRxPathMaxHops];
+    int  lx[mc::kRxPathMaxHops], ly[mc::kRxPathMaxHops];
     bool hok[mc::kRxPathMaxHops];
-    int sx = 0, sy = 0;
+    int  sx = 0, sy = 0;
     bool sok = false;
     if (sender_node >= 0 && v.store != nullptr) {
         const mc::Contact& c = v.store->c[sender_node];
@@ -263,18 +267,23 @@ int drawPath(Screen& s, const MapView& v, const mc::RxPathResult& p, int sender_
         hok[i] = false;
         if (p.hop[i].node < 0 || v.store == nullptr) continue;
         const mc::Contact& c = v.store->c[p.hop[i].node];
-        hok[i] = projectRaw(v, c.lat_e6, c.lon_e6, &hx[i], &hy[i]);
+        hok[i] = projectRaw(v, c.lat_e6, c.lon_e6, &lx[i], &ly[i]);
     }
+
+    // View-local -> SCREEN, once, and both loops read THIS array (the invariant the host test pins).
+    TracePt hp[mc::kRxPathMaxHops];
+    tracePathScreen(lx, ly, hok, (int)p.count, kMapAreaX, kMapAreaY, hp);
+    const TracePt sp = traceScreenPoint(sx, sy, kMapAreaX, kMapAreaY);
 
     // The colour belongs to the ROW's kind; every segment on this path uses it.
     int segs = 0;
     if (sok && p.count > 0 && hok[0]) {
-        drawSeg(s, drawW, sx, sy, hx[0], hy[0], col, bold);
+        drawSeg(s, drawW, sp.x, sp.y, hp[0].x, hp[0].y, col, bold);
         ++segs;
     }
     for (int i = 0; i + 1 < (int)p.count; ++i) {
         if (!hok[i] || !hok[i + 1]) continue;   // a gap: the line breaks, never bridges
-        drawSeg(s, drawW, hx[i], hy[i], hx[i + 1], hy[i + 1], col, bold);
+        drawSeg(s, drawW, hp[i].x, hp[i].y, hp[i + 1].x, hp[i + 1].y, col, bold);
         ++segs;
     }
 
@@ -282,10 +291,10 @@ int drawPath(Screen& s, const MapView& v, const mc::RxPathResult& p, int sender_
         for (int i = 0; i < (int)p.count; ++i) {
             if (!hok[i]) continue;
             if (p.hop[i].ambiguous) {
-                s.ring(kMapAreaX + hx[i], kMapAreaY + hy[i], 3, 1, col);   // hollow: ambiguous
+                s.ring(hp[i].x, hp[i].y, 3, 1, col);   // hollow: ambiguous
             } else {
-                s.disc(kMapAreaX + hx[i], kMapAreaY + hy[i], 4, (uint16_t)kMapVoid);
-                s.disc(kMapAreaX + hx[i], kMapAreaY + hy[i], 3, col);
+                s.disc(hp[i].x, hp[i].y, 4, (uint16_t)kMapVoid);
+                s.disc(hp[i].x, hp[i].y, 3, col);
             }
         }
     }
@@ -293,24 +302,168 @@ int drawPath(Screen& s, const MapView& v, const mc::RxPathResult& p, int sender_
     return segs;
 }
 
-// S524 r5: the T overlay. The newest kMapTraceCap rows of the CURRENT filter that have at least one drawable
-// segment, thin, static and unlabelled, so it cannot be mistaken for the pinned path.
-int drawTraceOverlay(Screen& s, const MapView& v, int drawW) {
-    if (v.rx == nullptr || v.store == nullptr) return 0;
-    const size_t count = mc::rxLogViewCount(*v.rx, v.show_all);
-    int drawn = 0;
-    for (size_t n = 0; n < count && drawn < kMapTraceCap; ++n) {
-        const int live = mc::rxLogViewIndex(*v.rx, v.show_all, n);
-        const mc::RxRow* r = mc::rxLogAt(*v.rx, (size_t)live);
-        if (r == nullptr || r->hops == 0) continue;
-        mc::RxPathResult p;
-        if (!mc::resolveRxPath(*v.store, r->path, r->hops, r->hash_size, &p)) continue;
-        if (p.placed < 2) continue;
-        // One pixel, no dots, no labels: a trace is a faint context line, never the selected path.
-        if (drawPath(s, v, p, -1, drawW, false, false, false, kindColour(r->kind)) > 0) ++drawn;
-    }
-    return drawn;
+// ------------------------------------------------------- S525 r3: the LIVE animated traces (T), from OM and the L2
+TraceEngine g_trace_engine;
+const MapView* g_trace_view = nullptr;
+int            g_trace_drawW = 0;
+TraceAnimFrame g_trace_frames[kTraceInFlightMax];
+int            g_trace_frame_count = 0;
+long           g_trace_compose_ms = 0;
+
+// The engine projects through the view of the frame being composed (the pan/zoom fix).
+bool traceProjectScreen(int32_t lat_e6, int32_t lon_e6, int32_t* x, int32_t* y) {
+    if (g_trace_view == nullptr || x == nullptr || y == nullptr) return false;
+    int lx = 0, ly = 0;
+    if (!projectRaw(*g_trace_view, lat_e6, lon_e6, &lx, &ly)) return false;
+    *x = lx + kMapAreaX;
+    *y = ly + kMapAreaY;
+    return true;
 }
+
+// RGB565 blended toward the void colour, for the fades (no alpha channel on this panel's draw calls).
+uint16_t fade565(uint16_t c, uint8_t alpha) {
+    const int vr = (kMapVoid >> 11) & 31, vg = (kMapVoid >> 5) & 63, vb = kMapVoid & 31;
+    const int r = (((c >> 11) & 31) * alpha + vr * (255 - alpha)) / 255;
+    const int g = (((c >> 5) & 63) * alpha + vg * (255 - alpha)) / 255;
+    const int b = ((c & 31) * alpha + vb * (255 - alpha)) / 255;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+// Which fingerprints have already been queued: each packet animates ONCE.
+constexpr int kTraceSeenMax = 256;
+static_assert((size_t)kTraceSeenMax >= mc::kRxLogCap, "the seen memory must hold the whole HEARD ring");
+uint32_t      g_seen_fp[kTraceSeenMax];
+int           g_seen_next = 0;
+
+bool traceSeen(uint32_t fp) {
+    if (fp == 0) return false;
+    for (int i = 0; i < kTraceSeenMax; ++i)
+        if (g_seen_fp[i] == fp) return true;
+    return false;
+}
+
+void traceMarkSeen(uint32_t fp) {
+    if (fp == 0) return;
+    g_seen_fp[g_seen_next] = fp;
+    g_seen_next            = (g_seen_next + 1) % kTraceSeenMax;
+}
+
+// S525 review (Claude): marks the WHOLE ring, whatever the A filter shows. Marking only the listed rows let a
+// later A press ("All packets") turn every old ACK/PATH row into a "new" one, and the next packet would flood the
+// engine with old traffic. `show_all` is kept for the callers; the ring (200) fits the seen memory (256).
+void traceMarkViewSeen(bool /*show_all*/) {
+    const mc::RxLog& log   = mc::rxLog();
+    const size_t     count = mc::rxLogViewCount(log, true);
+    for (size_t n = 0; n < count; ++n) {
+        const mc::RxRow* r = mc::rxLogAt(log, (size_t)mc::rxLogViewIndex(log, true, n));
+        if (r != nullptr && !traceSeen(r->fp)) traceMarkSeen(r->fp);
+    }
+}
+
+// Resolve the row ONCE and queue it. A row with fewer than two positioned points (and not a direct arrival) is
+// named once at debug level and never animated: no guessed hop, no invented endpoint.
+bool traceQueueRow(const mc::RxRow& r, uint32_t start_ms) {
+    TraceRoute route;
+    if (!traceBuildRoute(mc::contacts(), r, &route)) {
+        ESP_LOGD("tm/map", "trace: %08lx has fewer than 2 positioned points, not animated", (unsigned long)r.fp);
+        return false;
+    }
+    route.start_ms = start_ms;
+    return g_trace_engine.push(route);
+}
+
+}  // namespace
+
+void mapTracesEnable(uint32_t now_ms, bool show_all) {
+    g_trace_engine.drop();
+    for (int i = 0; i < kTraceSeenMax; ++i) g_seen_fp[i] = 0;
+    g_seen_next = 0;
+    {
+        om::mc::StoreLock l;
+        const mc::RxLog&  log = mc::rxLog();
+        size_t            count = mc::rxLogViewCount(log, show_all);
+        const int         seed = count > (size_t)kTraceSeedMax ? kTraceSeedMax : (int)count;
+        // Newest first in the ring; replay OLDEST FIRST, 260 ms apart (OM).
+        for (int k = seed - 1; k >= 0; --k) {
+            const mc::RxRow* r = mc::rxLogAt(log, (size_t)mc::rxLogViewIndex(log, show_all, (size_t)k));
+            if (r == nullptr) continue;
+            (void)traceQueueRow(*r, now_ms + (uint32_t)(seed - 1 - k) * kTraceStaggerMs);
+        }
+        traceMarkViewSeen(show_all);   // the replay owns these rows; a later feed must not animate them twice
+    }
+}
+
+void mapTracesDisable() {
+    g_trace_engine.drop();
+    g_trace_frame_count = 0;
+}
+
+void mapTracesFeed(uint32_t now_ms, bool show_all) {
+    om::mc::StoreLock l;
+    const mc::RxLog&  log   = mc::rxLog();
+    const size_t      count = mc::rxLogViewCount(log, show_all);
+    for (size_t n = 0; n < count; ++n) {
+        const mc::RxRow* r = mc::rxLogAt(log, (size_t)mc::rxLogViewIndex(log, show_all, n));
+        if (r == nullptr || traceSeen(r->fp)) continue;
+        traceMarkSeen(r->fp);
+        (void)traceQueueRow(*r, now_ms);
+    }
+    traceMarkViewSeen(true);   // rows the filter hides are not "new" later either (see traceMarkViewSeen)
+}
+
+void mapTracesMarkSeenAndDrop(bool show_all) {
+    g_trace_engine.drop();
+    g_trace_frame_count = 0;
+    om::mc::StoreLock l;
+    traceMarkViewSeen(show_all);
+}
+
+bool mapTraceAnimating() { return g_trace_engine.busy(); }
+int  mapTraceInFlight() { return g_trace_engine.inFlight(); }
+long mapTraceLastComposeMs() { return g_trace_compose_ms; }
+
+namespace {
+
+// The animated route lines and tails, drawn AFTER the tiles and BEFORE the node markers.
+void drawTraceUnder(Screen& s, int drawW) {
+    for (int i = 0; i < g_trace_frame_count; ++i) {
+        const TraceAnimFrame& f = g_trace_frames[i];
+        if (!f.live || f.direct || f.routeCount < 2) continue;
+        const uint16_t col = kindColour(f.kind);
+        const int x0 = kMapAreaX, y0 = kMapAreaY, x1 = kMapAreaX + drawW, y1 = kMapAreaY + kMapAreaH;
+        // The route: a faint 1 px context line, so the dot and tail read against it.
+        for (int k = 0; k + 1 < f.routeCount; ++k) {
+            s.line(f.route[k].x, f.route[k].y, f.route[k + 1].x, f.route[k + 1].y,
+                   fade565(col, 110), x0, y0, x1, y1);
+        }
+        // The tail: 2 px, behind the dot (OM/L2).
+        if (f.tailCount >= 2 && f.tailAlpha > 0) {
+            const uint16_t tc = fade565(col, f.tailAlpha);
+            for (int k = 0; k + 1 < f.tailCount; ++k) {
+                s.line(f.tail[k].x, f.tail[k].y, f.tail[k + 1].x, f.tail[k + 1].y, tc, x0, y0, x1, y1);
+                s.line(f.tail[k].x, f.tail[k].y + 1, f.tail[k + 1].x, f.tail[k + 1].y + 1, tc, x0, y0, x1, y1);
+            }
+        }
+    }
+}
+
+// The dots and rings, drawn AFTER the markers and labels (L2 screen_map.cpp two-pass order).
+void drawTraceAbove(Screen& s) {
+    for (int i = 0; i < g_trace_frame_count; ++i) {
+        const TraceAnimFrame& f = g_trace_frames[i];
+        if (!f.live) continue;
+        const uint16_t col = kindColour(f.kind);
+        if (f.direct) {
+            if (f.ringR > 0) s.ring(f.ring.x, f.ring.y, f.ringR, 2, fade565(col, f.ringAlpha));
+        } else if (f.hasDot) {
+            // 5 px dot with a 1 px dark outline: r2 colour inside r3 void.
+            const uint16_t dc = fade565(col, f.dotAlpha);
+            s.disc(f.dot.x, f.dot.y, 3, (uint16_t)kMapVoid);
+            s.disc(f.dot.x, f.dot.y, 2, dc);
+        }
+    }
+}
+
 
 // The HEARD panel: header + 26 px rows. The list is the filtered view (newest first), the selection box is the
 // Nodes page's idiom (kSelBg + a 2 px kAcc ring), and the scroll is clamped here so a stale main.cpp value can
@@ -497,8 +650,20 @@ void drawMap(Screen& s, const MapView& v) {
 
         {
             om::mc::StoreLock l;
-            // S524 r5: traces are drawn AFTER the tiles and BEFORE the node markers, so a marker is never hidden.
-            if (v.traces) traces_drawn = drawTraceOverlay(s, v, drawW);
+            // S525 r3: the LIVE traces. Sampled once for this frame (georeferenced, projected through THIS view),
+            // route lines and tails drawn AFTER the tiles and BEFORE the node markers; the dots and rings are drawn
+            // after the markers. Nothing is sampled when T is off, so the layer costs nothing.
+            g_trace_view = &v;
+            g_trace_drawW = drawW;
+            if (v.traces && v.screen_on) {
+                const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+                g_trace_frame_count = g_trace_engine.sample(now_ms, traceProjectScreen, g_trace_frames,
+                                                            kTraceInFlightMax);
+                drawTraceUnder(s, drawW);
+            } else {
+                g_trace_frame_count = 0;
+            }
+            traces_drawn = g_trace_frame_count;
 
             // S524 r8: the SELECTED row's path, drawn whenever the panel is open. With the LIST focused it
             // follows Up/Down at once; with the MAP focused it stays so the view can be panned around it.
@@ -517,6 +682,8 @@ void drawMap(Screen& s, const MapView& v) {
                 }
             }
             drawMapNodes(s, v, drawW);
+            // S525 r3: the dots and rings ABOVE markers and labels (L2's two-pass order).
+            drawTraceAbove(s);
         }
 
         const int cx = kMapAreaX + drawW / 2;
@@ -525,6 +692,7 @@ void drawMap(Screen& s, const MapView& v) {
         s.fillRect(cx, cy - 12, 1, 24, kAcc);
         s.frame(cx - 3, cy - 3, 6, 6, 1, kAcc);
         composed_us = (long)(esp_timer_get_time() - t0);
+        g_trace_compose_ms = composed_us / 1000;
     }
 
     // The panel is composed in the same measured frame; the log line below is the page's existing cost line.

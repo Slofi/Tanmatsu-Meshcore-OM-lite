@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: MIT
+// S525 round 3: the live trace model, the screen-point invariant and the two viewport fixes. Every timing here is
+// driven by explicit milliseconds, so the 420/900/1400 values and the 35 % tail are pinned, not eyeballed.
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "map_settings.h"
+#include "map_view.h"
+#include "rx_log.h"
+#include "trace_anim.h"
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                                       \
+    do {                                                                  \
+        ++g_checks;                                                       \
+        if (!(cond)) {                                                    \
+            printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);        \
+            ++g_failures;                                                 \
+            return;                                                       \
+        }                                                                 \
+    } while (0)
+
+#define CHECK_EQ(got, want)                                                          \
+    do {                                                                             \
+        ++g_checks;                                                                  \
+        const long g_ = static_cast<long>(got);                                      \
+        const long w_ = static_cast<long>(want);                                     \
+        if (g_ != w_) {                                                              \
+            printf("FAIL %s:%d  %s == %s (got %ld, want %ld)\n", __FILE__, __LINE__, \
+                   #got, #want, g_, w_);                                             \
+            ++g_failures;                                                            \
+            return;                                                                  \
+        }                                                                            \
+    } while (0)
+
+int addContact(om::mc::ContactStore& s, const uint8_t* key, uint8_t type, const char* name, int32_t lat_e6,
+               int32_t lon_e6, bool has_pos = true) {
+    if (s.count >= s.cap) return -1;
+    const int        i = (int)s.count++;
+    om::mc::Contact& c = s.c[i];
+    c                  = om::mc::Contact{};
+    memcpy(c.pub, key, 32);
+    if (c.pub[4] == 0) c.pub[4] = 0xA5;
+    snprintf(c.name, sizeof(c.name), "%s", name);
+    c.type         = type;
+    c.has_position = has_pos;
+    c.lat_e6       = lat_e6;
+    c.lon_e6       = lon_e6;
+    return i;
+}
+
+void key1(uint8_t* out, uint8_t a) {
+    memset(out, 0, 32);
+    out[0] = a;
+    out[1] = 0x77;
+    out[2] = 0x55;
+    out[3] = 0x33;
+    out[4] = 0x11;
+}
+
+// Identity-ish projection: e6 -> /1000 px, with a pan offset the test can move between frames.
+int32_t g_pan_x = 0;
+int32_t g_pan_y = 0;
+bool projectLatLon(int32_t lat_e6, int32_t lon_e6, int32_t* x, int32_t* y) {
+    if (x == nullptr || y == nullptr) return false;
+    *x = lon_e6 / 1000 + g_pan_x;
+    *y = lat_e6 / 1000 + g_pan_y;
+    return true;
+}
+
+bool projectFail(int32_t, int32_t, int32_t*, int32_t*) { return false; }
+
+// --------------------------------------------------------------- item 1: segments and dots share the screen point
+void testScreenPointInvariant() {
+    // Three view-local path points. S525's bug: drawSeg got these numbers raw while the dots added kMapAreaY.
+    const int  lx[3] = {10, 200, 330};
+    const int  ly[3] = {0, 40, 90};
+    const bool ok[3] = {true, true, true};
+    om::ui::TracePt out[3];
+    om::ui::tracePathScreen(lx, ly, ok, 3, 0, 26, out);
+
+    // The hop dots' centres (what drawPath uses for s.disc) and the segment ends (what drawSeg uses) are THE SAME
+    // array. For every hop this is the invariant v90 broke: got y 0 (view-local), want y 26 (screen).
+    for (int i = 0; i < 3; ++i) {
+        CHECK_EQ(out[i].x, lx[i]);
+        CHECK_EQ(out[i].y, ly[i] + 26);
+    }
+    // A segment A->B ends exactly on B's dot centre.
+    CHECK_EQ(out[1].x, 200);
+    CHECK_EQ(out[1].y, 66);
+
+    // A missing hop is a GAP: its slot must not be used, and the caller checks ok[] before drawing.
+    const bool gap[3] = {true, false, true};
+    om::ui::TracePt g[3];
+    g[1].x = 12345;
+    g[1].y = 54321;
+    om::ui::tracePathScreen(lx, ly, gap, 3, 0, 26, g);
+    CHECK_EQ(g[1].x, 12345);   // untouched
+    CHECK_EQ(g[1].y, 54321);
+}
+
+// ------------------------------------------------------------ item 2: the canvas width changes, the centre does not
+void testReanchor() {
+    int64_t wx = 5000;
+    // HEARD panel OPEN: 800 -> 600, the top-left moves right by half the difference (100).
+    om::map::reanchorViewForWidth(&wx, 800, 600);
+    CHECK_EQ(wx, 5100);
+    // The centre in world pixels is identical: old 5000 + 400, new 5100 + 300.
+    CHECK_EQ(5000 + 800 / 2, 5100 + 600 / 2);
+    // CLOSE: 600 -> 800, the reverse shift.
+    om::map::reanchorViewForWidth(&wx, 600, 800);
+    CHECK_EQ(wx, 5000);
+    // nullptr is a no-op, never a crash.
+    om::map::reanchorViewForWidth(nullptr, 800, 600);
+}
+
+void testSavedView() {
+    // An OLD record: no width key existed, so 800 is what it means. Restoring at 800 must be unchanged.
+    om::map::SavedView old;
+    old.valid = true;
+    old.wx    = 1000;
+    old.wy    = 2000;
+    old.z     = 16;
+    int64_t wx = 0, wy = 0;
+    CHECK(om::map::startViewFromSaved(old, 16, 800, 430, &wx, &wy));
+    CHECK_EQ(wx, 1000);
+    CHECK_EQ(wy, 2000);
+
+    // A view saved with the panel OPEN (600 wide, top-left 1100). Its centre is 1100 + 300 = 1400, so restoring
+    // with the panel CLOSED (800) must give 1400 - 400 = 1000. v90 used area_w for the saved centre and answered
+    // 1100: got 1100, want 1000 (the "100 px off" report).
+    om::map::SavedView open;
+    open.valid = true;
+    open.wx    = 1100;
+    open.wy    = 2000;
+    open.z     = 16;
+    open.w     = 600;
+    CHECK(om::map::startViewFromSaved(open, 16, 800, 430, &wx, &wy));
+    CHECK_EQ(wx, 1000);
+    CHECK_EQ(wy, 2000);
+
+    // The same at z17: the 100 px difference doubles to 200 (1400<<1 - 400 = 2400; the old rule said 2600).
+    CHECK(om::map::startViewFromSaved(open, 17, 800, 430, &wx, &wy));
+    CHECK_EQ(wx, 2400);
+
+    // And the other direction: saved CLOSED (800), restored with the panel OPEN (600) keeps the centre.
+    om::map::SavedView closed;
+    closed.valid = true;
+    closed.wx    = 1000;
+    closed.wy    = 2000;
+    closed.z     = 16;
+    CHECK(om::map::startViewFromSaved(closed, 16, 600, 430, &wx, &wy));
+    CHECK_EQ(wx, 1100);
+}
+
+// ------------------------------------------------------------------- hop order + the route the dot travels
+void testRouteOrderAndSkip() {
+    om::mc::ContactStore s;
+    uint8_t             ks[32], ka[32], kb[32], kx[32];
+    key1(ks, 0x01);
+    key1(ka, 0x0A);
+    key1(kb, 0x0B);
+    key1(kx, 0x0C);
+    // The sender is a Chat node with a position; hop A and B are positioned repeaters; X is a repeater WITHOUT a
+    // position (it must be skipped, never guessed).
+    addContact(s, ks, (uint8_t)om::mc::NodeType::Chat, "SENDER", 10000000, 20000000);
+    addContact(s, ka, (uint8_t)om::mc::NodeType::Repeater, "RPTR-A", 11000000, 21000000);
+    addContact(s, kb, (uint8_t)om::mc::NodeType::Repeater, "RPTR-B", 12000000, 22000000);
+    addContact(s, kx, (uint8_t)om::mc::NodeType::Repeater, "RPTR-X", 0, 0, false);
+
+    om::mc::RxRow row;
+    row.kind      = (uint8_t)om::mc::RxKind::Msg;
+    row.fp        = 0xABCD1234;
+    row.hops      = 3;
+    row.hash_size = 1;
+    row.path[0]   = 0x0A;   // nearest the SENDER (MeshCore appends: Mesh.cpp:344-350)
+    row.path[1]   = 0x0C;   // no position -> skipped
+    row.path[2]   = 0x0B;   // nearest us
+    snprintf(row.label, sizeof(row.label), "SENDER");
+
+    om::ui::TraceRoute r;
+    CHECK(om::ui::traceBuildRoute(s, row, &r));
+    // sender -> A -> B (X skipped), in path order. This is the order the dot must travel.
+    CHECK_EQ(r.count, 3);
+    CHECK_EQ(r.pts[0].lat_e6, 10000000);
+    CHECK_EQ(r.pts[1].lat_e6, 11000000);
+    CHECK_EQ(r.pts[2].lat_e6, 12000000);
+    CHECK_EQ(r.pts[2].lon_e6, 22000000);
+
+    // Fewer than two points and not direct = no animation.
+    om::mc::RxRow lonely;
+    lonely.kind      = (uint8_t)om::mc::RxKind::Other;
+    lonely.fp        = 0x77;
+    lonely.hops      = 1;
+    lonely.hash_size = 1;
+    lonely.path[0]   = 0x0C;   // only the unpositioned repeater
+    om::ui::TraceRoute none;
+    CHECK(!om::ui::traceBuildRoute(s, lonely, &none));
+
+    // A direct row with its sender position is one point, and it DOES animate (the ring).
+    om::mc::RxRow direct;
+    direct.kind = (uint8_t)om::mc::RxKind::Advert;
+    direct.fp   = 0x99;
+    direct.hops = 0;
+    snprintf(direct.label, sizeof(direct.label), "SENDER");
+    om::ui::TraceRoute d;
+    CHECK(om::ui::traceBuildRoute(s, direct, &d));
+    CHECK(d.direct);
+    CHECK_EQ(d.count, 1);
+}
+
+// ------------------------------------------------------------------------- the animation timings and re-projection
+void testAnimation() {
+    g_pan_x = 0;
+    g_pan_y = 0;
+    om::ui::TraceRoute r;
+    r.count  = 2;
+    r.hops   = 1;
+    r.fp     = 1;
+    r.kind   = (uint8_t)om::mc::RxKind::Msg;
+    r.direct = false;
+    r.pts[0] = {0, 0};        // x = 0,  y = 0
+    r.pts[1] = {0, 100000};   // x = 100, y = 0 (lon e6 / 1000)
+    r.start_ms = 1000;
+
+    om::ui::TraceEngine e;
+    CHECK(e.push(r));
+    CHECK(!e.push(r));   // same fp: each packet animates ONCE
+    CHECK(e.busy());
+    CHECK_EQ(e.inFlight(), 0);
+    CHECK_EQ(e.pending(), 1);
+
+    om::ui::TraceAnimFrame f[om::ui::kTraceInFlightMax];
+
+    // t = start: the dot is at the sender, the tail is zero-length at the start.
+    CHECK_EQ(e.sample(1000, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK_EQ(e.inFlight(), 1);
+    CHECK(f[0].hasDot);
+    CHECK_EQ(f[0].dot.x, 0);
+    CHECK_EQ(f[0].dotAlpha, 255);
+
+    // Halfway through the single leg (210 ms): x = 50.
+    CHECK_EQ(e.sample(1210, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK_EQ(f[0].dot.x, 50);
+    // The tail is the last 35 % of the route: at 35 % both ends coincide; at 50 % it starts at 15 % = x 15.
+    CHECK(f[0].tailCount >= 2);
+    CHECK_EQ(f[0].tail[0].x, 15);
+
+    // PAN the view by +100 px between two samples at the SAME animation time: the dot must move with the map.
+    g_pan_x = 100;
+    CHECK_EQ(e.sample(1210, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK_EQ(f[0].dot.x, 150);   // 50 on the route + 100 pan
+    g_pan_x = 0;
+
+    // Arrival: the dot is at the end, then the 900 ms fade.
+    CHECK_EQ(e.sample(1420, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK_EQ(f[0].dot.x, 100);
+    CHECK_EQ(f[0].dotAlpha, 255);
+    CHECK_EQ(e.sample(1420 + 450, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK(f[0].dotAlpha < 255 && f[0].dotAlpha > 0);
+    CHECK(f[0].tailAlpha < 230);
+    // 900 ms after arrival the route is retired and costs nothing.
+    CHECK_EQ(e.sample(1420 + 900, projectLatLon, f, om::ui::kTraceInFlightMax), 0);
+    CHECK(!e.busy());
+
+    // A projection that fails draws nothing but does not lose the route (it runs out and retires).
+    om::ui::TraceEngine e2;
+    CHECK(e2.push(r));
+    CHECK_EQ(e2.sample(1000, projectFail, f, om::ui::kTraceInFlightMax), 1);
+    CHECK(f[0].live);
+    CHECK_EQ(f[0].routeCount, 0);
+    CHECK(!f[0].hasDot);
+    CHECK_EQ(e2.sample(1000 + 420 + 900, projectFail, f, om::ui::kTraceInFlightMax), 0);
+}
+
+void testDirectRing() {
+    om::ui::TraceRoute r;
+    r.count  = 1;
+    r.hops   = 0;
+    r.fp     = 2;
+    r.direct = true;
+    r.pts[0] = {0, 0};
+
+    om::ui::TraceEngine e;
+    CHECK(e.push(r));
+    om::ui::TraceAnimFrame f[om::ui::kTraceInFlightMax];
+
+    CHECK_EQ(e.sample(0, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK(f[0].direct);
+    CHECK_EQ(f[0].ringR, om::ui::kTraceRingStartR);
+    CHECK_EQ(f[0].ringAlpha, 255);
+
+    // Halfway through 1400 ms: radius 3 + 0.5 * (26 - 3) = 14.5 -> 15 (lround).
+    CHECK_EQ(e.sample(700, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK_EQ(f[0].ringR, 15);
+    CHECK_EQ(f[0].ring.x, 0);
+
+    CHECK_EQ(e.sample(1400, projectLatLon, f, om::ui::kTraceInFlightMax), 0);
+    CHECK(!e.busy());
+}
+
+void testConcurrencyCap() {
+    om::ui::TraceEngine e;
+    for (int i = 0; i < 10; ++i) {
+        om::ui::TraceRoute r;
+        r.count  = 2;
+        r.fp     = 100 + (uint32_t)i;
+        r.pts[0] = {0, 0};
+        r.pts[1] = {0, 100000};
+        CHECK(e.push(r));
+    }
+    om::ui::TraceAnimFrame f[om::ui::kTraceInFlightMax];
+    CHECK_EQ(e.sample(0, projectLatLon, f, om::ui::kTraceInFlightMax), om::ui::kTraceInFlightMax);
+    CHECK_EQ(e.inFlight(), om::ui::kTraceInFlightMax);
+    CHECK_EQ(e.pending(), 2);
+}
+
+}  // namespace
+
+int main() {
+    testScreenPointInvariant();
+    testReanchor();
+    testSavedView();
+    testRouteOrderAndSkip();
+    testAnimation();
+    testDirectRing();
+    testConcurrencyCap();
+    if (g_failures != 0) {
+        printf("test_trace_anim: %d checks, %d failures\n", g_checks, g_failures);
+        return 1;
+    }
+    printf("test_trace_anim: %d checks, 0 failures\n", g_checks);
+    return 0;
+}

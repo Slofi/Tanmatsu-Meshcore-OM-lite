@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT
+// S525 round 3: the Map's LIVE animated traces, ported from OverMesh and the L2's ui/map_trace.*.
+//
+// A route is kept as GEO points (lat/lon e6) and projected through the CURRENT view on every frame, so a pan or a
+// zoom during an animation moves the dot with the map instead of leaving it on a cached pixel. Resolving the
+// row's hashes into positioned contacts happens ONCE, when the route is queued (traceBuildRoute).
+//
+// Timings are OM's/L2's: 420 ms per leg (at least 420), the tail is the last 35 % of the route behind the dot,
+// then a 900 ms fade of dot + tail; a direct packet (0 hops) is a ring 3 -> 26 px over 1400 ms, fading.
+//
+// Hop order (verified in the vendored MeshCore, Mesh.cpp:344-350): every forwarding repeater APPENDS its own hash
+// at the end of the path, so path[0] is the repeater nearest the SENDER and the last hash is nearest us. The dot
+// therefore travels sender -> hop[0] -> ... -> last hop. Tanmatsu has no own position yet, so the route ends at
+// the last resolved hop.
+//
+// Plain C++17, no LovyanGFX and no IDF: test/host/test_trace_anim.cpp drives every timing and the projection.
+#pragma once
+
+#include <stdint.h>
+
+#include "mc_store.h"
+#include "rx_log.h"
+
+namespace om {
+namespace ui {
+
+constexpr int      kTraceMaxPoints   = 12;    // sender + 8 hops + us, with room to spare
+constexpr int      kTraceMaxHops     = 8;     // MeshCore's own path limit
+constexpr uint32_t kTraceHopMs       = 420;
+constexpr uint32_t kTraceFadeMs      = 900;
+constexpr uint32_t kTraceDirectMs    = 1400;
+constexpr uint16_t kTraceTailPct     = 35;
+constexpr int16_t  kTraceRingStartR  = 3;
+constexpr int16_t  kTraceRingMaxR    = 26;
+constexpr int      kTraceInFlightMax = 8;     // OM runs 40; this panel's frame budget caps it at 8
+constexpr int      kTracePendingMax  = 12;    // the replay seed, and a little headroom
+constexpr uint32_t kTraceStaggerMs   = 260;   // the replay's stagger, oldest first (OM)
+constexpr int      kTraceSeedMax     = 12;    // rows replayed when T is switched on (OM)
+
+// One georeferenced route point: exactly what the row's resolver produces. This is what the queue and the
+// animation keep; a screen pixel exists for one sample only.
+struct TraceGeoPt {
+    int32_t lat_e6 = 0;
+    int32_t lon_e6 = 0;
+};
+
+// A screen pixel (the page has already added the map area's origin).
+struct TracePt {
+    int32_t x = 0;
+    int32_t y = 0;
+};
+
+// S525 item 1: the ONE conversion from a view-local path pixel to the SCREEN pixel the page draws with. The path
+// segments, the hop dots and the hop labels all go through this, so they cannot disagree about the map origin
+// again (v90's segments were drawn 26 px above their own dots).
+inline TracePt traceScreenPoint(int local_x, int local_y, int origin_x, int origin_y) {
+    TracePt p;
+    p.x = (int32_t)local_x + (int32_t)origin_x;
+    p.y = (int32_t)local_y + (int32_t)origin_y;
+    return p;
+}
+
+// The screen points of a path, in the SAME order as the resolver's hops. `ok[i]` false = that hop has no
+// position; its slot is left untouched and the segment across it is a GAP, never a bridge. Both the segment loop
+// and the dot loop read THIS array (see map_page.cpp drawPath), which is the invariant the host test pins.
+inline void tracePathScreen(const int* local_x, const int* local_y, const bool* ok, int count, int origin_x,
+                            int origin_y, TracePt* out) {
+    if (local_x == nullptr || local_y == nullptr || out == nullptr || count <= 0) return;
+    if (count > kTraceMaxPoints) count = kTraceMaxPoints;
+    for (int i = 0; i < count; ++i) {
+        if (ok != nullptr && !ok[i]) continue;
+        out[i] = traceScreenPoint(local_x[i], local_y[i], origin_x, origin_y);
+    }
+}
+
+// One route in micro-degrees, oldest hop first. `hops` is the packet's path hop count (0 = direct); `count` is
+// the number of KNOWN points actually drawn. `kind` is the HEARD row's kind, so the page can colour by kind.
+struct TraceRoute {
+    TraceGeoPt pts[kTraceMaxPoints] = {};
+    int        count  = 0;
+    uint8_t    hops   = 0;
+    uint8_t    kind   = 0;
+    uint32_t   fp     = 0;
+    bool       direct = false;
+    uint32_t   start_ms = 0;   // when the engine may begin this route (the replay stagger)
+};
+
+// Resolve one HEARD row into georeferenced points ONCE. The sender is used when a UNIQUE full-key contact has its
+// name (the resolver's own rule); then every hop the whole-route resolver placed, in path order; a hop with no
+// positioned contact is skipped, never guessed. The route ends at the last resolved hop (no own position yet).
+// False when there is nothing to animate: fewer than 2 points and not a direct route with one point.
+bool traceBuildRoute(const mc::ContactStore& store, const mc::RxRow& row, TraceRoute* out);
+
+// The caller's current view: lat/lon e6 -> SCREEN pixel. False = this frame cannot be placed (draw nothing, keep
+// the clock running).
+typedef bool (*TraceProject)(int32_t lat_e6, int32_t lon_e6, int32_t* x, int32_t* y);
+
+// One route's drawing for ONE frame, valid only for the view it was sampled in.
+struct TraceAnimFrame {
+    uint32_t fp        = 0;
+    uint8_t  kind      = 0;
+    bool     live      = false;   // something is animating
+    bool     direct    = false;   // a ring, no line
+    TracePt  route[kTraceMaxPoints] = {};
+    int      routeCount = 0;
+    TracePt  dot        = {};
+    bool     hasDot     = false;
+    uint8_t  dotAlpha   = 0;
+    TracePt  tail[kTraceMaxPoints + 1] = {};
+    int      tailCount  = 0;
+    uint8_t  tailAlpha  = 0;
+    TracePt  ring       = {};
+    int16_t  ringR      = 0;
+    uint8_t  ringAlpha  = 0;
+};
+
+// Up to 8 routes in flight, a bounded pending queue, each packet animates ONCE (the caller keys by `fp`). Routes
+// are started when their start_ms arrives (the replay staggers them); a late frame starts the clock on time.
+class TraceEngine {
+  public:
+    void reset();
+    void drop();                         // discard everything: leave the page / screen off / T off
+    bool push(const TraceRoute& route);  // false when this fp is already active or pending
+    int  inFlight() const;
+    int  pending() const { return pending_count_; }
+    bool busy() const { return inFlight() > 0 || pending_count_ > 0; }
+
+    // Start what is due, sample every active route through `project`, write up to `cap` frames, and retire the
+    // routes that have arrived AND faded. Returns the number of frames written (0 = nothing to draw).
+    int sample(uint32_t now_ms, TraceProject project, TraceAnimFrame* out, int cap);
+
+  private:
+    struct Slot {
+        bool       active = false;
+        TraceRoute route;
+        uint32_t   started = 0;
+    };
+    Slot       active_[kTraceInFlightMax];
+    TraceRoute pending_[kTracePendingMax];
+    int        pending_count_ = 0;
+
+    bool known(uint32_t fp) const;   // already active or pending
+    void promote(uint32_t now_ms);
+};
+
+}  // namespace ui
+}  // namespace om

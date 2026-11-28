@@ -711,6 +711,6 @@ constexpr bool advertScheduleDue(uint32_t interval_s, uint32_t elapsed_s, bool e
 }
 
 // The image's version, shown in General > DEVICE. One constant: the next ticket bumps this line.
-constexpr const char* kAppVersion = "90";   // S525 v90 (Claude): shutdown phrase pre-rendered, hold 220 ms, sheet frame 1.5 s. v89 (DeepSeek): tap = screen, hold = power off + goodbye sound/frame, sheet Power off
+constexpr const char* kAppVersion = "91";   // S525 v91 (DeepSeek r3): live animated traces (georeferenced, 8 in flight), path segments on their hop dots, panel-width view anchor, saved view width. v90 (Claude): shutdown phrase pre-rendered, hold 220 ms, sheet frame 1.5 s
 
 }  // namespace tm
