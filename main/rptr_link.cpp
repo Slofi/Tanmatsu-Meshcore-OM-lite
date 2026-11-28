@@ -450,7 +450,7 @@ bool statusRequest() {
     return queued;
 }
 
-void onControl(const meshcore::View& pkt, int snr_db) {
+void onControl(const meshcore::View& pkt, int signal_dbm) {
     lock();
     const uint32_t tag = s_found.tag;
     const bool listening = s_found.listening;
@@ -458,7 +458,7 @@ void onControl(const meshcore::View& pkt, int snr_db) {
     if (!listening) return;
 
     rptr::Found f;
-    if (!rptr::parseScanAnswer(pkt, tag, (int8_t)(snr_db * 4), &f)) return;
+    if (!rptr::parseScanAnswer(pkt, tag, signal_dbm, &f)) return;
 
     char name[rptr::kNameMax + 1] = "";
     bool in_contacts = false;
@@ -471,12 +471,12 @@ void onControl(const meshcore::View& pkt, int snr_db) {
         }
     }
     lock();
-    const int at = s_found.addAnswer(f.key, f.keyLen, name, in_contacts, f.hasSnrIn, f.snrIn4, f.hasSnrOut,
-                                     f.snrOut4, f.hops, nowMs());
+    const int at = s_found.addAnswer(f.key, f.keyLen, name, in_contacts, f.hasSnrIn, f.snrIn4, f.hasSignal,
+                                     f.signalDbm, f.hops, nowMs());
     unlock();
     if (at >= 0) {
-        ESP_LOGI("rptr", "answer %02x%02x%02x: snr in %d/4 out %d/4, key %u B, %d found", f.prefix[0],
-                 f.prefix[1], f.prefix[2], (int)f.snrIn4, (int)f.snrOut4, (unsigned)f.keyLen,
+        ESP_LOGI("rptr", "answer %02x%02x%02x: snr in %d/4 (repeater's), signal %d dBm (ours), key %u B, %d found",
+                 f.prefix[0], f.prefix[1], f.prefix[2], (int)f.snrIn4, (int)f.signalDbm, (unsigned)f.keyLen,
                  at + 1);
     }
 }

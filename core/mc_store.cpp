@@ -117,7 +117,7 @@ int contactsFind(const ContactStore& s, const uint8_t pub[32]) {
 
 int contactsUpsert(ContactStore& s, const uint8_t pub[32], const char* name, uint8_t type, uint8_t path_len,
                    uint32_t remote_ts, uint32_t heard_at, int rssi, int snr_x10, bool has_position,
-                   int32_t lat_e6, int32_t lon_e6) {
+                   int32_t lat_e6, int32_t lon_e6, int signal_dbm) {
     if (pub == nullptr || s.c == nullptr) return -1;
     int idx = contactsFind(s, pub);
     if (idx < 0) {
@@ -155,6 +155,8 @@ int contactsUpsert(ContactStore& s, const uint8_t pub[32], const char* name, uin
     c.heard_at  = heard_at;
     c.rssi      = (int16_t)rssi;
     c.snr_x10   = (int16_t)snr_x10;
+    // S525: the exact receive signal in dBm (RAM only; 0 when the caller has no stats).
+    c.signal_dbm = (int16_t)signal_dbm;
     return idx;
 }
 

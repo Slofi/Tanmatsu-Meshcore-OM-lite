@@ -176,6 +176,7 @@ MergeResult mergeArchive(ContactStore& live, const ContactStore& archive) {
             d.heard_at     = a.heard_at;
             d.rssi         = a.rssi;
             d.snr_x10      = a.snr_x10;
+            d.signal_dbm   = a.signal_dbm;   // S525: RAM only (same boot), the exact dBm beside the stored field
             d.has_position = a.has_position;
             d.lat_e6       = a.lat_e6;
             d.lon_e6       = a.lon_e6;

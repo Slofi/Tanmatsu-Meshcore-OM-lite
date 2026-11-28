@@ -104,7 +104,7 @@ size_t buildTraceFrame(uint32_t tag, uint32_t auth_code, uint8_t hash_size, cons
 }
 
 bool parseTraceResponse(const meshcore::View& pkt, int8_t snr4_final, HopNamer namer, void* namer_ctx,
-                        TraceView* out) {
+                        TraceView* out, int signal_dbm) {
     if (out == nullptr) return false;
     if (pkt.route() != rptr::kRouteDirect || pkt.type() != 0x09) return false;
     if (pkt.payload == nullptr || pkt.payload_len < 9) return false;
@@ -125,6 +125,7 @@ bool parseTraceResponse(const meshcore::View& pkt, int8_t snr4_final, HopNamer n
     TraceView v;
     v.count     = (int)hops;
     v.finalSnr4 = snr4_final;
+    v.finalSignalDbm = signal_dbm;   // S525: OUR reading, the one the result sheet prints
     v.haveRtt   = true;
     for (size_t i = 0; i < hops; ++i) {
         TraceHop& h = v.hops[i];

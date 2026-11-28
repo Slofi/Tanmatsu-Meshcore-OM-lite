@@ -246,10 +246,11 @@ void traceBoundsAreChecked() {
   // A zero-hop answer is a real result: the node itself answered, count 0, RTT present.
   const uint8_t zeroHop[] = {0x26, 0x00, 0x44, 0x33, 0x22, 0x11, 0, 0, 0, 0, 0};
   CHECK(meshcore::decode(zeroHop, sizeof(zeroHop), &v));
-  CHECK(om::ops::parseTraceResponse(v, -44, nullptr, nullptr, &tv));
+  CHECK(om::ops::parseTraceResponse(v, -44, nullptr, nullptr, &tv, -37));
   CHECK_EQ(tv.count, 0);
   CHECK(tv.haveRtt);
-  CHECK_EQ(tv.finalSnr4, -44);
+  CHECK_EQ(tv.finalSnr4, -44);          // the old misread byte, kept for the wire but never printed
+  CHECK_EQ(tv.finalSignalDbm, -37);     // S525: what the result sheet shows at "at this node"
 }
 
 void traceDeadlineAndCancel() {

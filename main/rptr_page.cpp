@@ -69,10 +69,11 @@ void drawFoundRows(Screen& s, const RptrView& v, int x0, int x1, int top) {
         else
             hexPrefix(name, sizeof(name), f.prefix);
         char meta[64];
-        char snr[24] = "";
-        if (f.hasSnrOut) rptr::snrText(snr, sizeof(snr), f.snrOut4);
+        // S525: this is OUR reading of the answer, so it is the signal in dBm, never the misread "SNR".
+        char signal[24] = "";
+        if (f.hasSignal) snprintf(signal, sizeof(signal), "%d dBm", (int)f.signalDbm);
         snprintf(meta, sizeof(meta), "%s · %s · %u B key", f.hops == 0 ? "direct" : "path",
-                 snr[0] ? snr : "no snr", (unsigned)f.keyLen);
+                 signal[0] ? signal : "no signal", (unsigned)f.keyLen);
         drawTextClipped(s, Face::Row, x0 + 24, y0 + 22, row_right - x0 - 32, name,
                         focused ? kAccInk : kInk);
         drawTextClipped(s, Face::Meta, x0 + 24, y0 + 42, row_right - x0 - 32, meta, kDimmer);
@@ -119,10 +120,12 @@ void drawListDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
                  f.prefix[2], f.keyLen >= 32 ? f.key[31] : f.prefix[5]);
         drawText(s, Face::Kv, x, y, line, kDim);
         y += 20;
-        char snrIn[24] = "n/a", snrOut[24] = "n/a";
+        // S525: "out" is OUR reading of the answer (dBm); "in" is the SNR the repeater measured for us (a real
+        // SNR reported inside its payload), so the two units are labelled separately and never mixed.
+        char snrIn[24] = "n/a", sigOut[24] = "n/a";
         if (f.hasSnrIn) rptr::snrText(snrIn, sizeof(snrIn), f.snrIn4);
-        if (f.hasSnrOut) rptr::snrText(snrOut, sizeof(snrOut), f.snrOut4);
-        snprintf(line, sizeof(line), "SNR     in %s · out %s", snrIn, snrOut);
+        if (f.hasSignal) snprintf(sigOut, sizeof(sigOut), "%d dBm", (int)f.signalDbm);
+        snprintf(line, sizeof(line), "SIGNAL  out %s · in %s", sigOut, snrIn);
         drawText(s, Face::Kv, x, y, line, kDim);
         y += 20;
         snprintf(line, sizeof(line), "Hops    %u · %s", (unsigned)f.hops,

@@ -247,6 +247,34 @@ void test_signal_from_raw_branches() {
     CHECK_EQ(om::mc::signalDbmFromRaw(120, (int8_t)-98, 0), 0);
 }
 
+// S525: every UI label of OUR OWN receive SNR now goes through these two helpers. The armed comparison is the
+// last pair: the old Nodes row printed "%.1f dB" of snr_x10/10 (the misread), the new one prints dBm.
+void test_own_signal_label() {
+    char out[16];
+    om::mc::signalText(out, sizeof(out), -37);
+    CHECK_STR(out, "-37 dBm");
+    om::mc::signalText(out, sizeof(out), -112);
+    CHECK_STR(out, "-112 dBm");
+    om::mc::signalText(out, sizeof(out), 0);
+    CHECK_STR(out, "");                       // unknown: a UI writes nothing
+
+    // The stored Contact field on this device: snr_x10 = (raw/4)*10, so -37 dBm was stored as -90 and recovers
+    // as -36 dBm (within 0..3 dB, never the old "-9.0 dB").
+    CHECK_EQ(om::mc::signalDbmFromSnrX10(-90), -36);
+    CHECK_EQ(om::mc::signalDbmFromSnrX10(-280), -112);   // a multiple of 4 dB recovers exactly
+    CHECK_EQ(om::mc::signalDbmFromSnrX10(0), 0);         // never heard with stats -> unknown
+
+    // ARMED: the same raw byte through the OLD display path vs the new one.
+    const int8_t raw = -37;
+    const int snr_x10 = ((int)raw / 4) * 10;
+    char old_text[16];
+    snprintf(old_text, sizeof(old_text), "%.1f dB", snr_x10 / 10.0f);
+    const int signal = om::mc::signalDbmFromRaw(0, raw, 0);
+    om::mc::signalText(out, sizeof(out), signal);
+    CHECK_STR(old_text, "-9.0 dB");           // got (v92 "SNR"): the misread number
+    CHECK_STR(out, "-37 dBm");                // want: the signal
+}
+
 void test_clip_never_reaches_the_age_column() {
     // A realistic incoming line: sender at 76 px, 40 px wide, age column starting at 700.
     const int x     = om::mc::metaIncomingX(76, 40);
@@ -288,6 +316,7 @@ int main() {
     test_formatter_own_repeats_only();
     test_formatter_own_one_echo_is_not_shown();
     test_signal_from_raw_branches();
+    test_own_signal_label();
     test_formatter_own_restored_is_empty();
     test_clip_never_reaches_the_age_column();
     test_clip_never_overlaps_you();

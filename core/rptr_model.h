@@ -47,10 +47,10 @@ struct Found {
   uint8_t keyLen = 0;                // 32 for a full-key answer, 6/8 for a prefix-only one
   char name[32] = "";                // the contact name, or "" when this repeater is not in the table
   bool inContacts = false;           // already in our contact table
-  bool hasSnrIn = false;             // the repeater told us how it heard us
+  bool hasSnrIn = false;             // the repeater told us how it heard us (a REAL SNR, kept)
   int8_t snrIn4 = 0;                 // x4, MeshCore's unit
-  bool hasSnrOut = false;            // we measured how we heard it
-  int8_t snrOut4 = 0;
+  bool hasSignal = false;            // S525: WE measured how we heard it, in dBm (our SNR is a misread)
+  int8_t signalDbm = 0;
   uint8_t hops = 0;                  // path length of the answer (0: it came straight to us)
   uint32_t heardMs = 0;              // millis() when it arrived
 };
@@ -66,7 +66,7 @@ struct FoundList {
   void begin(uint32_t tagSeed, uint32_t nowMs);
   // One answer. Returns the row index (an existing prefix updates in place), or -1 when the list is full.
   int addAnswer(const uint8_t* key, int keyLen, const char* name, bool inContacts, bool hasIn, int8_t in4,
-                bool hasOut, int8_t out4, uint8_t hops, uint32_t nowMs);
+                bool hasSignal, int8_t signalDbm, uint8_t hops, uint32_t nowMs);
   // The scan window closes: listening becomes false and one serial bump follows.
   void tick(uint32_t nowMs);
   int indexOf(const uint8_t* prefix6) const;

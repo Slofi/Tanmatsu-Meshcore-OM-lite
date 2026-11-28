@@ -137,7 +137,7 @@ bool openResponse(const meshcore::Identity& self, const uint8_t from_pub[kPubKey
   return true;
 }
 
-bool parseScanAnswer(const meshcore::View& pkt, uint32_t want_tag, int8_t snr_out4, Found* out) {
+bool parseScanAnswer(const meshcore::View& pkt, uint32_t want_tag, int signal_dbm, Found* out) {
   if (out == nullptr || pkt.payload == nullptr) return false;
   if (pkt.type() != kTypeControl || pkt.payload_len < 6) return false;
   const uint8_t* p = pkt.payload;
@@ -159,9 +159,9 @@ bool parseScanAnswer(const meshcore::View& pkt, uint32_t want_tag, int8_t snr_ou
     out->keyLen = (uint8_t)key_len;
   }
   out->hasSnrIn = true;
-  out->snrIn4 = (int8_t)p[1];
-  out->hasSnrOut = true;
-  out->snrOut4 = snr_out4;
+  out->snrIn4 = (int8_t)p[1];          // the repeater's OWN SNR of our frame, from the payload: real, kept
+  out->hasSignal = signal_dbm != 0;    // S525: OUR reading of the answer, in dBm (0 = unknown)
+  out->signalDbm = (int8_t)signal_dbm;
   out->hops = pkt.hash_count;
   return true;
 }

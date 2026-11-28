@@ -145,12 +145,14 @@ void testScanAnswer() {
     memcpy(&frame[8], g_a, 32);
     CHECK(meshcore::decode(frame, sizeof(frame), &v));
     om::rptr::Found f;
-    CHECK(om::rptr::parseScanAnswer(v, 0x11223344u, 0x24, &f));
+    // S525: the third argument is OUR receive signal in dBm, not an SNR x4.
+    CHECK(om::rptr::parseScanAnswer(v, 0x11223344u, -37, &f));
     CHECK(memcmp(f.prefix, g_a, 6) == 0);
     CHECK_EQ(f.keyLen, 32);
     CHECK(memcmp(f.key, g_a, 32) == 0);
-    CHECK_EQ(f.snrIn4, 27);
-    CHECK_EQ(f.snrOut4, 36);
+    CHECK_EQ(f.snrIn4, 27);          // the repeater's own SNR of us: theirs, real, kept
+    CHECK(f.hasSignal);
+    CHECK_EQ(f.signalDbm, -37);      // ours, in dBm
     CHECK_EQ(f.hops, 0);
     CHECK(!om::rptr::parseScanAnswer(v, 0x11223345u, 0, &f));   // another scan
     // A non-repeater answer is not ours.
@@ -223,6 +225,7 @@ void testFoundList() {
     CHECK_STR(l.rows[0].name, "TEST-RPT");
     CHECK(l.rows[0].inContacts);
     CHECK_EQ(l.rows[0].snrIn4, 16);
+    CHECK_EQ(l.rows[0].signalDbm, 8);   // S525: our reading overwrote the earlier -? value in dBm
     CHECK_EQ(l.rows[0].hops, 1);
     // A prefix-only answer for a new key keeps only the bytes it carried.
     const uint8_t p2[6] = {9, 8, 7, 6, 5, 4};

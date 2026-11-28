@@ -33,6 +33,18 @@ int signalDbmFromRaw(uint8_t rssi_raw, int8_t snr_raw, uint8_t signal_raw) {
     return 0;   // unknown: never invented
 }
 
+void signalText(char* out, size_t cap, int signal_dbm) {
+    if (out == nullptr || cap == 0) return;
+    if (signal_dbm == 0) { out[0] = '\0'; return; }
+    snprintf(out, cap, "%d dBm", signal_dbm);
+}
+
+int signalDbmFromSnrX10(int snr_x10) {
+    // 0 = unknown (never heard with stats, or a row from before this build); -90 is the stored form of -36 dBm.
+    if (snr_x10 == 0) return 0;
+    return (snr_x10 / 10) * 4;
+}
+
 bool pathHopLabel(const ContactStore& s, const uint8_t* hash, uint8_t len, char* out, size_t cap) {
     if (out == nullptr || cap == 0) return false;
     out[0] = '\0';

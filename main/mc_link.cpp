@@ -1679,7 +1679,7 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
     // radio task, and the RPTR module keeps its own lock — it never transmits from here (a request always goes
     // back out through queueRptrFrame/queueFrame).
     if (v.type() == meshcore::kTypeControl) {
-        om::rptrlink::onControl(v, snr_db);
+        om::rptrlink::onControl(v, signal_dbm);
         return;
     }
     if (v.type() == meshcore::kTypeResponse) {
@@ -1708,7 +1708,7 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
         StoreLock l;
         if (g_trace_pending && v.payload_len >= 4 && memcmp(v.payload, &g_trace_tag, 4) == 0) {
             ops::TraceView tv;
-            if (ops::parseTraceResponse(v, (int8_t)(snr_db * 4), &traceHopName, &g_contacts, &tv)) {
+            if (ops::parseTraceResponse(v, (int8_t)(snr_db * 4), &traceHopName, &g_contacts, &tv, signal_dbm)) {
                 snprintf(tv.node, sizeof(tv.node), "%s", g_trace_job.node);
                 tv.rttMs  = monotonicMs() - g_trace_job.sent_ms;
                 g_trace         = tv;
@@ -2009,7 +2009,7 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
             const int      idx =
                 advertInArchive(g_contacts, g_heard_to_radio, pub, name, type, v.path_bytes, ts, heard, rssi_dbm,
                                 snr_db * 10, pos.has_position, pos.lat_e6, pos.lon_e6, radioCapacity(),
-                                g_save_heard_to_sd);
+                                g_save_heard_to_sd, signal_dbm);
             if (idx >= 0) {
                 // Add / rename / route change is worth an immediate write; a repeat advert that only moves
                 // last-heard and SNR waits for the 10-minute floor. The radio file's signature check means an

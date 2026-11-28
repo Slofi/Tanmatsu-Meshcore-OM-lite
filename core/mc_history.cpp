@@ -65,6 +65,9 @@ int historyEncode(const Message& m, uint32_t log_id, uint8_t* out, int cap) {
     // whose hop count is not honestly known (our own flood) keeps the old flood shape — hops 1 with pathCount 0 —
     // which this build's loader reads back as UNKNOWN rather than inventing a count.
     h.hops    = (int8_t)(m.hops_known ? (int)m.hops : (m.direct ? 0 : 1));
+    // S525: the SD record's snr4 keeps the L2's shared meaning and this line keeps writing exactly what it wrote
+    // before. On the Tanmatsu the value it derives from is the driver's misread "SNR" byte (docs/DEVICE.md § 5b),
+    // so it is NOT an SNR; a restored line shows "not kept after a restart" for its signal instead.
     h.snr4    = (int8_t)(m.snr_x10 / 25);   // the L2 stores SNR in 0.25 dB steps
     h.repeats = 0;                        // copies/echoes are live facts, never restored (item 2)
     om::history::msgSetPath(h, m.path, m.hash_size, m.hops_known ? m.hops : 0);
@@ -90,6 +93,8 @@ int historyEncodeDm(const DmMessage& m, uint32_t log_id, uint8_t* out, int cap) 
     h.setMine(m.outgoing);
     h.setDm(true);
     h.hops    = (int8_t)(m.hops_known ? (int)m.hops : (m.direct ? 0 : 1));
+    // S525: same on-card field, same writing as before; on this device it carries the misread value (see the
+    // channel writer above), never a real SNR.
     h.snr4    = (int8_t)(m.snr_x10 / 25);
     h.repeats = 0;                        // live fact, not restored (item 2)
     // The delivery byte is the L2's own DmState value (dm_delivery.h -> history_log.h Msg::delivery). An outgoing

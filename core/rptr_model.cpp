@@ -50,7 +50,7 @@ int FoundList::indexOf(const uint8_t* prefix6) const {
 }
 
 int FoundList::addAnswer(const uint8_t* key, int keyLen, const char* name, bool inContacts, bool hasIn,
-                         int8_t in4, bool hasOut, int8_t out4, uint8_t hops, uint32_t nowMs) {
+                         int8_t in4, bool hasSignal, int8_t signalDbm, uint8_t hops, uint32_t nowMs) {
   if (key == nullptr || keyLen <= 0) return -1;
   int at = indexOf(key);   // compares the first six bytes, whatever the key length
   if (at < 0) {
@@ -76,8 +76,8 @@ int FoundList::addAnswer(const uint8_t* key, int keyLen, const char* name, bool 
   }
   f.hasSnrIn = hasIn;
   if (hasIn) f.snrIn4 = in4;
-  f.hasSnrOut = hasOut;
-  if (hasOut) f.snrOut4 = out4;
+  f.hasSignal = hasSignal;
+  if (hasSignal) f.signalDbm = signalDbm;
   f.hops = hops;
   f.heardMs = nowMs;
   ++serial;

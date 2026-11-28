@@ -48,7 +48,8 @@ struct TraceHop {
 struct TraceView {
     TraceHop hops[kMaxTraceHops];
     int      count     = 0;
-    int8_t   finalSnr4 = 0;    // the trace's own SNR at our receiver
+    int8_t   finalSnr4 = 0;    // OLD misread (the radio's "SNR" byte /4); never printed, see finalSignalDbm
+    int      finalSignalDbm = 0;   // S525: OUR receive signal at this node, dBm (0 = unknown)
     uint32_t rttMs     = 0;
     bool     haveRtt   = false;
     char     node[kTraceNameBytes] = {0};
@@ -98,11 +99,13 @@ void pingText(char* out, size_t cap, const PingJob& j);
 size_t buildTraceFrame(uint32_t tag, uint32_t auth_code, uint8_t hash_size, const uint8_t* path,
                        uint8_t path_bytes, uint8_t* out, size_t cap);
 
-// Parse a DIRECT TRACE frame that came back. `snr4_final` is the radio's own SNR for the whole frame.
+// Parse a DIRECT TRACE frame that came back. `snr4_final` is the radio's OLD misread SNR for the whole frame;
+// `signal_dbm` is OUR receive signal in dBm (S525, 0 = unknown) and is what a UI may print. The per-hop `snr4`
+// values are real SNRs measured by the forwarding repeaters and stay as they are.
 // Bounds-checked: every length off the air is compared before it is used. False for another type/route or a
 // frame too short to be a trace; a zero-hop answer is a VALID result (count 0, haveRtt true).
 bool parseTraceResponse(const meshcore::View& pkt, int8_t snr4_final, HopNamer namer, void* namer_ctx,
-                        TraceView* out);
+                        TraceView* out, int signal_dbm = 0);
 
 // The hop's display name: the known repeater's name, else the hash as hex ("4b91" in 2-byte mode).
 void traceHopLabel(char* out, size_t cap, const TraceHop& hop);

@@ -59,7 +59,14 @@ struct Contact {
     uint32_t remote_ts = 0;     // the advert's own timestamp
     uint32_t heard_at = 0;      // our clock when we heard it (for "14h ago")
     int16_t  rssi = 0;
-    int16_t  snr_x10 = 0;       // dB x 10: the UI prints "3.2 dB"
+    // S525: the OLD misread SNR x10, kept because the contact blob/node files store it. On the Tanmatsu it is
+    // (packet signal dBm / 4) * 10, NOT an SNR — never print it as "dB" (docs/DEVICE.md § 5b).
+    int16_t  snr_x10 = 0;
+    // S525: the exact packet SIGNAL RSSI in dBm from signalDbmFromRaw(), 0 = unknown. RAM only: the contact blob
+    // and the node-file format are NOT changed (their record width is part of the format, and node_store refuses
+    // a width mismatch whole), so a row restored after a restart has 0 and the UI falls back to
+    // signalDbmFromSnrX10(snr_x10), the documented conversion of the stored field.
+    int16_t  signal_dbm = 0;
     bool     favourite = false;
     // S515/EST-461: NEW = the row was created by the first verified advert of a key that was not in the table
     // (contactsUpsert's insert branch only — never a refresh, never a row restored from NVS/SD). It sorts
@@ -127,7 +134,7 @@ size_t contactsTableBytes();
 // store is full and the key is new. `s.cap == 0` (the PSRAM allocation failed) behaves like a full store.
 int contactsUpsert(ContactStore& s, const uint8_t pub[32], const char* name, uint8_t type, uint8_t path_len,
                    uint32_t remote_ts, uint32_t heard_at, int rssi, int snr_x10, bool has_position = false,
-                   int32_t lat_e6 = 0, int32_t lon_e6 = 0);
+                   int32_t lat_e6 = 0, int32_t lon_e6 = 0, int signal_dbm = 0);
 int contactsFind(const ContactStore& s, const uint8_t pub[32]);
 
 // The order the Nodes list shows (S515/EST-461): favourites first, then rows that are still FRESH (newest

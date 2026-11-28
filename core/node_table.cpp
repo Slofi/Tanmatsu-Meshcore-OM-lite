@@ -43,7 +43,8 @@ const char* radioResultText(RadioResult r) {
 
 int advertInArchive(ContactStore& s, HeardToRadio setting, const uint8_t pub[32], const char* name, uint8_t type,
                     uint8_t path_len, uint32_t remote_ts, uint32_t heard_at, int rssi, int snr_x10,
-                    bool has_position, int32_t lat_e6, int32_t lon_e6, size_t radio_cap, bool save_heard) {
+                    bool has_position, int32_t lat_e6, int32_t lon_e6, size_t radio_cap, bool save_heard,
+                    int signal_dbm) {
     if (pub == nullptr) return -1;
     const bool is_new = contactsFind(s, pub) < 0;
     // The insert branch (fresh, in_radio = false, no inherited route) lives in contactsUpsert, and it is the ONLY
@@ -51,7 +52,7 @@ int advertInArchive(ContactStore& s, HeardToRadio setting, const uint8_t pub[32]
     // there is room in the radio — a full radio silently keeps the node in the archive rather than refusing the
     // advert (the refusal Filip wants is on a deliberate add, not on hearing a node).
     const int idx = contactsUpsert(s, pub, name, type, path_len, remote_ts, heard_at, rssi, snr_x10, has_position,
-                                   lat_e6, lon_e6);
+                                   lat_e6, lon_e6, signal_dbm);
     if (idx < 0) return -1;   // table full: the row is dropped, exactly as before
     // S516/EST-476: an INSERT heard with Save Off is session-only and never touches the radio, even when
     // "Add heard nodes to the radio" is All. The user's own Add to radio / Favourite later clears the flag.

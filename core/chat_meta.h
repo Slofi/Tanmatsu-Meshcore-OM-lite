@@ -30,6 +30,16 @@ constexpr size_t kChatMetaCap = 96;
 // documented signal field instead. 0 means UNKNOWN and is never printed.
 int signalDbmFromRaw(uint8_t rssi_raw, int8_t snr_raw, uint8_t signal_raw);
 
+// S525: the ONE label for OUR OWN receive signal. "-37 dBm", or an empty string when unknown (0) — a UI that has
+// no honest number writes nothing rather than a guess.
+void signalText(char* out, size_t cap, int signal_dbm);
+
+// S525: a Contact's stored `snr_x10` is the OLD misread (see docs/DEVICE.md § 5b): it was written as
+// (snr_pkt_raw / 4) * 10, where snr_pkt_raw is this device's packet SIGNAL RSSI in whole dBm. The contact blob
+// and the node files keep that field's meaning, so a row restored from NVS/SD recovers the signal as
+// (snr_x10 / 10) * 4 — in the right unit, within 0..3 dB (truncation toward zero), never the old "dB SNR".
+int signalDbmFromSnrX10(int snr_x10);
+
 // The one line above a message, as the formatter sees it. Absent means UNKNOWN and is never invented:
 // `signal_dbm` and `copies` are live-radio facts the L2 record does not carry, and `hops_known` is false for a
 // record written before this build (its hops/pathCount were fake).

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "chrome.h"
+#include "chat_meta.h"       // S525: signalText / signalDbmFromSnrX10, the ONE dBm label for OUR reading
 #include "launcher_page.h"   // drawText* / textBaseline
 #include "map_nodes.h"       // S515/EST-466: positionDrawable, the Map row's state
 #include "node_menu.h"       // S514/EST-455: the rows the node menu offers
@@ -224,14 +225,20 @@ void drawNodes(Screen& s, const NodesView& v) {
         else snprintf(sub, sizeof(sub), "path %u%s", (unsigned)c.path_len, saved_tag);
         drawText(s, Face::Meta, list_x0 + 43, textBaseline(s, Face::Meta, y + 26, 20), sub,
                  c.session_only ? (uint16_t)kDimmer : (uint16_t)kDim);
-        // right edge: age, then the SNR the radio measured
-        char age[8], snr[16];
+        // right edge: age, then OUR signal in dBm (S525). The old "%.1f dB" printed the misread SNR; when there
+        // is no honest number, nothing is drawn at all.
+        char age[8], snr[16], snr_raw[14];
         mc::formatAge(v.now, c.heard_at, age, sizeof(age));
-        snprintf(snr, sizeof(snr), "%.1f dB", c.snr_x10 / 10.0f);
+        const int signal = c.signal_dbm != 0 ? (int)c.signal_dbm : mc::signalDbmFromSnrX10(c.snr_x10);
+        mc::signalText(snr_raw, sizeof(snr_raw), signal);
+        // Claude, S525 review: the stored field is the misread raw / 4 cut to a whole number, so a value restored
+        // after a restart can be up to 3 dB off: it is shown as approximate ("~-36 dBm"), a live one is exact.
+        snprintf(snr, sizeof(snr), "%s%s", (c.signal_dbm == 0 && snr_raw[0] != '\0') ? "~" : "", snr_raw);
         drawTextRight(s, Face::Hint, list_x1 - kTmRingInset - 6, textBaseline(s, Face::Hint, y + 4, 20), age,
                       kDim);
-        drawTextRight(s, Face::Hint, list_x1 - kTmRingInset - 6, textBaseline(s, Face::Hint, y + 24, 20), snr,
-                      kDim);
+        if (snr[0] != '\0')
+            drawTextRight(s, Face::Hint, list_x1 - kTmRingInset - 6, textBaseline(s, Face::Hint, y + 24, 20), snr,
+                          kDim);
         if (i + 1 < v.order_count) s.hline(list_x0, list_x1 - kTmRingInset, y + kNodesRowH - 1, kRowLine);
         y += kNodesRowH;
     }
@@ -274,11 +281,18 @@ void drawNodes(Screen& s, const NodesView& v) {
         mc::formatAge(v.now, c.heard_at, age, sizeof(age));
         if (c.path_len == 0) snprintf(hops, sizeof(hops), "direct \xc2\xb7 0 hops");
         else snprintf(hops, sizeof(hops), "%u byte%s of path", (unsigned)c.path_len, c.path_len == 1 ? "" : "s");
-        snprintf(sig, sizeof(sig), "%.1f dB / %d dBm", c.snr_x10 / 10.0f, (int)c.rssi);
+        // S525: OUR receive level, in dBm — the old line printed the misread SNR and the never-filled RSSI.
+        char signal_txt[16];
+        mc::signalText(signal_txt, sizeof(signal_txt),
+                       c.signal_dbm != 0 ? (int)c.signal_dbm : mc::signalDbmFromSnrX10(c.snr_x10));
+        // Claude, S525 review: approximate after a restart (see the list row above).
+        if (signal_txt[0] == '\0') snprintf(sig, sizeof(sig), "unknown");
+        else if (c.signal_dbm == 0) snprintf(sig, sizeof(sig), "~%s (after a restart)", signal_txt);
+        else snprintf(sig, sizeof(sig), "%s", signal_txt);
         snprintf(heard, sizeof(heard), "%s ago", age);
         snprintf(path_s, sizeof(path_s), "%s", c.path_len == 0 ? "direct" : "via a repeater");
 
-        static const char* labels[6] = {"TYPE", "HOPS", "SNR / RSSI", "LAST HEARD", "PUBLIC KEY", "PATH"};
+        static const char* labels[6] = {"TYPE", "HOPS", "SIGNAL", "LAST HEARD", "PUBLIC KEY", "PATH"};
         const char*        values[6] = {typeName(c.type), hops, sig, heard, key, path_s};
         int                kv_y      = work_top + 76;
         for (int i = 0; i < 6; i++) {
@@ -369,10 +383,13 @@ void drawNodeMenu(Screen& s, const mc::Contact& c, int focus, uint32_t now, bool
             char value[24] = "";
             if (i < trace->count) {
                 ops::traceHopLabel(label, sizeof(label), trace->hops[i]);
+                // S525: a hop SNR is measured by that repeater and reported inside the TRACE frame — theirs, real.
                 snprintf(value, sizeof(value), "SNR %.1f", (double)trace->hops[i].snr4 / 4.0);
             } else if (i == trace->count) {
                 snprintf(label, sizeof(label), "at this node");
-                snprintf(value, sizeof(value), "SNR %.1f", (double)trace->finalSnr4 / 4.0);
+                // S525: this one is OUR receive reading, so it is dBm (the driver's "SNR" byte is a misread).
+                mc::signalText(value, sizeof(value), trace->finalSignalDbm);
+                if (value[0] == '\0') snprintf(value, sizeof(value), "unknown");
             } else {
                 snprintf(label, sizeof(label), "%s", total);
             }

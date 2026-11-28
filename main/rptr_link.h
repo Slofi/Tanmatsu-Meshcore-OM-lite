@@ -32,7 +32,7 @@ void logout();
 bool statusRequest();                               // refresh the open repeater's status
 
 // Receive hooks, called by mc_link's radio task.
-void onControl(const meshcore::View& pkt, int snr_db);
+void onControl(const meshcore::View& pkt, int signal_dbm);
 bool onResponse(const meshcore::View& pkt);         // true when it was ours
 bool onPathReply(const meshcore::View& pkt);       // S514: a PATH from the login target (route + embedded RESPONSE)
 

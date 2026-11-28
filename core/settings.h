@@ -735,6 +735,6 @@ constexpr bool advertScheduleDue(uint32_t interval_s, uint32_t elapsed_s, bool e
 }
 
 // The image's version, shown in General > DEVICE. One constant: the next ticket bumps this line.
-constexpr const char* kAppVersion = "92";   // S525 v92 (DeepSeek r4): manual My position (local only, never sent; Map 'p' = centre, Settings row + Set/Clear sheet), traces end at me, last-hop cost anchored to me, shutdown timing diag. v91: live animated traces
+constexpr const char* kAppVersion = "93";   // S525 v93 (DeepSeek r5): OUR own receive SNR is shown as signal dBm (Nodes list/details, trace "at this node", RPTR scan out), reported SNRs untouched. v92: manual My position
 
 }  // namespace tm

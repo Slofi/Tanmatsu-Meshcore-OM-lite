@@ -69,7 +69,7 @@ constexpr size_t radioCapFor(bool int_mounted) { return int_mounted ? kMaxRadio 
 int advertInArchive(ContactStore& s, HeardToRadio setting, const uint8_t pub[32], const char* name, uint8_t type,
                     uint8_t path_len, uint32_t remote_ts, uint32_t heard_at, int rssi, int snr_x10,
                     bool has_position = false, int32_t lat_e6 = 0, int32_t lon_e6 = 0,
-                    size_t radio_cap = kMaxRadio, bool save_heard = true);
+                    size_t radio_cap = kMaxRadio, bool save_heard = true, int signal_dbm = 0);
 
 // How many rows are marked in_radio AND saved. O(n), and n is 2,000 — one pass, no counter to keep in sync (a
 // counter would be one more thing a restore could get wrong). S516/EST-476: a session-only row can never be in

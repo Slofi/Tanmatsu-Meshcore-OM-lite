@@ -73,8 +73,9 @@ bool openResponse(const meshcore::Identity& self, const uint8_t from_pub[kPubKey
                   size_t plain_cap, size_t* plain_len);
 
 // The discovery answer. False for another frame, another node type, another scan's tag, or a key shorter than
-// six bytes. `snr_out4` is the radio's own SNR for the frame, not a field of the packet.
-bool parseScanAnswer(const meshcore::View& pkt, uint32_t want_tag, int8_t snr_out4, Found* out);
+// six bytes. `signal_dbm` is OUR receive signal for the frame (S525: the radio's SNR byte is a misread on the
+// Tanmatsu, so it is never stored as an SNR here); the repeater's own SNR of us is inside the packet (`snrIn4`).
+bool parseScanAnswer(const meshcore::View& pkt, uint32_t want_tag, int signal_dbm, Found* out);
 
 // The bodies after the 4-byte repeater timestamp has been stripped.
 bool parseLoginAnswer(const uint8_t* plain, size_t len, LoginAnswer* out);
