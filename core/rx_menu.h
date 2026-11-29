@@ -150,6 +150,25 @@ inline int rxHopSheetLines(const RxHopPath& p, RxSheetLine* out, int max) {
 
 // What the Details sheet needs. `heard` is the caller's HH:MM:SS ("" or "unknown" when the clock was not
 // usable); `from` is the row's own label ("" when the frame carried none).
+// S526 v100 (Claude; Filip: "those labels should be at least more clear what they represent.. and also change the
+// 'h' to a capital 'H', otherwise it looks like an hour abbreviation", and "0H -> DIR (as 'direct')").
+// The HEARD row's hop badge: "DIR" = 0 hops (heard straight from the sender, flood or direct route alike),
+// "3H" = 3 hops all on the map, "3/4H" = 4 hops of which 3 are on the map.
+inline void rxHopBadge(uint8_t hops, int placed, char* out, size_t cap) {
+    if (out == nullptr || cap == 0) return;
+    if (hops == 0) snprintf(out, cap, "DIR");
+    else if (placed >= (int)hops) snprintf(out, cap, "%uH", (unsigned)hops);
+    else snprintf(out, cap, "%d/%uH", placed < 0 ? 0 : placed, (unsigned)hops);
+}
+
+// The copies mark: "" for one copy, else "\xC3\x97N" (the multiplication sign, Latin-1 U+00D7) = heard N times in
+// all. It replaces v99's "+N" (= N MORE copies), which read like a count of something else.
+inline void rxCopiesMark(uint8_t copies, char* out, size_t cap) {
+    if (out == nullptr || cap == 0) return;
+    if (copies <= 1) out[0] = '\0';
+    else snprintf(out, cap, "\xC3\x97%u", (unsigned)copies);
+}
+
 struct RxDetailInfo {
     uint8_t type       = 0;
     char    heard[16]  = "";
@@ -159,6 +178,7 @@ struct RxDetailInfo {
     int8_t  signal_dbm = 0;
     uint8_t copies     = 1;
     uint8_t route      = 0;   // mc::RouteType as a byte
+    int     placed     = -1;  // S526 v100: hops placed on the map; -1 = not known (the row then says only the count)
 };
 
 inline const char* rxTypeLongName(uint8_t type) {
@@ -199,8 +219,11 @@ inline int rxDetailSheetLines(const RxDetailInfo& d, RxSheetLine* out, int max) 
     row("From", d.from[0] != '\0' ? d.from : "unknown");
 
     char hops[24];
-    if (d.hops > 0) snprintf(hops, sizeof(hops), "%u hops", (unsigned)d.hops);
-    else if (d.route == 1 || d.route == 2) snprintf(hops, sizeof(hops), "Flood");
+    // S526 v100: 0 hops reads "Direct" whatever the route (the Route row below still says flood / direct), and a
+    // path only partly on the map says how much of it is.
+    if (d.hops > 0 && d.placed >= 0 && d.placed < (int)d.hops)
+        snprintf(hops, sizeof(hops), "%u, %d on the map", (unsigned)d.hops, d.placed);
+    else if (d.hops > 0) snprintf(hops, sizeof(hops), "%u hops", (unsigned)d.hops);
     else snprintf(hops, sizeof(hops), "Direct");
     row("Hops", hops);
 

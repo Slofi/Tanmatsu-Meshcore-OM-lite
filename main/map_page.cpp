@@ -19,6 +19,7 @@
 #include "rx_path.h"      // S524 r5: hash -> positioned hop (whole-route rule)
 #include "time_source.h"  // hhmmOf: the panel row's HH:MM
 #include "trace_anim.h"   // S525 r3: the live animated traces (pure, host-tested)
+#include "rx_menu.h"      // S526 v100: rxHopBadge / rxCopiesMark (host-tested)
 #include "type_colour.h"  // S526 rA: the Map's colours by MeshCore payload type (OM's table)
 #include "tm_theme.h"
 #include "../../firmware/src/ui/theme.h"
@@ -578,21 +579,16 @@ void drawPanel(Screen& s, const MapView& v, int drawW) {
         const int tag_w = (hf != nullptr && hf->ready()) ? hf->textWidth(tag) : 14;
         drawText(s, Face::Hint, tag_x, bl, tag, typeColour(r->type));
 
-        // Right column, drawn right to left: ! then +n then the hop badge. This keeps the label's width honest.
+        // Right column, drawn right to left: the copies mark, then the hop badge (S526 v100: no "!" any more, the
+        // badge's "3/4H" already says a path is only partly on the map). This keeps the label's width honest.
         int cursor = x0 + kMapPanelW - 6;
 
         mc::RxPathResult p;
         const bool resolved = (r->hops > 0 && v.store != nullptr &&
                                mc::resolveRxPath(*v.store, r->path, r->hops, r->hash_size, &p, v.my_set, v.my_lat_e6, v.my_lon_e6));
-        const bool partial = (r->hops > 0) && (!resolved || p.partial);
-        if (partial) {
-            const int w = 6;
-            drawText(s, Face::Hint, cursor - w, bl, "!", kWarn);
-            cursor -= w + 2;
-        }
         if (r->copies > 1) {
             char extra[8];
-            snprintf(extra, sizeof(extra), "+%u", (unsigned)(r->copies - 1));
+            om::ui::rxCopiesMark(r->copies, extra, sizeof(extra));
             const Font* f = fontFor(Face::Hint);
             const int   w = (f != nullptr && f->ready()) ? f->textWidth(extra) : 14;
             drawText(s, Face::Hint, cursor - w, bl, extra, kAcc);
@@ -600,15 +596,7 @@ void drawPanel(Screen& s, const MapView& v, int drawW) {
         }
 
         char badge[16];
-        if (r->hops == 0) {
-            const bool flood = (r->route == (uint8_t)mc::RouteType::Flood ||
-                                r->route == (uint8_t)mc::RouteType::ScopedFlood);
-            snprintf(badge, sizeof(badge), "%s", flood ? "FL" : "DIR");
-        } else {
-            const int placed = resolved ? (int)p.placed : 0;
-            if (placed == (int)r->hops) snprintf(badge, sizeof(badge), "%uh", (unsigned)r->hops);
-            else snprintf(badge, sizeof(badge), "%d/%uh", placed, (unsigned)r->hops);
-        }
+        om::ui::rxHopBadge(r->hops, resolved ? (int)p.placed : 0, badge, sizeof(badge));
         const Font* bf = fontFor(Face::Hint);
         const int   bw = (bf != nullptr && bf->ready()) ? bf->textWidth(badge) : 24;
         drawText(s, Face::Hint, cursor - bw, bl, badge, typeColour(r->type));
@@ -618,6 +606,38 @@ void drawPanel(Screen& s, const MapView& v, int drawW) {
         const int label_w = cursor - label_x;
         if (r->label[0] != '\0' && label_w > 4)
             drawTextClipped(s, Face::Hint, label_x, bl, label_w, r->label, typeColour(r->type));
+    }
+
+    // S526 v100 (Filip: the marks "should be at least more clear what they represent"): one legend line in the
+    // space under the last row (430 - 24 - 15 x 26 = 16 px), so no row is lost. The longest wording that fits the
+    // panel is used, measured with the real font.
+    const int ly = kMapAreaY + kHeardHeaderH + kHeardRows * kHeardRowH;
+    const int lh = kMapAreaY + kMapAreaH - ly;
+    if (lh >= 12) {
+        static const char* const kLegend[] = {
+            "H hops \xC2\xB7 3/4H: 3 on map \xC2\xB7 \xC3\x97" "3 heard 3 times \xC2\xB7 DIR direct",
+            "H hops \xC2\xB7 3/4H: 3 on map \xC2\xB7 \xC3\x97" "3 heard 3\xC3\x97 \xC2\xB7 DIR direct",
+            "H hops \xC2\xB7 \xC3\x97" "3 heard 3 times \xC2\xB7 DIR direct",
+            "H hops \xC2\xB7 \xC3\x97 heard \xC2\xB7 DIR direct",
+        };
+        const Font* lf    = fontFor(Face::Hint);
+        const int   avail = kMapPanelW - 10;
+        int         pick  = (int)(sizeof(kLegend) / sizeof(kLegend[0])) - 1;
+        for (int i = 0; i < (int)(sizeof(kLegend) / sizeof(kLegend[0])); ++i) {
+            if (lf != nullptr && lf->ready() && lf->textWidth(kLegend[i]) <= avail) {
+                pick = i;
+                break;
+            }
+        }
+        static int s_logged_pick = -1;
+        if (s_logged_pick != pick) {
+            s_logged_pick = pick;
+            ESP_LOGI("tm/map", "HEARD legend: wording %d of %d fits (%d px available)", pick + 1,
+                     (int)(sizeof(kLegend) / sizeof(kLegend[0])), avail);
+        }
+        s.hline(x0 + 1, x0 + kMapPanelW, ly, kLine);
+        drawTextClipped(s, Face::Hint, x0 + 5, textBaseline(s, Face::Hint, ly + 1, lh - 1), avail, kLegend[pick],
+                        kDimmer);
     }
 }
 

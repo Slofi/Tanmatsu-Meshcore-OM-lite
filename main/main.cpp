@@ -5153,6 +5153,17 @@ extern "C" void app_main(void) {
                         d.signal_dbm = r->signal_dbm;
                         d.copies     = r->copies;
                         d.route      = r->route;
+                        // S526 v100: how many hops are on the map, by the SAME resolver + My-position anchor the
+                        // HEARD row's badge uses, so the sheet and the row never disagree.
+                        if (r->hops > 0) {
+                            om::map::MyPosition myp;
+                            om::maplink::loadMyPosition(&myp);
+                            om::mc::RxPathResult p;
+                            d.placed = om::mc::resolveRxPath(om::mc::contacts(), r->path, r->hops, r->hash_size,
+                                                             &p, myp.set, myp.lat_e6, myp.lon_e6)
+                                           ? (int)p.placed
+                                           : 0;
+                        }
                         snprintf(d.from, sizeof(d.from), "%s", r->label);
                         if (r->local_ts != 0) om::time_source::hhmmssOf(r->local_ts, d.heard, sizeof(d.heard));
                         else snprintf(d.heard, sizeof(d.heard), "unknown");

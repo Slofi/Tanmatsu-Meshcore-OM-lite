@@ -262,7 +262,8 @@ void testDetails() {
     d.route = 2;   // scoped flood
     d.hash_size = 2;
     CHECK_EQ(om::ui::rxDetailSheetLines(d, out, om::ui::kRxSheetMaxRows), 8);
-    CHECK_EQ(strcmp(out[3].value, "Flood"), 0);
+    // S526 v100: 0 hops is "Direct" whatever the route (armed: v99 said "Flood" here); the Route row keeps it.
+    CHECK_EQ(strcmp(out[3].value, "Direct"), 0);
     CHECK_EQ(strcmp(out[4].value, "2B"), 0);
     CHECK_EQ(strcmp(out[7].value, "scoped flood"), 0);
 
@@ -270,6 +271,22 @@ void testDetails() {
     d.route = 1;
     CHECK_EQ(om::ui::rxDetailSheetLines(d, out, om::ui::kRxSheetMaxRows), 8);
     CHECK_EQ(strcmp(out[3].value, "3 hops"), 0);
+    // S526 v100: a path only partly on the map says how much of it is.
+    d.hops = 4; d.placed = 3;
+    CHECK_EQ(om::ui::rxDetailSheetLines(d, out, om::ui::kRxSheetMaxRows), 8);
+    CHECK_EQ(strcmp(out[3].value, "4, 3 on the map"), 0);
+    d.placed = 4;
+    CHECK_EQ(om::ui::rxDetailSheetLines(d, out, om::ui::kRxSheetMaxRows), 8);
+    CHECK_EQ(strcmp(out[3].value, "4 hops"), 0);
+
+    // S526 v100: the HEARD row's marks (Filip: capital H, "DIR" for 0 hops, clear copies).
+    char b[16];
+    om::ui::rxHopBadge(0, 0, b, sizeof(b));  CHECK_EQ(strcmp(b, "DIR"), 0);
+    om::ui::rxHopBadge(3, 3, b, sizeof(b));  CHECK_EQ(strcmp(b, "3H"), 0);    // armed: v99 drew "3h"
+    om::ui::rxHopBadge(4, 3, b, sizeof(b));  CHECK_EQ(strcmp(b, "3/4H"), 0);
+    om::ui::rxHopBadge(4, -1, b, sizeof(b)); CHECK_EQ(strcmp(b, "0/4H"), 0);
+    om::ui::rxCopiesMark(1, b, sizeof(b));   CHECK_EQ(strcmp(b, ""), 0);
+    om::ui::rxCopiesMark(3, b, sizeof(b));   CHECK_EQ(strcmp(b, "\xC3\x97" "3"), 0);   // armed: v99 drew "+2"
 }
 
 }  // namespace
