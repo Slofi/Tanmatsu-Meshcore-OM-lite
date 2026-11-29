@@ -39,6 +39,8 @@ idf_component_register(
         "message_led.cpp"
         # S525 r6: the screen brightness' one NVS byte (rule in core/brightness.h).
         "bright_store.cpp"
+        # S526 rC: the REAL Wi-Fi probe task behind the status bar's Wi-Fi icon (rule in core/status_bar.h).
+        "wifi_status.cpp"
     INCLUDE_DIRS
         "."
     # The six Tanmatsu faces (tools/mkfonts.py -> main/fonts/*.bin, decoded by font.cpp).

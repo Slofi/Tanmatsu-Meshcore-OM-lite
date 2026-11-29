@@ -33,11 +33,14 @@ bool TxQueue::pushText(uint8_t channel, const char* sender, const char* text) {
     return true;
 }
 
-bool TxQueue::pushAdvert(const char* sender) {
+bool TxQueue::pushAdvert(const char* sender, bool zero_hop, bool manual, bool share_position) {
     if (full()) return false;   // never: an advert does not displace anything, least of all a message
     TxRequest& r = q_[(head_ + len_) % kTxQueueSlots];
     r            = TxRequest{};
     r.kind       = TxKind::Advert;
+    r.advert_zero_hop       = zero_hop;
+    r.advert_manual         = manual;
+    r.advert_share_position = share_position;
     copyText(r.sender, sizeof(r.sender), sender);
     ++len_;
     return true;

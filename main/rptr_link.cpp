@@ -458,7 +458,20 @@ void onControl(const meshcore::View& pkt, int signal_dbm) {
     if (!listening) return;
 
     rptr::Found f;
-    if (!rptr::parseScanAnswer(pkt, tag, signal_dbm, &f)) return;
+    if (!rptr::parseScanAnswer(pkt, tag, signal_dbm, &f)) {
+        // S526 (Claude, diagnostic): Argus (a few metres away) never showed up in a scan although a 40 B CONTROL
+        // packet at its signal level arrived 1-5 s after each request. Name WHY a discover answer is dropped,
+        // with the bytes that decide it, so one scan settles it. Only for CONTROL packets during a scan.
+        const uint8_t* p = pkt.payload;
+        if (p != nullptr && pkt.payload_len >= 1) {
+            uint32_t got_tag = 0;
+            if (pkt.payload_len >= 6) memcpy(&got_tag, &p[2], 4);
+            ESP_LOGW("rptr", "scan: CONTROL dropped: len %u sub 0x%02x node-type %u tag %08lx (want %08lx) hops %u "
+                     "signal %d dBm", (unsigned)pkt.payload_len, (unsigned)(p[0] & 0xF0), (unsigned)(p[0] & 0x0F),
+                     (unsigned long)got_tag, (unsigned long)tag, (unsigned)pkt.hash_count, signal_dbm);
+        }
+        return;
+    }
 
     char name[rptr::kNameMax + 1] = "";
     bool in_contacts = false;

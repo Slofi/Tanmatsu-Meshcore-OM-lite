@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MIT
+// Host tests for the status bar's pure rules (S526 round C): the battery percent text, the RSSI -> arc
+// thresholds, and the honest Wi-Fi visibility rule. The device draws with these same functions.
+#include <stdio.h>
+#include <string.h>
+
+#include "status_bar.h"
+
+namespace {
+
+int g_checks   = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                                       \
+    do {                                                                  \
+        ++g_checks;                                                       \
+        if (!(cond)) {                                                    \
+            printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);        \
+            ++g_failures;                                                 \
+        }                                                                 \
+    } while (0)
+
+#define CHECK_EQ(got, want)                                                          \
+    do {                                                                             \
+        ++g_checks;                                                                  \
+        const long g_ = static_cast<long>(got);                                      \
+        const long w_ = static_cast<long>(want);                                     \
+        if (g_ != w_) {                                                              \
+            printf("FAIL %s:%d  %s == %s (got %ld, want %ld)\n", __FILE__, __LINE__, \
+                   #got, #want, g_, w_);                                             \
+            ++g_failures;                                                            \
+        }                                                                            \
+    } while (0)
+
+#define CHECK_STR(got, want)                                                          \
+    do {                                                                              \
+        ++g_checks;                                                                   \
+        if (strcmp((got), (want)) != 0) {                                             \
+            printf("FAIL %s:%d  got \"%s\" want \"%s\"\n", __FILE__, __LINE__, (got), \
+                   (want));                                                           \
+            ++g_failures;                                                             \
+        }                                                                             \
+    } while (0)
+
+void batteryText() {
+    char b[8];
+    CHECK(!om::ui::statusBarBatteryText(b, sizeof(b), -1));
+    CHECK_STR(b, "");
+    CHECK(om::ui::statusBarBatteryText(b, sizeof(b), 0));
+    CHECK_STR(b, "0%");
+    CHECK(om::ui::statusBarBatteryText(b, sizeof(b), 7));
+    CHECK_STR(b, "7%");
+    CHECK(om::ui::statusBarBatteryText(b, sizeof(b), 73));
+    CHECK_STR(b, "73%");
+    CHECK(om::ui::statusBarBatteryText(b, sizeof(b), 100));
+    CHECK_STR(b, "100%");
+    // A wild reading is clamped, never printed as "255%" or as a negative.
+    CHECK(om::ui::statusBarBatteryText(b, sizeof(b), 255));
+    CHECK_STR(b, "100%");
+    CHECK(!om::ui::statusBarBatteryText(nullptr, 0, 50));
+
+    // The red rule is the fill's own: below 15 %, unknown is not red.
+    CHECK(om::ui::statusBarBatteryLow(0));
+    CHECK(om::ui::statusBarBatteryLow(14));
+    CHECK(!om::ui::statusBarBatteryLow(15));
+    CHECK(!om::ui::statusBarBatteryLow(-1));
+    CHECK_EQ(om::ui::statusBarBatteryPct(-5), -1);
+    CHECK_EQ(om::ui::statusBarBatteryPct(255), 100);
+}
+
+void rssiBars() {
+    CHECK_EQ(om::ui::wifiBarsFromRssi(-40), 3);
+    CHECK_EQ(om::ui::wifiBarsFromRssi(-60), 3);
+    CHECK_EQ(om::ui::wifiBarsFromRssi(-61), 2);
+    CHECK_EQ(om::ui::wifiBarsFromRssi(-72), 2);
+    CHECK_EQ(om::ui::wifiBarsFromRssi(-73), 1);
+    CHECK_EQ(om::ui::wifiBarsFromRssi(-120), 1);
+}
+
+void wifiVisibility() {
+    // Not started / unknown: NO icon. That is the only honest answer before esp_wifi_init/start.
+    om::ui::WifiView v = om::ui::statusBarWifi(om::ui::WifiLink::NotStarted, false, 0);
+    CHECK(!v.visible);
+    v = om::ui::statusBarWifi(om::ui::WifiLink::Unknown, false, 0);
+    CHECK(!v.visible);
+
+    // Started but not connected: all three arcs, dim.
+    v = om::ui::statusBarWifi(om::ui::WifiLink::Disconnected, false, 0);
+    CHECK(v.visible);
+    CHECK(!v.lit);
+    CHECK_EQ(v.bars, 3);
+
+    // Connected: lit, and the arc count comes from the RSSI.
+    v = om::ui::statusBarWifi(om::ui::WifiLink::Connected, true, -55);
+    CHECK(v.visible && v.lit);
+    CHECK_EQ(v.bars, 3);
+    v = om::ui::statusBarWifi(om::ui::WifiLink::Connected, true, -70);
+    CHECK(v.visible && v.lit);
+    CHECK_EQ(v.bars, 2);
+    v = om::ui::statusBarWifi(om::ui::WifiLink::Connected, true, -90);
+    CHECK(v.visible && v.lit);
+    CHECK_EQ(v.bars, 1);
+
+    // Connected with no RSSI reading: the ticket's fallback is all three arcs, still lit.
+    v = om::ui::statusBarWifi(om::ui::WifiLink::Connected, false, 0);
+    CHECK(v.visible && v.lit);
+    CHECK_EQ(v.bars, 3);
+}
+
+}  // namespace
+
+int main() {
+    batteryText();
+    rssiBars();
+    wifiVisibility();
+    if (g_failures == 0) {
+        printf("test_status_bar: %d checks, 0 failures\n", g_checks);
+        return 0;
+    }
+    printf("test_status_bar: %d checks, %d FAILURES\n", g_checks, g_failures);
+    return 1;
+}

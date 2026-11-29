@@ -94,7 +94,20 @@ bool queueText(size_t i, const char* text);
 // reason worth showing: `Wait` carries the whole seconds left of the 5 s gap, `Busy` means one is still queued.
 // `Send` means it WAS queued (or, if the send queue was full, `Busy`). The caller (a key handler) renders the
 // sentence with advertRefusalText(); nothing here draws, and nothing here blocks.
-AdvertDecision queueAdvert();
+//
+// S526 rC: the style chooses the wire form and the notice wording. Automatic and Now are FLOOD; Local is
+// MeshCore's zero-hop form; Flood is the 'a' sheet's flood choice. Every style obeys the same 5 s gate.
+enum class AdvertKind : uint8_t { Automatic = 0, Now, Local, Flood };
+AdvertDecision queueAdvert(AdvertKind kind = AdvertKind::Now);
+
+// S526 rC: the same gate WITHOUT queueing, so the 'a' key can refuse before it opens the sheet. Pure read.
+AdvertDecision advertPeek();
+
+// S526 rC: Settings › General › ADVERT › "Share my position", NVS mcid/advpos (u8, 0 = Off, the default).
+// The radio task snapshots this into each advert request; the position itself is read from
+// om::maplink::loadMyPosition() at send time. Reading NVS in the getter is cached after the first call.
+bool advertSharePosition();
+bool setAdvertSharePosition(bool on);
 
 // This node's name on the mesh: what an advert announces and what a message is signed "from" ("TNMT (SI)",
 // Filip, S501 — the same <device> (<country>) shape the L2 uses for "ERA-3 (SI)"). One definition, in mc_link.cpp.

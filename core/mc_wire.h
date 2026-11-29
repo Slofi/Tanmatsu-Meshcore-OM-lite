@@ -45,6 +45,9 @@ constexpr uint8_t kFloodPathHashSize = 2;
 
 constexpr uint8_t kRouteTransportFlood = 0x00;   // flood + two transport codes (Packet.h:14)
 constexpr uint8_t kRouteFlood     = 0x01;
+// S526 rC: Mesh::sendZeroHop() sets ROUTE_TYPE_DIRECT and path_len = 0 (Mesh.cpp:717-725, Packet.h:16);
+// "zero hops" is therefore a DIRECT frame with an EMPTY path, not a third route value.
+constexpr uint8_t kRouteDirect    = 0x02;
 constexpr uint8_t kTypeReq        = 0x00;   // Packet.h:17 (request)
 constexpr uint8_t kTypeResponse   = 0x01;   // Packet.h:20 (an answer to REQ or ANON_REQ)
 constexpr uint8_t kTypeAdvert     = 0x04;

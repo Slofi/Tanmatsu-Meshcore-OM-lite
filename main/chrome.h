@@ -25,8 +25,10 @@ struct HintItem {
     bool on = false;
 };
 
-// Clock left; the two notification icons next to it (S516/EST-482); battery, wifi and gear sigils right.
-// battery_pct < 0 hides the battery.
+// Clock left; the two notification icons next to it (S516/EST-482). Right of them, from the bar's right edge
+// leftwards (S526 rC): the battery icon, its percentage text (hidden while battery_pct < 0), and a DRAWN Wi-Fi
+// icon whose presence/arcs come from the REAL probe in main/wifi_status.cpp. The old "o"/"w"/"@" placeholders
+// are gone.
 void drawStatusBar(Screen& s, const char* clock, int battery_pct, bool charging);
 
 // Page-head band: title left, right-hand text right, and the line under it. Returns the y of the line.

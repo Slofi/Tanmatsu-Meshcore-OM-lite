@@ -33,6 +33,7 @@
 #include "mc_identity.h"
 #include "mc_crypto.h"
 #include "mc_wire.h"
+#include "map_link.h"    // S526 rC: loadMyPosition() — the position an advert may carry (mcset/mylat/mylon)
 #include "channel_scope.h"   // S513/EST-440: per-channel flood scope, ported from the L2's S509
 #include "channel_admin.h"    // S514/EST-446: add/rename/remove a channel, and the safe NVS rewrite
 #include "mc_dm.h"      // S513/EST-433/434: TXT_MSG open + the two reply frames
@@ -63,6 +64,10 @@ char g_node_name[32] = "TNMT (SI)";
 // EST-445: the automatic advert interval, stored in NVS mcid/advint as SECONDS (0 = Off). The default is
 // today's behaviour, 3 hours. The schedule in serviceRequests() reads this; the manual advert paths do not.
 uint32_t g_advint_s = 0;   // S514: Off until loadAdvertInterval() reads a stored choice
+
+// S526 rC: Settings › General › ADVERT › "Share my position" (NVS mcid/advpos, u8, default Off). A byte load
+// and store: the main task toggles it, the radio task snapshots it into a request under g_tx_lock.
+volatile bool g_advert_share_position = false;
 
 // The L2's words for an advert type (firmware/src/ui/node_menu.h:27-35, advTypeName) — the new-node notice and the
 // Nodes sheet in the L2 name a type the same way, so the two cannot disagree. S513/EST-437. S514/EST-447: the ONE
@@ -1287,6 +1292,23 @@ void loadAdvertInterval() {
              g_advint_s == 0 ? "off" : "scheduled");
 }
 
+// S526 rC: the "Share my position" toggle (NVS mcid/advpos, u8; only 1 is On, anything else is Off). Absent
+// means Off, so no old install starts broadcasting a position it never chose to share.
+void loadAdvertSharePosition() {
+    g_advert_share_position = false;
+    nvs_handle_t h;
+    if (nvs_open("mcid", NVS_READONLY, &h) != ESP_OK) {
+        ESP_LOGI(TAG, "adverts: share my position off (no stored choice)");
+        return;
+    }
+    uint8_t v = 0;
+    const esp_err_t r = nvs_get_u8(h, "advpos", &v);
+    nvs_close(h);
+    if (r == ESP_OK && v == 1) g_advert_share_position = true;
+    ESP_LOGI(TAG, "adverts: share my position %s (NVS mcid/advpos)",
+             g_advert_share_position ? "on" : "off");
+}
+
 // S514/EST-447: the new-node notice from NVS "mcset"/"newnode" (1 = On, 0 = Off). Absent or corrupt reads as
 // On: core/contact_admin.h owns that rule, so a damaged byte cannot silently hide new nodes.
 void loadNewNodeNotice() {
@@ -1352,6 +1374,7 @@ void begin() {
     loadOrCreateIdentity();
     loadNodeName();          // EST-445: mcid/name, default "TNMT (SI)"
     loadAdvertInterval();    // EST-445: mcid/advint; default Off since S514 (Filip)
+    loadAdvertSharePosition();   // S526 rC: mcid/advpos; default Off
     loadNewNodeNotice();     // S514/EST-447: mcset/newnode, default On
     loadHeardToRadio();      // S515/EST-464: mcset/heardto, default Off (Filip's rule)
     loadSaveHeardToSd();     // S516/EST-476: mcset/saveheard, default On
@@ -2200,15 +2223,44 @@ static int doText(size_t i, const char* sender, const char* text) {
     return sent > 0 ? (int)n : -1;
 }
 
-static int doAdvert(const char* name) {
+static int doAdvert(const TxRequest& req) {
+    const char* name = req.sender;
+    // S526 rC: the position is resolved HERE, at send time, through the SAME store the Map page owns
+    // (om::maplink::loadMyPosition -> NVS mcset/mylat/mylon/myset, cached after the first call). It is never
+    // sent unless the request snapshotted "share" as ON AND a real, drawable position is set.
+    meshcore::AdvertPosition        pos;
+    const meshcore::AdvertPosition* posp = nullptr;
+    if (req.advert_share_position) {
+        om::map::MyPosition mp;
+        if (om::maplink::loadMyPosition(&mp) && mp.set) {
+            pos.lat_e6       = mp.lat_e6;
+            pos.lon_e6       = mp.lon_e6;
+            pos.has_position = true;
+            posp             = &pos;
+        }
+    }
+    const bool share_missing = req.advert_share_position && posp == nullptr;
+    const char* label = req.advert_zero_hop ? "Local advert"
+                        : req.advert_manual ? "Flood advert"
+                                            : "Advert";
+
     // The 5 s gap counts from the AIR, not from the key press, and this is the only place that knows whether
     // anything was transmitted. EVERY exit from this function resolves the gate, or a build failure would leave
     // it "in flight" and no advert could ever be sent again.
-    auto resolve = [](bool ok) {
+    auto resolve = [&](bool ok) {
         // S513/EST-437: the notice is the REAL result of this transmission, on every exit — a refused radio call
-        // and a build/identity failure both say "Advert NOT sent", never "sent" because the key was pressed. The
+        // and a build/identity failure both say "... NOT sent", never "sent" because the key was pressed. The
         // notice slot is safe from the radio task (chrome.cpp).
-        om::ui::noticeSet(ok ? "Advert sent" : "Advert NOT sent", 3000);
+        char notice[64];
+        if (!ok)
+            snprintf(notice, sizeof(notice), "%s NOT sent", label);
+        else if (share_missing)
+            // The ticket's exact sentence for "sharing is ON but My position is empty": the advert went out,
+            // just without a position.
+            snprintf(notice, sizeof(notice), "Advert sent (no position set)");
+        else
+            snprintf(notice, sizeof(notice), "%s sent", label);
+        om::ui::noticeSet(notice, 3000);
         if (g_tx_lock == nullptr) return;
         xSemaphoreTake(g_tx_lock, portMAX_DELAY);
         advertResolved(g_advert_gate, monotonicMs(), ok);
@@ -2225,9 +2277,12 @@ static int doAdvert(const char* name) {
     }
     const uint32_t ts = nextAdvertTimestamp();
     uint8_t        frame[256];
-    const size_t   n = meshcore::advertBuild(g_id, ts, name, meshcore::kFloodPathHashSize, frame, sizeof(frame));
+    const meshcore::AdvertRoute route =
+        req.advert_zero_hop ? meshcore::AdvertRoute::ZeroHop : meshcore::AdvertRoute::Flood;
+    const size_t n =
+        meshcore::advertBuild(g_id, ts, name, meshcore::kFloodPathHashSize, frame, sizeof(frame), route, posp);
     if (n == 0) {
-        ESP_LOGE(TAG, "advert: build failed (name too long?)");
+        ESP_LOGE(TAG, "advert: build failed (name too long for a position? invalid position?)");
         resolve(false);
         return -1;
     }
@@ -2236,9 +2291,11 @@ static int doAdvert(const char* name) {
     // every type behave the same.
     markOwnFrame(frame, n);
     const int sent = om::radio::send(frame, n);
-    ESP_LOGI(TAG, "ADVERT TX \"%s\" %u B ts %u -> %s", name, (unsigned)n, (unsigned)ts,
+    ESP_LOGI(TAG, "ADVERT TX \"%s\" %u B ts %u route=%s position=%s -> %s", name, (unsigned)n, (unsigned)ts,
+             req.advert_zero_hop ? "zero-hop" : "flood",
+             posp != nullptr ? "with" : (req.advert_share_position ? "none set" : "off"),
              sent > 0 ? "ok" : "FAILED");
-    resolve(sent > 0);   // this also sets "Advert sent" / "Advert NOT sent" from the real result
+    resolve(sent > 0);   // this also sets the real-result notice
     return sent > 0 ? (int)n : -1;
 }
 
@@ -2535,17 +2592,20 @@ bool dmTick() {
     return true;
 }
 
-AdvertDecision queueAdvert() {
+AdvertDecision queueAdvert(AdvertKind kind) {
     AdvertDecision d;
     if (g_tx_lock == nullptr) {
         d.verdict = AdvertVerdict::Busy;   // the link is not up yet: nothing can be queued
         return d;
     }
+    const bool zero_hop = kind == AdvertKind::Local;
+    const bool manual   = kind == AdvertKind::Local || kind == AdvertKind::Flood;
+    const bool share    = g_advert_share_position;
     bool refused_by_queue_full = false;
     xSemaphoreTake(g_tx_lock, portMAX_DELAY);
     d = advertRequest(g_advert_gate, monotonicMs());
     if (d.verdict == AdvertVerdict::Send) {
-        if (g_txq.pushAdvert(g_node_name)) {
+        if (g_txq.pushAdvert(g_node_name, zero_hop, manual, share)) {
             advertQueued(g_advert_gate);
         } else {
             // The queue is full. The advert was NOT queued, so the gate must not say one is in flight.
@@ -2560,8 +2620,40 @@ AdvertDecision queueAdvert() {
                  (unsigned)(kAdvertGapMs / 1000));
     } else if (d.verdict == AdvertVerdict::Busy && !refused_by_queue_full) {
         ESP_LOGI(TAG, "advert: refused, one is still queued");
+    } else if (d.verdict == AdvertVerdict::Send) {
+        ESP_LOGI(TAG, "advert: queued (%s%s)", zero_hop ? "local" : "flood",
+                 share ? ", share position" : "");
     }
     return d;
+}
+
+AdvertDecision advertPeek() {
+    AdvertDecision d;
+    if (g_tx_lock == nullptr) {
+        d.verdict = AdvertVerdict::Busy;
+        return d;
+    }
+    xSemaphoreTake(g_tx_lock, portMAX_DELAY);
+    d = advertRequest(g_advert_gate, monotonicMs());
+    xSemaphoreGive(g_tx_lock);
+    return d;
+}
+
+bool advertSharePosition() { return g_advert_share_position; }
+
+bool setAdvertSharePosition(bool on) {
+    nvs_handle_t h;
+    if (nvs_open("mcid", NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t r = nvs_set_u8(h, "advpos", on ? 1 : 0);
+    if (r == ESP_OK) r = nvs_commit(h);
+    nvs_close(h);
+    if (r != ESP_OK) {
+        ESP_LOGW(TAG, "adverts: share my position write FAILED (%s)", esp_err_to_name(r));
+        return false;
+    }
+    g_advert_share_position = on;
+    ESP_LOGI(TAG, "adverts: share my position -> %s (NVS mcid/advpos)", on ? "on" : "off");
+    return true;
 }
 
 void serviceRequests() {
@@ -2592,7 +2684,7 @@ void serviceRequests() {
         if (tm::advertScheduleDue(g_advint_s, since_s, s_ever_sched)) {
             xSemaphoreTake(g_tx_lock, portMAX_DELAY);
             if (advertRequest(g_advert_gate, monotonicMs()).verdict == AdvertVerdict::Send && !g_txq.hasText() &&
-                g_txq.pushAdvert(g_node_name)) {
+                g_txq.pushAdvert(g_node_name, false, false, g_advert_share_position)) {
                 advertQueued(g_advert_gate);
                 s_last_advert_us = esp_timer_get_time();
                 s_ever_sched     = true;
@@ -2629,7 +2721,7 @@ void serviceRequests() {
     if (req.kind == TxKind::Text) {
         doText((size_t)req.channel, req.sender, req.text);   // a COPY of what the main task queued
     } else if (req.kind == TxKind::Advert) {
-        doAdvert(req.sender);   // resolves the 5 s gate on every path, including "never got on the air"
+        doAdvert(req);   // resolves the 5 s gate on every path, including "never got on the air"
     } else {
         // A reply built on the radio task (DM ACK / path return): this is the only place it is transmitted.
         const int sent = om::radio::send(req.frame, req.frame_len);

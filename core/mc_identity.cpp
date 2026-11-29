@@ -46,29 +46,69 @@ bool identityVerify(const uint8_t pub[kPubKeyBytes], const uint8_t* msg, size_t 
     return ed25519_verify(sig, msg, len, pub) != 0;
 }
 
-size_t advertDataBuild(uint8_t* out, size_t out_size, const char* name) {
-    if (out == nullptr || out_size < 2) return 0;
-    const size_t name_len = boundedLen(name, kMaxAdvertData - 1);
+namespace {
+
+void put32le(uint8_t* p, int32_t v) {
+    const uint32_t u = (uint32_t)v;
+    p[0] = (uint8_t)(u & 0xFF);
+    p[1] = (uint8_t)((u >> 8) & 0xFF);
+    p[2] = (uint8_t)((u >> 16) & 0xFF);
+    p[3] = (uint8_t)((u >> 24) & 0xFF);
+}
+
+}  // namespace
+
+size_t advertDataBuild(uint8_t* out, size_t out_size, const char* name,
+                       const AdvertPosition* position) {
+    if (out == nullptr) return 0;
+    const bool with_pos = position != nullptr && position->has_position;
+    if (with_pos && !advertPositionValid(*position)) return 0;   // never put an invalid claim on the air
+
+    // AdvertDataBuilder::encodeTo (AdvertDataHelpers.cpp:4-29): flags, then lat/lon if the bit is set, then
+    // the name. Its validUtf8PrefixLength is given `MAX_ADVERT_DATA_SIZE - i`, i.e. 31 without a position and
+    // 23 with one; our names are printable ASCII (core/settings.h nodeNameValid), so a byte cap is exact.
+    const size_t name_cap = with_pos ? kMaxAdvertNameWithPosition : (kMaxAdvertData - 1);
+    const size_t name_len = boundedLen(name, name_cap);
     if (name_len == 0) return 0;
-    out[0] = (uint8_t)(kAdvTypeChat | kAdvNameMask);
-    memcpy(&out[1], name, name_len);
-    return 1 + name_len;
+
+    const size_t total = 1 + (with_pos ? kAdvertLatLonBytes : 0) + name_len;
+    if (out_size < total) return 0;
+
+    size_t i = 0;
+    out[i] = (uint8_t)(kAdvTypeChat | kAdvNameMask | (with_pos ? kAdvLatLonMask : 0));
+    ++i;
+    if (with_pos) {
+        put32le(&out[i], position->lat_e6);
+        i += 4;
+        put32le(&out[i], position->lon_e6);
+        i += 4;
+    }
+    memcpy(&out[i], name, name_len);
+    i += name_len;
+    return i;
 }
 
 size_t advertBuild(const Identity& id, uint32_t timestamp, const char* name, uint8_t hash_size,
-                   uint8_t* out, size_t out_size) {
+                   uint8_t* out, size_t out_size, AdvertRoute route, const AdvertPosition* position) {
     if (hash_size < 1 || hash_size > 3 || out == nullptr) return 0;
 
     uint8_t app_data[kMaxAdvertData];
-    const size_t app_len = advertDataBuild(app_data, sizeof(app_data), name);
+    const size_t app_len = advertDataBuild(app_data, sizeof(app_data), name, position);
     if (app_len == 0) return 0;
 
     const size_t payload_len = kPubKeyBytes + 4 + kSignatureBytes + app_len;
     if (payload_len > kMaxPayload) return 0;
     if (out_size < 2 + payload_len) return 0;
 
-    out[0] = (uint8_t)((kTypeAdvert << 2) | kRouteFlood);   // 0x11
-    out[1] = (uint8_t)((hash_size - 1) << 6);               // count 0: a fresh flood
+    if (route == AdvertRoute::ZeroHop) {
+        // Mesh::sendZeroHop (Mesh.cpp:717-725): header route DIRECT, path_len = 0 ("path_len of zero means
+        // Zero Hop"). Packet::writeTo then writes no path bytes, so the frame begins 0x12 0x00.
+        out[0] = (uint8_t)((kTypeAdvert << 2) | kRouteDirect);   // 0x12
+        out[1] = 0x00;
+    } else {
+        out[0] = (uint8_t)((kTypeAdvert << 2) | kRouteFlood);    // 0x11, today's bytes
+        out[1] = (uint8_t)((hash_size - 1) << 6);                // count 0: a fresh flood
+    }
 
     uint8_t* payload   = &out[2];
     uint8_t* signature = payload + kPubKeyBytes + 4;

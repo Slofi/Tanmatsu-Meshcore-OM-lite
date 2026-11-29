@@ -13,6 +13,8 @@
 #include "chat_mentions.h"   // S516/EST-481: the pop-up shows the DRAWN "@Name" (brackets hidden)
 #include "nodes_fresh.h"      // S515/EST-461: the dot mask's bits (GLOBAL scope: see the note below)
 #include "volume_popup.h"    // S516/EST-478: the volume pop-up's text and placement (pure, host-tested)
+#include "status_bar.h"      // S526 rC: battery text + the Wi-Fi icon's pure rules
+#include "wifi_status.h"     // S526 rC: the REAL Wi-Fi probe result, cached off the draw path
 #include "tm_theme.h"
 #include "../../firmware/src/ui/theme.h"   // the L2 palette: one source of truth, never copied
 
@@ -370,6 +372,32 @@ void drawNodeStatusIcon(Screen& s, int cx, int cy, uint16_t c) {
     s.disc(cx, cy - 3, 2, (uint16_t)kBar);
 }
 
+// S526 rC: a DRAWN Wi-Fi signal (the hint font has no Wi-Fi glyph): a dot and up to three arcs, the way the
+// chat/node icons above are drawn. `bars` is the REAL RSSI-derived count (core/status_bar.h); 0 is never passed
+// for a visible icon — a disconnected station shows three unlit arcs, not a fake one-bar signal.
+void drawWifiStatusIcon(Screen& s, int cx, int cy, uint8_t bars, uint16_t lit, uint16_t unlit) {
+    // Arcs centred on the dot, running left-bottom -> top -> right-bottom. Precomputed so the bar needs no
+    // sin/cos and the shape cannot drift between sizes.
+    static const int8_t ax1[] = {-4, -3, -2, 0, 2, 3, 4};
+    static const int8_t ay1[] = { 1, -1, -2, -3, -2, -1, 1};
+    static const int8_t ax2[] = {-7, -6, -4, -2, 0, 2, 4, 6, 7};
+    static const int8_t ay2[] = { 2, -1, -4, -6, -7, -6, -4, -1, 2};
+    static const int8_t ax3[] = {-10, -9, -7, -4, -2, 0, 2, 4, 7, 9, 10};
+    static const int8_t ay3[] = {  3,  0, -4, -7, -10, -11, -10, -7, -4, 0, 3};
+    struct Arc { const int8_t* x; const int8_t* y; int n; };
+    const Arc arcs[3] = {{ax1, ay1, 7}, {ax2, ay2, 9}, {ax3, ay3, 11}};
+    const int base_y = cy + 3;
+    for (int a = 0; a < 3; ++a) {
+        const uint16_t c = (a < (int)bars) ? lit : unlit;
+        for (int i = 1; i < arcs[a].n; ++i) {
+            s.line(cx + arcs[a].x[i - 1], base_y + arcs[a].y[i - 1], cx + arcs[a].x[i],
+                   base_y + arcs[a].y[i], c);
+        }
+    }
+    const uint16_t dot = bars > 0 ? lit : unlit;
+    s.fillRect(cx - 1, base_y - 1, 3, 3, dot);
+}
+
 }  // namespace
 
 // The six page keys, drawn as vectors (BRIEF § 5; the preview tool's recipes, ported).
@@ -504,22 +532,37 @@ void drawStatusBar(Screen& s, const char* clock, int battery_pct, bool charging)
         drawNodeStatusIcon(s, kStatusIconCx0 + kStatusIconPitch, icon_cy, kAcc);
 
     int right = W - kTmPad;
-    drawText(s, Face::Hint, right - 14, textBaseline(s, Face::Hint, 0, kTmStatusH), "o", kDim);  // gear
-    right -= 26;
+    // S526 rC (Filip): the "o" gear placeholder is gone, and so is its 26 px slot. The right end of the bar
+    // now carries, from the edge leftwards: the battery ICON, its percentage TEXT, then the Wi-Fi icon.
     if (battery_pct >= 0) {
         // a small battery: outline + fill + optional bolt
         const int bw = 22, bh = 11, by = (kTmStatusH - bh) / 2;
         s.frame(right - bw, by, bw, bh, 1, kDim);
         s.fillRect(right - bw + bh + 2, by + 3, 2, bh - 6, kDim);   // terminal
-        const int inner_w = (bw - 4) * battery_pct / 100;
+        const int shown_pct = statusBarBatteryPct(battery_pct);
+        const int inner_w = (bw - 4) * shown_pct / 100;
         s.fillRect(right - bw + 2, by + 2, inner_w, bh - 4,
-                   battery_pct < 15 ? (uint16_t)0xF800 : (uint16_t)kGreen);
+                   statusBarBatteryLow(battery_pct) ? (uint16_t)0xF800 : (uint16_t)kGreen);
         if (charging) s.fillRect(right - bw + bw / 2 - 1, by + 2, 2, bh - 4, 0xFFFF);
-        right -= bw + 10;
+        right -= bw;
+
+        // The percentage, left of the icon. Same Hint face; red exactly when the fill is red (pct < 15).
+        char pct[8];
+        if (statusBarBatteryText(pct, sizeof(pct), battery_pct)) {
+            const Font* hf = fontFor(Face::Hint);
+            const int   pw = (hf != nullptr && hf->ready()) ? hf->textWidth(pct) : 18;
+            drawTextRight(s, Face::Hint, right - 6, textBaseline(s, Face::Hint, 0, kTmStatusH), pct,
+                          statusBarBatteryLow(battery_pct) ? (uint16_t)0xF800 : (uint16_t)kDim);
+            right -= pw + 6;
+        }
+        right -= 10;
     }
-    drawText(s, Face::Hint, right - 12, textBaseline(s, Face::Hint, 0, kTmStatusH), "w", kDimmer);
-    right -= 22;
-    drawText(s, Face::Hint, right - 12, textBaseline(s, Face::Hint, 0, kTmStatusH), "@", kDimmer);
+
+    // S526 rC: the REAL Wi-Fi state, cached by main/wifi_status.cpp's probe task. NotStarted/Unknown draws
+    // NOTHING: there is no placeholder "w" and no invented bar count.
+    const om::wifi::Status ws = om::wifi::status();
+    const WifiView         wv = statusBarWifi(ws.link, ws.rssi_known, ws.rssi_dbm);
+    if (wv.visible) drawWifiStatusIcon(s, right - 12, icon_cy, wv.bars, kDim, kDimmer);
 }
 
 int drawPageHead(Screen& s, const char* title, const char* right_text) {

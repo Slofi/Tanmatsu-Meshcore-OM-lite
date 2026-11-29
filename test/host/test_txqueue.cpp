@@ -100,7 +100,7 @@ void requestIsACopy() {
 void advertDoesNotReplaceText() {
     om::mc::TxQueue q;
     CHECK(q.pushText(0, "TNMT", "keep me"));
-    CHECK(q.pushAdvert("TNMT"));   // queued BEHIND the text, not in front of it
+    CHECK(q.pushAdvert("TNMT", /*zero_hop=*/true, /*manual=*/true, /*share=*/true));
     CHECK_EQ(q.size(), 2);
     CHECK(q.hasText());
 
@@ -110,6 +110,9 @@ void advertDoesNotReplaceText() {
     CHECK(strcmp(r.text, "keep me") == 0);
     CHECK(q.pop(&r));
     CHECK_EQ((int)r.kind, (int)om::mc::TxKind::Advert);
+    CHECK(r.advert_zero_hop);
+    CHECK(r.advert_manual);
+    CHECK(r.advert_share_position);
 
     // And with the queue full of texts, an advert is refused rather than allowed to push one out.
     om::mc::TxQueue f;

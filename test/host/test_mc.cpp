@@ -329,6 +329,24 @@ const char* kAdvertTruncLatLonFrame =
     "04c9ecf4b8b61029454bf131cf0401e65dacf7c8a85141b1d5c83a1fa01e1f8a32dc27a19d8e72"
     "632dc6d3d633fe0355282f848cda5cf000bba81b201fc4080d914544";
 
+// S526 rC: the SAME signed payload, addressed as Mesh::sendZeroHop() sends it (header 0x12 = ADVERT<<2 |
+// ROUTE_TYPE_DIRECT, path_len 0 -> no path bytes). The payload after the two-byte frame head is byte-for-byte
+// the flood vector above, so only the addressing can differ.
+const char* kAdvertLatLonZeroHopFrame =
+    "120003a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b880e14e68"
+    "d0e9958af2fa0bcac1f25499bffb62d87febd7425a1c50aeb8169492630a755701c3661c2956a7a8"
+    "25d8ea458099c5dde3d40e8fb51a5bd674ee2afa6f3ca80b917031c002b0bae40045444354";
+
+// S526 rC: the name cap WITH a position. AdvertDataBuilder gives validUtf8PrefixLength
+// MAX_ADVERT_DATA_SIZE - i = 32 - 9 = 23 bytes, so this 31-character input is signed as its first 23 bytes
+// ("ABCDEFGHIJKLMNOPQRSTUVW"). Oracle (python3, cryptography): seed = bytes(range(32)), ts = 1750000000,
+// app_data = 0x91 + lat(46150000) + lon(14990000) + those 23 bytes.
+const char* kAdvertNameCapFrame =
+    "114003a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b880e14e68"
+    "ea30f5708b7e0e27dc92ecfb7118c015826f0ade5baa2e5a6522cdb8d6733b1d999025dc37ba2549"
+    "827d7e501d974836cb82017c948b191d531dc7038453a306917031c002b0bae4004142434445464748"
+    "494a4b4c4d4e4f5051525354555657";
+
 bool parseAdvertHex(const char* hex, char* name, size_t name_size, meshcore::AdvertPosition* pos) {
     uint8_t frame[256];
     const size_t n = fromHex(frame, sizeof(frame), hex);
@@ -369,6 +387,110 @@ void testAdvertFlags() {
     CHECK(!pos.has_position);
     CHECK(pos.lat_e6 == 0 && pos.lon_e6 == 0);
 }
+
+// S526 rC: the advert builder now takes an optional ADV_LATLON position and a route. This pins:
+//   · the app_data layout and its exact bytes (flags 0x91, int32 LE microdegrees, then the name);
+//   · the unchanged no-position bytes (today's frame);
+//   · the zero-hop header/path (0x12, path_len 0) with the SAME payload;
+//   · the 23-byte name cap when a position is present;
+//   · a build -> decode -> advertParse round trip that returns the same lat/lon.
+void testAdvertPositionBuild() {
+    uint8_t seed[32];
+    for (size_t i = 0; i < sizeof(seed); i++) seed[i] = (uint8_t)i;
+    meshcore::Identity id;
+    CHECK(meshcore::identityFromSeed(id, seed));
+
+    meshcore::AdvertPosition pos;
+    pos.lat_e6       = 46150000;
+    pos.lon_e6       = 14990000;
+    pos.has_position = true;
+
+    char   hex[400];
+    uint8_t app[32];
+    size_t n = meshcore::advertDataBuild(app, sizeof(app), "EDCT", &pos);
+    CHECK(n == 13);
+    toHex(hex, app, n);
+    CHECK_STR(hex, "917031c002b0bae40045444354");
+
+    // No position is EXACTLY today's app_data: type|name, then the name.
+    n = meshcore::advertDataBuild(app, sizeof(app), "EDCT");
+    CHECK(n == 5);
+    toHex(hex, app, n);
+    CHECK_STR(hex, "8145444354");
+
+    // A position that is not drawable is refused, never signed and sent.
+    meshcore::AdvertPosition bad;
+    bad.has_position = true;
+    bad.lat_e6 = 0;
+    bad.lon_e6 = 0;
+    CHECK(meshcore::advertDataBuild(app, sizeof(app), "EDCT", &bad) == 0);
+    bad.lat_e6 = 91000000;
+    bad.lon_e6 = 14990000;
+    CHECK(meshcore::advertDataBuild(app, sizeof(app), "EDCT", &bad) == 0);
+
+    uint8_t frame[256];
+    n = meshcore::advertBuild(id, 1750000000u, "EDCT", 2, frame, sizeof(frame), meshcore::AdvertRoute::Flood,
+                              &pos);
+    CHECK(n == strlen(kAdvertLatLonFrame) / 2);
+    toHex(hex, frame, n);
+    CHECK_STR(hex, kAdvertLatLonFrame);
+
+    // Without a position the bytes are still the pre-S526 frame, byte for byte.
+    n = meshcore::advertBuild(id, 1750000000u, "EDCT", 2, frame, sizeof(frame));
+    CHECK(n == strlen(kAdvertFrame) / 2);
+    toHex(hex, frame, n);
+    CHECK_STR(hex, kAdvertFrame);
+
+    // Zero-hop: Mesh::sendZeroHop's wire form (header 0x12, path_len 0, no path bytes), same signed payload.
+    uint8_t zero[256];
+    const size_t zn = meshcore::advertBuild(id, 1750000000u, "EDCT", 2, zero, sizeof(zero),
+                                            meshcore::AdvertRoute::ZeroHop, &pos);
+    CHECK(zn == strlen(kAdvertLatLonZeroHopFrame) / 2);
+    CHECK(zero[0] == 0x12);
+    CHECK(zero[1] == 0x00);
+    toHex(hex, zero, zn);
+    CHECK_STR(hex, kAdvertLatLonZeroHopFrame);
+
+    meshcore::View zv;
+    CHECK(meshcore::decode(zero, zn, &zv));
+    CHECK(zv.route() == meshcore::kRouteDirect);
+    CHECK(zv.type() == meshcore::kTypeAdvert);
+    CHECK(zv.hash_size == 1);    // path_len 0 -> ((0>>6)+1)
+    CHECK(zv.hash_count == 0);   // and no path bytes at all
+    CHECK(zv.path_bytes == 0);
+    // The addressing is the ONLY difference: the payloads are identical.
+    CHECK(zv.payload_len == strlen(kAdvertLatLonFrame) / 2 - 2);
+    uint8_t flood_frame[256];
+    const size_t fn = meshcore::advertBuild(id, 1750000000u, "EDCT", 2, flood_frame, sizeof(flood_frame),
+                                            meshcore::AdvertRoute::Flood, &pos);
+    meshcore::View fv;
+    CHECK(meshcore::decode(flood_frame, fn, &fv));
+    CHECK(fv.payload_len == zv.payload_len);
+    CHECK(memcmp(fv.payload, zv.payload, zv.payload_len) == 0);
+
+    // The name cap with a position: 31 characters are signed as their first 23.
+    const char* long_name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ12345";   // 31
+    n = meshcore::advertBuild(id, 1750000000u, long_name, 2, frame, sizeof(frame),
+                              meshcore::AdvertRoute::Flood, &pos);
+    CHECK(n == strlen(kAdvertNameCapFrame) / 2);
+    toHex(hex, frame, n);
+    CHECK_STR(hex, kAdvertNameCapFrame);
+
+    // Round trip through our OWN parser: the position must come back exactly as it went in.
+    meshcore::View           rv;
+    meshcore::AdvertPosition back;
+    uint8_t                  pub[32];
+    uint32_t                 ts = 0;
+    char                     out_name[32] = {0};
+    CHECK(meshcore::decode(frame, n, &rv));
+    CHECK(meshcore::advertParse(rv, pub, &ts, out_name, sizeof(out_name), nullptr, &back));
+    CHECK(ts == 1750000000u);
+    CHECK(back.has_position);
+    CHECK(back.lat_e6 == pos.lat_e6);
+    CHECK(back.lon_e6 == pos.lon_e6);
+    CHECK_STR(out_name, "ABCDEFGHIJKLMNOPQRSTUVW");
+}
+
 
 // A 186-byte frame any LoRa transmitter can send: advert << 2 | flood, 2-byte path hashes, 184 payload bytes.
 // app_len = 184 - 100 = 84 but the signed message buffer is 32 + 4 + 32 = 68, so the copy must be clamped
@@ -433,6 +555,7 @@ int main() {
     testChannelTable();
     testIdentityAdvert();
     testAdvertFlags();
+    testAdvertPositionBuild();
     testAdvertOversizeFrame();
     testRealKey();
 

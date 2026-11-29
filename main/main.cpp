@@ -82,6 +82,7 @@ extern "C" {
 #include "message_led.h"     // S516/EST-477: the LED task + the two switches and the message colour (NVS)
 #include "message_led_rule.h"   // S516/EST-477: the pure LED rules (modes, colours, register 146, blink)
 #include "wifi_boot.h"          // S516/EST-480: the "Wi-Fi at boot" rule (mcset/wifiboot vs system/ntp)
+#include "wifi_status.h"        // S526 rC: the REAL Wi-Fi state probe (background task, cached for the bar)
 #include "brightness.h"         // S525 r6: the screen brightness rule (10..100, default 100, coalesced save)
 #include "bright_store.h"       // S525 r6: its one NVS byte (mcset/bright)
 #include "tm_theme.h"
@@ -441,6 +442,7 @@ enum : uint16_t {
     kSetRowName = 1,
     kSetRowAdvertNow,
     kSetRowAdvertInterval,
+    kSetRowAdvertShare,   // S526 rC: ADVERT › "Share my position" (NVS mcid/advpos, same namespace as advint)
     // S514/EST-450: the SOUND section. Event rows carry kSetRowSoundEventBase + the Event value, so
     // the row id can never be mistaken for one of the three rows above.
     kSetRowSoundMaster = 10,
@@ -542,10 +544,12 @@ const char* gsetPsram(tm::Core&) {
     return gset_psram;
 }
 
-// The two General rows that change something. The frame only REPORTS the row; these handlers are what
+// The General rows that change something. The frame only REPORTS the row; these handlers are what
 // actually touch the store, so a wrong row id can never silently write the wrong value.
 void generalAdvertNow(tm::Core&, const tm::SettingRow&) {
-    const om::mc::AdvertDecision d = om::mc::queueAdvert();
+    // S526 rC: "Advert now" stays a FLOOD (it is the schedule's kind, not the 'a' sheet); it still carries
+    // the position when "Share my position" is On, because that is handled inside the send request.
+    const om::mc::AdvertDecision d = om::mc::queueAdvert(om::mc::AdvertKind::Now);
     char text[48];
     if (om::mc::advertRefusalText(d, text, sizeof(text)))
         om::ui::noticeSet(text, 3000);
@@ -558,6 +562,19 @@ void generalCycleAdvert(tm::Core&, const tm::SettingRow&) {
     if (om::mc::setAdvertIntervalSeconds(tm::advertIntervalSeconds(next))) {
         ESP_LOGI(TAG, "settings: advert interval -> %s", tm::advertIntervalLabel(next));
     }
+}
+
+// S526 rC: ADVERT › "Share my position". The value is read from the radio link's cached NVS byte, so this
+// getter opens no flash on a redraw; the toggle writes mcid/advpos and moves the cache only on success.
+const char* gsetAdvertShare(tm::Core&) { return om::mc::advertSharePosition() ? "On" : "Off"; }
+
+void generalToggleAdvertShare(tm::Core&, const tm::SettingRow&) {
+    const bool next = !om::mc::advertSharePosition();
+    if (!om::mc::setAdvertSharePosition(next)) {
+        om::ui::noticeSet("Share my position not saved", 3000);
+        return;
+    }
+    ESP_LOGI(TAG, "settings: share my position -> %s", next ? "on" : "off");
 }
 
 // ---- S516/EST-480: the WI-FI section ----------------------------------------------------------------
@@ -757,6 +774,10 @@ static const tm::SettingRow kGeneralNodeRows[] = {
 };
 static const tm::SettingRow kGeneralAdvertRows[] = {
     {tm::SettingKind::Cycle, kSetRowAdvertInterval, "Automatic advert", "", gsetAdvert, generalCycleAdvert},
+    // S526 rC: DEFAULT OFF. When On, every advert (manual and automatic) carries ADV_LATLON with My position;
+    // with no position set the advert goes out without one and the notice says so.
+    {tm::SettingKind::Toggle, kSetRowAdvertShare, "Share my position", "", gsetAdvertShare,
+     generalToggleAdvertShare},
 };
 static const tm::SettingRow kGeneralSoundRows[] = {
     {tm::SettingKind::Toggle, kSetRowSoundMaster, "Sound", "", gsetSoundMaster, generalToggleSound},
@@ -810,7 +831,7 @@ static const tm::SettingRow kGeneralDeviceRows[] = {
 };
 static const tm::SettingsSection kGeneralSections[] = {
     {"NODE", kGeneralNodeRows, 3},
-    {"ADVERT", kGeneralAdvertRows, 1},
+    {"ADVERT", kGeneralAdvertRows, 2},
     // S516/EST-480: its own small section — Wi-Fi is not part of the mesh radio, so it must not sit under
     // RADIO (READ ONLY) or among the sound/LED rows.
     {"WI-FI", kGeneralWifiRows, 1},
@@ -1050,7 +1071,8 @@ enum class ConfirmTarget : uint8_t { Name = 0, RemoveChannel, ShowKey, RemoveCon
                                      DeleteEverywhere, ClearRadio, RemoveFromRadio,
                                      RptrSetting,     // EST-470: one sheet for every safe setting
                                      DeleteDmConversation,   // S524: the Chat list's Backspace
-                                     MyPosition };           // S525 r4: Set / Clear the manual position
+                                     MyPosition,             // S525 r4: Set / Clear the manual position
+                                     Advert };               // S526 rC: the 'a' key's Local / Flood sheet
 
 // S514/EST-453: the RPTR page's UI state. The link owns the found list, the login machine and the status;
 // these are only where the cursor and the typed password are.
@@ -1636,6 +1658,12 @@ extern "C" void app_main(void) {
     // …and re-attach: the cycle breaks the link esp-hosted built in its constructor before app_main.
     // Without this every custom RPC (the radio's) times out — the S500 bug, v10.
     hostedConnectC6();
+    // S526 rC: the Wi-Fi status probe (main/wifi_status.cpp) reads esp_wifi_sta_get_ap_info() on its own task.
+    // S526 review (Claude): NOT started. This app never calls esp_wifi_init/esp_wifi_start (the C6 is power-
+    // cycled at every start), so the only possible answer is "not started" = no icon, and the probe would put
+    // one esp-hosted call every 30 s on the SAME C6 link the LoRa radio's RPCs use, unmeasured, for nothing.
+    // Start it (om::wifi::begin()) in the same change that makes OM Lite start Wi-Fi itself. Until then
+    // status() returns its default (Unknown), which the bar draws as no Wi-Fi icon (core/status_bar.h).
 
     loadFonts();
     // S514/EST-457: the emoji subset, parsed once with the L2's own table reader. A rejected blob logs
@@ -2455,14 +2483,19 @@ extern "C" void app_main(void) {
         // the same shared frame and look the Settings sub-page uses.
         if (settings_frame.confirmOpen() &&
             (g_confirm_target == ConfirmTarget::RemoveContact ||
-             g_confirm_target == ConfirmTarget::DeleteEverywhere)) {
+             g_confirm_target == ConfirmTarget::DeleteEverywhere ||
+             g_confirm_target == ConfirmTarget::Advert)) {
             om::ui::SettingsView sv;
             sv.confirm        = true;
             sv.confirm_title  = g_confirm_title;
             sv.confirm_text   = g_confirm_text;
             sv.confirm_apply  = g_confirm_apply;
             sv.confirm_danger = g_confirm_danger;
-        sv.confirm_cancel = settings_frame.confirm_cancel;
+            sv.confirm_cancel = settings_frame.confirm_cancel;
+            if (settings_frame.confirm_has_alt) {
+                sv.confirm_alt  = g_confirm_alt;
+                sv.confirm_pick = settings_frame.confirm_pick;
+            }
             om::ui::drawConfirmSheet(g_screen, sv);
         }
     };
@@ -3559,14 +3592,42 @@ extern "C" void app_main(void) {
     // S513/EST-435: an advert press either queues one or says why not, and the sentence comes from the rule itself
     // (core/advert_rule.cpp), so the wording the host test pins is the wording on the glass. A refusal is a 3 s
     // notice in the shared chrome; a fresh advert clears the last refusal, which would now be stale.
-    auto pressAdvert = [&]() {
-        const om::mc::AdvertDecision d = om::mc::queueAdvert();
+    // S526 rC (Filip): 'a' no longer sends at once. It raises the shared confirm sheet with three buttons,
+    // Cancel / Local / Flood, OPENING ON LOCAL. The 5 s gate is checked BEFORE the sheet opens (a blocked
+    // press shows today's wait notice and no sheet); Enter then checks it again through queueAdvert().
+    auto sendAdvertKind = [&](om::mc::AdvertKind kind) {
+        const om::mc::AdvertDecision d = om::mc::queueAdvert(kind);
         char                        text[48];
         if (om::mc::advertRefusalText(d, text, sizeof(text))) {
             om::ui::noticeSet(text, 3000);
         } else {
-            om::ui::noticeClear();
+            om::ui::noticeClear();   // the real "sent"/"NOT sent" arrives from doAdvert()
         }
+        dirty = true;
+    };
+    auto pressAdvert = [&]() {
+        const om::mc::AdvertDecision d = om::mc::advertPeek();
+        char                        text[48];
+        if (om::mc::advertRefusalText(d, text, sizeof(text))) {
+            om::ui::noticeSet(text, 3000);
+            dirty = true;
+            return;
+        }
+        om::map::MyPosition pos;
+        const bool with_pos =
+            om::mc::advertSharePosition() && om::maplink::loadMyPosition(&pos) && pos.set;
+        g_confirm_target  = ConfirmTarget::Advert;
+        snprintf(g_confirm_title, sizeof(g_confirm_title), "Send advert");
+        snprintf(g_confirm_text, sizeof(g_confirm_text),
+                 "Local: neighbours only (zero hops). Flood: the whole mesh.%s",
+                 with_pos ? " With my position." : "");
+        snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Flood");
+        snprintf(g_confirm_alt, sizeof(g_confirm_alt), "Local");
+        g_confirm_danger = false;
+        settings_frame.beginConfirm(0);   // any row id; only confirmOpen() matters off the Settings page
+        settings_frame.confirm_has_alt = true;
+        settings_frame.confirm_pick    = (uint8_t)om::ui::kConfirmPickAlt;   // OPEN ON LOCAL
+        settings_frame.confirm_cancel  = false;
         dirty = true;
     };
 
@@ -5453,10 +5514,12 @@ extern "C" void app_main(void) {
                         dirty            = true;
                     } else if (settings_frame.confirmOpen() &&
                                (g_confirm_target == ConfirmTarget::RemoveContact ||
-                                g_confirm_target == ConfirmTarget::DeleteEverywhere)) {
+                                g_confirm_target == ConfirmTarget::DeleteEverywhere ||
+                                g_confirm_target == ConfirmTarget::Advert)) {
                         // S514/EST-455: Remove's EST-447 question, raised on THIS page. The shared sheet owns
                         // every key: Enter = Apply, Esc = Cancel, everything else is swallowed so a held arrow
-                        // cannot move the list behind the question.
+                        // cannot move the list behind the question. S526 rC: the 'a' sheet uses the same block
+                        // (three buttons; Apply = Flood, Alt = Local).
                         handled = true;
                         dirty   = true;
                         const tm::SetKey sk = (k == tm::Key::Enter) ? tm::SetKey::Enter
@@ -5466,7 +5529,9 @@ extern "C" void app_main(void) {
                                                                      : tm::SetKey::None;
                         const tm::SettingsKeyResult r = tm::settingsKey(settings_frame, sk, nullptr, 0);
                         if (r.event == tm::SettingsEvent::ConfirmApplied) {
-                            if (g_confirm_target == ConfirmTarget::RemoveContact) {
+                            if (g_confirm_target == ConfirmTarget::Advert) {
+                                sendAdvertKind(om::mc::AdvertKind::Flood);
+                            } else if (g_confirm_target == ConfirmTarget::RemoveContact) {
                                 if (g_confirm_contact >= 0 &&
                                     om::mc::contactsRemove((size_t)g_confirm_contact)) {
                                     om::ui::noticeSet("Contact removed; its DM history stays", 3000);
@@ -5509,6 +5574,10 @@ extern "C" void app_main(void) {
                                 om::ui::nodesAckEnter(nodes_ack, nodes_focus,
                                                       (uint32_t)(esp_timer_get_time() / 1000));
                             }
+                        } else if (r.event == tm::SettingsEvent::ConfirmAltApplied) {
+                            // S526 rC: the middle button is Local (the zero-hop advert).
+                            if (g_confirm_target == ConfirmTarget::Advert)
+                                sendAdvertKind(om::mc::AdvertKind::Local);
                         } else if (r.event == tm::SettingsEvent::ConfirmCancelled) {
                             ESP_LOGI(TAG, "nodes: remove cancelled; nothing changed");
                         }
@@ -5768,7 +5837,23 @@ extern "C" void app_main(void) {
                     // owns (the old comma's job). On Settings itself the branch above already treated it as
                     // the own key. A typed comma never reaches this line: text fields consume it above, and
                     // outside a field it now does nothing at all (Filip: "remove the ',' for settings").
-                    if (tm::is_settings_key(k)) {
+                    // S526 rC: while the 'a' sheet is up it is MODAL on every page, including a symbol key
+                    // (a page switch must not leave a stale sheet pointing at an advert). Non-symbol keys on
+                    // the Launcher/Nodes were already routed to the same sheet by their own branches.
+                    if (settings_frame.confirmOpen() && g_confirm_target == ConfirmTarget::Advert) {
+                        handled = true;
+                        dirty   = true;
+                        const tm::SetKey ask = (k == tm::Key::Enter) ? tm::SetKey::Enter
+                                               : (k == tm::Key::Esc) ? tm::SetKey::Esc
+                                               : (k == tm::Key::Left) ? tm::SetKey::Left
+                                               : (k == tm::Key::Right) ? tm::SetKey::Right
+                                                                     : tm::SetKey::None;
+                        const tm::SettingsKeyResult ar = tm::settingsKey(settings_frame, ask, nullptr, 0);
+                        if (ar.event == tm::SettingsEvent::ConfirmApplied)
+                            sendAdvertKind(om::mc::AdvertKind::Flood);
+                        else if (ar.event == tm::SettingsEvent::ConfirmAltApplied)
+                            sendAdvertKind(om::mc::AdvertKind::Local);
+                    } else if (tm::is_settings_key(k)) {
                         openSettings(page_now);
                     } else if (tm::is_symbol(k)) {
                         // S514/EST-455: a page key navigates away, so a node menu left open on this page
@@ -5784,7 +5869,23 @@ extern "C" void app_main(void) {
                         // actions, Esc back to the list) is deliberately RETIRED here: there is no second area
                         // any more, so Enter opens the focused app and Esc leaves the app. The exit path below
                         // is S501's, untouched.
-                        if (leave_confirm_open) {
+                        // S526 rC: the 'a' sheet is the SHARED confirm sheet, and on the Launcher it owns
+                        // every key exactly as the reboot sheet does. Apply = Flood, Alt = Local.
+                        if (g_confirm_target == ConfirmTarget::Advert && settings_frame.confirmOpen()) {
+                            handled = true;
+                            dirty   = true;
+                            const tm::SetKey ask = (k == tm::Key::Enter) ? tm::SetKey::Enter
+                                                   : (k == tm::Key::Esc) ? tm::SetKey::Esc
+                                                   : (k == tm::Key::Left) ? tm::SetKey::Left
+                                                   : (k == tm::Key::Right) ? tm::SetKey::Right
+                                                                         : tm::SetKey::None;
+                            const tm::SettingsKeyResult ar =
+                                tm::settingsKey(settings_frame, ask, nullptr, 0);
+                            if (ar.event == tm::SettingsEvent::ConfirmApplied)
+                                sendAdvertKind(om::mc::AdvertKind::Flood);
+                            else if (ar.event == tm::SettingsEvent::ConfirmAltApplied)
+                                sendAdvertKind(om::mc::AdvertKind::Local);
+                        } else if (leave_confirm_open) {
                             // S516: the sheet owns every key while it is up (nothing behind it moves).
                             // S525: THREE buttons now. Default is REBOOT (kConfirmPickApply); Left/Right walk
                             // Cancel -> Power off -> Reboot and wrap; Esc is Cancel exactly as before.
@@ -6205,6 +6306,18 @@ extern "C" void app_main(void) {
                         sv.confirm_alt    = "Power off";
                         sv.confirm_pick   = leave_confirm_pick;
                         sv.confirm_cancel = (leave_confirm_pick == om::ui::kConfirmPickCancel);
+                        om::ui::drawConfirmSheet(g_screen, sv);
+                    } else if (g_confirm_target == ConfirmTarget::Advert && settings_frame.confirmOpen()) {
+                        // S526 rC: the 'a' key's three-button sheet over the menu.
+                        om::ui::SettingsView sv;
+                        sv.confirm        = true;
+                        sv.confirm_title  = g_confirm_title;
+                        sv.confirm_text   = g_confirm_text;
+                        sv.confirm_apply  = g_confirm_apply;
+                        sv.confirm_alt    = g_confirm_alt;
+                        sv.confirm_pick   = settings_frame.confirm_pick;
+                        sv.confirm_cancel = settings_frame.confirm_cancel;
+                        sv.confirm_danger = false;
                         om::ui::drawConfirmSheet(g_screen, sv);
                     }
                     break;

@@ -43,6 +43,11 @@ struct TxRequest {
     char    text[kTxTextBytes]     = {0};     // the message body (empty for an advert)
     uint8_t frame[kTxFrameBytes]   = {0};     // kind == Frame: the complete frame to transmit
     size_t  frame_len              = 0;
+    // S526 rC: the advert's three independent choices. They are snapshotted at PUSH time (the queue is the
+    // request), so a setting changed while the frame waits cannot change what this request means.
+    bool    advert_zero_hop        = false;   // Local (Mesh::sendZeroHop wire form) vs Flood
+    bool    advert_manual          = false;   // the 'a' sheet (notice says Local/Flood), not the schedule
+    bool    advert_share_position  = false;   // the Settings toggle was ON when this was queued
 };
 
 class TxQueue {
@@ -52,7 +57,9 @@ class TxQueue {
     bool pushText(uint8_t channel, const char* sender, const char* text);
 
     // An advert. False when the queue is full: an advert is never allowed to push a message out of the way.
-    bool pushAdvert(const char* sender);
+    // The defaults are today's flood/automatic/no-position request, so older callers keep their meaning.
+    bool pushAdvert(const char* sender, bool zero_hop = false, bool manual = false,
+                    bool share_position = false);
 
     // An already-built frame (a DM ACK / path return). False when the queue is full, the kind is not Frame, or
     // the length is zero / larger than kTxFrameBytes. The frame is COPIED: the caller's buffer is free at once.

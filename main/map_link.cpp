@@ -907,6 +907,10 @@ bool               g_last_view_loaded   = false;
 // S525 r4: the manual "My position" (local only, never in an advert).
 om::map::MyPosition g_my_position;
 bool                g_my_position_loaded = false;
+// S526 review (Claude): since round C the RADIO task reads this cache too (an advert that shares the position,
+// mc_link.cpp doAdvert) while the MAIN task saves/clears it. A short spinlock around every copy, so an advert can
+// never carry half-old, half-new coordinates. The NVS read itself stays outside the lock.
+portMUX_TYPE        g_my_position_mux = portMUX_INITIALIZER_UNLOCKED;
 // S526 rA: the map's name labels (default ON).
 bool g_names_shown = true;
 
@@ -1047,8 +1051,11 @@ bool setNamesShown(bool on) {
 
 bool loadMyPosition(om::map::MyPosition* out) {
     if (out == nullptr) return false;
-    if (!g_my_position_loaded) {
-        g_my_position_loaded = true;
+    portENTER_CRITICAL(&g_my_position_mux);
+    const bool loaded = g_my_position_loaded;
+    portEXIT_CRITICAL(&g_my_position_mux);
+    if (!loaded) {
+        om::map::MyPosition fresh;
         nvs_handle_t h;
         if (nvs_open("mcset", NVS_READONLY, &h) == ESP_OK) {
             uint8_t set = 0;
@@ -1057,12 +1064,20 @@ bool loadMyPosition(om::map::MyPosition* out) {
             const bool present = nvs_get_u8(h, "myset", &set) == ESP_OK && set == 1 &&
                                  nvs_get_i32(h, "mylat", &lat) == ESP_OK &&
                                  nvs_get_i32(h, "mylon", &lon) == ESP_OK;
-            om::map::myPositionFromStored(present, lat, lon, &g_my_position);
+            om::map::myPositionFromStored(present, lat, lon, &fresh);
             nvs_close(h);
         }
+        portENTER_CRITICAL(&g_my_position_mux);
+        if (!g_my_position_loaded) {   // a save that landed meanwhile wins over this older read
+            g_my_position        = fresh;
+            g_my_position_loaded = true;
+        }
+        portEXIT_CRITICAL(&g_my_position_mux);
     }
+    portENTER_CRITICAL(&g_my_position_mux);
     *out = g_my_position;
-    return g_my_position.set;
+    portEXIT_CRITICAL(&g_my_position_mux);
+    return out->set;
 }
 
 bool saveMyPosition(const om::map::MyPosition& p) {
@@ -1079,8 +1094,10 @@ bool saveMyPosition(const om::map::MyPosition& p) {
         ESP_LOGE(TAG, "map settings: my position write failed (%s)", esp_err_to_name(r));
         return false;
     }
+    portENTER_CRITICAL(&g_my_position_mux);
     g_my_position        = checked;
     g_my_position_loaded = true;
+    portEXIT_CRITICAL(&g_my_position_mux);
     ESP_LOGI(TAG, "map settings: my position saved (%ld,%ld e6; local only, never sent)", (long)checked.lat_e6,
              (long)checked.lon_e6);
     return true;
@@ -1101,8 +1118,10 @@ bool clearMyPosition() {
         ESP_LOGE(TAG, "map settings: my position clear failed (%s)", esp_err_to_name(r));
         return false;
     }
+    portENTER_CRITICAL(&g_my_position_mux);
     g_my_position        = om::map::MyPosition{};
     g_my_position_loaded = true;
+    portEXIT_CRITICAL(&g_my_position_mux);
     ESP_LOGI(TAG, "map settings: my position cleared");
     return true;
 }

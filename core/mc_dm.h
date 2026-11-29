@@ -28,11 +28,11 @@
 
 namespace meshcore {
 
-// Payload types (Packet.h:21-27) and route bits (Packet.h:14-17).
+// Payload types (Packet.h:21-27). Route bits have ONE home now: mc_wire.h's kRouteDirect/kRouteFlood
+// (S526 rC moved the duplicate here so the advert's zero-hop frame and a DM's direct frame cannot disagree).
 constexpr uint8_t kTypeTxtMsg   = 0x02;
 constexpr uint8_t kTypeAck      = 0x03;
 constexpr uint8_t kTypePath     = 0x08;
-constexpr uint8_t kRouteDirect   = 0x02;
 
 // helpers/BaseChatMesh: txt types live in the top 6 bits of the flags byte.
 // helpers/TxtDataHelpers.h:6-9: PLAIN 0, CLI_DATA 1, SIGNED_PLAIN 2, CLI_COMMAND 3. (S516, Claude review: CLI_COMMAND
