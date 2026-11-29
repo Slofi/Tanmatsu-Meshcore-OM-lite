@@ -410,6 +410,28 @@ void testPasswordCommand() {
         CHECK(strstr(answer_text, chunk) == nullptr);
     }
 
+    // S526 v104 (Claude): the rc-collector fork wants `password <old> <new>` over the air and says so in a reply
+    // that carries no password (its CommonCLI.cpp:336); the two-arg line is masked exactly like the one-arg line.
+    CHECK(om::rptr::passwordAnswerWantsOld("Error: usage: password <old> <new>"));
+    CHECK(!om::rptr::passwordAnswerWantsOld("Error: wrong password"));
+    CHECK(!om::rptr::passwordAnswerWantsOld("password now: x"));
+    CHECK(!om::rptr::passwordAnswerWantsOld(nullptr));
+    char two[64];
+    CHECK_EQ(om::rptr::cliPasswordTwoArg(two, sizeof(two), "oldpw", "newpw"), (int)strlen("password oldpw newpw"));
+    CHECK_STR(two, "password oldpw newpw");
+    CHECK_EQ(om::rptr::cliPasswordTwoArg(two, sizeof(two), "old pw", "newpw"), 0);   // the fork splits at a space
+    CHECK_EQ(om::rptr::cliPasswordTwoArg(two, sizeof(two), "", "newpw"), 0);
+    CHECK_EQ(om::rptr::cliPasswordTwoArg(two, sizeof(two), "oldpw", ""), 0);
+    CHECK_EQ(om::rptr::cliPasswordTwoArg(two, 10, "oldpw", "newpw"), 0);   // too long for the buffer: refused, wiped
+    CHECK_STR(two, "");
+    CHECK(om::rptr::cliPasswordTwoArg(two, sizeof(two), "oldpw", pw) > 0);
+    CHECK(om::rptr::cliLogText(masked, sizeof(masked), two) > 0);
+    CHECK_STR(masked, "password <hidden>");
+    CHECK_STR(om::rptr::passwordAnswerText(false, "Error: wrong password"),
+              "password not changed: the repeater refused the old password");
+    CHECK_STR(om::rptr::passwordAnswerText(false, "password now: leak"), "password not changed");
+    CHECK_STR(om::rptr::passwordAnswerText(true, "password now: leak"), "password changed");
+
     // The row's value is bullets, then the notice; never a value that was read back.
     om::rptr::Settings st;
     char                v[64];
@@ -738,8 +760,10 @@ void testCliLines() {
     CHECK_EQ(om::rptr::cliName(line, sizeof(line), "a\xc3\xa9", true), 0);   // UTF-8: 2 bytes, both > 0x7E
     CHECK_EQ(om::rptr::cliName(line, sizeof(line), "", true), 0);
 
-    // Owner: empty refused; a newline becomes the repeater's '|' so the round trip is lossless.
-    CHECK_EQ(om::rptr::cliOwner(line, sizeof(line), ""), 0);
+    // Owner: S526 v104, an empty owner CLEARS the field ("set owner.info " with the space, CommonCLI.cpp:577);
+    // a newline becomes the repeater's '|' so the round trip is lossless.
+    CHECK_EQ(om::rptr::cliOwner(line, sizeof(line), ""), (int)strlen("set owner.info "));
+    CHECK_STR(line, "set owner.info ");
     CHECK_EQ(om::rptr::cliOwner(line, sizeof(line), "ops\nTestBox"),
              (int)strlen("set owner.info ops|TestBox"));
     CHECK_STR(line, "set owner.info ops|TestBox");

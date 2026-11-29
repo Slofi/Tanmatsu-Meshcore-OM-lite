@@ -58,6 +58,33 @@ bool passwordAnswerOk(const char* reply) {
 
 const char* passwordAnswerText(bool ok) { return ok ? "password changed" : "password not changed"; }
 
+// S526 v104 (Claude): the outcome line, with the repeater's reason when its reply is one we know carries NO
+// password (both are fixed strings in the rc-collector fork, CommonCLI.cpp:336/342). Anything else stays generic.
+const char* passwordAnswerText(bool ok, const char* reply) {
+  if (ok) return "password changed";
+  if (reply != nullptr && strncmp(reply, "Error: wrong password", 21) == 0)
+    return "password not changed: the repeater refused the old password";
+  return "password not changed";
+}
+
+bool passwordAnswerWantsOld(const char* reply) {
+  return reply != nullptr && strstr(reply, "usage: password <old> <new>") != nullptr;
+}
+
+int cliPasswordTwoArg(char* out, size_t cap, const char* old_pw, const char* new_pw) {
+  if (out == nullptr || cap == 0) return 0;
+  out[0] = '\0';
+  if (old_pw == nullptr || new_pw == nullptr || old_pw[0] == '\0' || new_pw[0] == '\0') return 0;
+  // The fork splits at the FIRST space (strchr), so an old password with a space cannot be sent this way.
+  if (strchr(old_pw, ' ') != nullptr) return 0;
+  const int n = snprintf(out, cap, "password %s %s", old_pw, new_pw);
+  if (n <= 0 || (size_t)n >= cap) {
+    memset(out, 0, cap);
+    return 0;
+  }
+  return n;
+}
+
 bool cliLineIsPassword(const char* line) {
   if (line == nullptr) return false;
   // The only line we ever build is "password <new>"; matching the bare word too costs nothing and covers a
@@ -631,7 +658,13 @@ int cliName(char* out, size_t cap, const char* name, bool positionShared) {
 int cliOwner(char* out, size_t cap, const char* owner) {
   if (out == nullptr || cap == 0) return 0;
   out[0] = '\0';
-  if (owner == nullptr || owner[0] == '\0') return 0;   // an empty owner is refused, the L2's rule
+  // S526 v104 (Claude; Filip: a dot was left on Argus because the field could not be emptied): an EMPTY owner is
+  // sent as "set owner.info " and clears it (CommonCLI.cpp:577-584: the 11-byte match includes the space, an
+  // empty rest leaves owner_info ""). Was refused as "the L2's rule".
+  if (owner == nullptr || owner[0] == '\0') {
+    const int n = snprintf(out, cap, "set owner.info ");
+    return n > 0 && (size_t)n < cap ? n : 0;
+  }
   // '|' is how the repeater stores a newline in this field (CommonCLI.cpp:585-594 turns it back into '\n'), so a
   // typed newline is sent as '|' and the round trip is lossless. The value must fit owner_info[120].
   char   value[kOwnerMax + 1];
@@ -641,7 +674,6 @@ int cliOwner(char* out, size_t cap, const char* owner) {
     value[o++] = (*p == '\n') ? '|' : *p;
   }
   value[o] = '\0';
-  if (o == 0) return 0;
   const int n = snprintf(out, cap, "set owner.info %s", value);
   return n > 0 && (size_t)n < cap ? n : 0;
 }

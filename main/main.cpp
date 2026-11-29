@@ -4660,7 +4660,7 @@ extern "C" void app_main(void) {
                                         }
                                     } else if (row == (int)om::rptr::SetRow::Owner) {
                                         n = om::rptr::cliOwner(line, sizeof(line), g_rptr_set_text);
-                                        if (n == 0) om::ui::noticeSet("Not sent: the owner cannot be empty", 3500);
+                                        if (n == 0) om::ui::noticeSet("Not sent: the owner info is too long", 3500);
                                     } else if (row == (int)om::rptr::SetRow::Position) {
                                         int32_t lat = 0, lon = 0;
                                         if (om::rptr::cliParseTypedPosition(g_rptr_set_text, &lat, &lon)) {

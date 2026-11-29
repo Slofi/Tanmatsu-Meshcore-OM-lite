@@ -40,6 +40,15 @@ rptr::LoginMachine s_login;
 rptr::Status      s_status;
 uint32_t          s_statusSerial = 0;
 bool              s_statusPending = false;
+// S526 v104 (Claude): the automatic lines (clock sync, the read ladder) wait until this login's status request has
+// gone out AND answered or timed out. Glass/console 2026-11-29: the first `clock sync` after BOTH logins to Argus got
+// no answer, because it and the status request went on the air back to back (15:31:08, 15:44:42) and the line's
+// answer was lost while we were still transmitting the second frame; a hand-sent `clock sync` later answered at once.
+bool              s_statusAsked = false;
+// S526 v104: this session's login password, RAM only, never logged, cleared at logout. Needed for one thing: a
+// repeater whose CLI over the air wants `password <old> <new>` (the rc-collector fork, CommonCLI.cpp:331-347).
+char              s_sessionPassword[rptr::kPasswordMax + 1] = "";
+bool              s_pwTwoArg = false;   // the password line in flight is the <old> <new> form
 uint32_t          s_statusSentMs = 0;
 uint32_t          s_statusDeadlineMs = 0;
 
@@ -289,7 +298,8 @@ void tick() {
     }
     // EST-470: `clock sync` goes out once per login, BEFORE the reads (OM sends it automatically too). Skipped
     // while our own clock is not real: the repeater would only answer "ERR: clock cannot go backwards".
-    if (s_clock_sync && !s_cli.used && s_login.loggedIn() && s_haveTarget) {
+    const bool status_clear = s_statusAsked && !s_statusPending;
+    if (s_clock_sync && status_clear && !s_cli.used && s_login.loggedIn() && s_haveTarget) {
         if (om::time_source::epochNow() < (int64_t)rptr::kClockRealSince) {
             s_clock_sync = false;
             ESP_LOGW("rptr", "clock sync skipped: this device's clock is not set");
@@ -298,7 +308,7 @@ void tick() {
         }
     }
     // The ladder: one read in flight at a time, only once logged in, and only when nothing else is pending.
-    if (!s_cli.used && s_login.loggedIn() && s_haveTarget && s_readStep < s_readStop) {
+    if (status_clear && !s_cli.used && s_login.loggedIn() && s_haveTarget && s_readStep < s_readStop) {
         const char* cmd = rptr::setReadCmd(s_readStep);
         if (cmd == nullptr) {
             s_readStep = s_readStop;
@@ -401,6 +411,9 @@ bool loginStartByKey(const uint8_t* prefix6, const char* password) {
     s_readStep = 0;
     s_readStop = 0;
     s_clock_sync = true;   // EST-470: the repeater's clock is synced right after the login, as OM does
+    s_statusAsked = false;  // S526 v104: ...but only after the status request (statusRequest sets it)
+    snprintf(s_sessionPassword, sizeof(s_sessionPassword), "%s", pw);
+    s_pwTwoArg = false;
     s_answer[0] = '\0';
     s_answerBad = false;
     ++s_answerSerial;
@@ -442,6 +455,9 @@ void logout() {
     s_readStep = 0;
     s_readStop = 0;
     s_clock_sync = false;
+    s_statusAsked = false;
+    memset(s_sessionPassword, 0, sizeof(s_sessionPassword));
+    s_pwTwoArg = false;
     s_second[0] = '\0';
     s_answer[0] = '\0';
     s_answerBad = false;
@@ -452,6 +468,7 @@ void logout() {
 
 bool statusRequest() {
     lock();
+    s_statusAsked = true;   // S526 v104: asked (queued or not): the automatic lines may follow once it settles
     if (!s_haveTarget || !s_login.loggedIn()) {
         unlock();
         return false;
@@ -666,6 +683,7 @@ bool settingsSend(const char* line, int row, bool is_read, const char* second) {
         if (second != nullptr && second[0] != '\0') snprintf(s_second, sizeof(s_second), "%s", second);
     }
     if (sent && row == (int)rptr::SetRow::AdminPassword) {
+        s_pwTwoArg = false;
         // A new attempt starts from the bullets again; only the repeater's answer may say "password changed".
         s_settings.passwordChanged = false;
         ++s_settingsSerial;
@@ -720,27 +738,54 @@ bool onCliAnswer(const meshcore::View& pkt) {
     const bool pw_ok    = pw_line && pw_reply;
     const bool bad      = pw_line ? !pw_ok : (rptr::cliAnswerKind(reply.text) != rptr::CliAnswer::Ok);
     char       new_pw[rptr::kPasswordMax + 1] = "";
-    if (pw_line && s_cli.line[8] == ' ')
-        snprintf(new_pw, sizeof(new_pw), "%.*s", rptr::kPasswordMax, s_cli.line + 9);
+    if (pw_line && s_cli.line[8] == ' ') {
+        // The new password is the whole argument of `password <new>`, and what follows <old> in the two-arg form.
+        const char* arg = s_cli.line + 9;
+        if (s_pwTwoArg) {
+            const char* sp = strchr(arg, ' ');
+            arg = sp != nullptr ? sp + 1 : "";
+        }
+        snprintf(new_pw, sizeof(new_pw), "%.*s", rptr::kPasswordMax, arg);
+    }
+    // S526 v104: a repeater that wants the old password too (the rc-collector fork over the air answers exactly
+    // "Error: usage: password <old> <new>") gets the same change once more in that form, with this session's login
+    // password as <old>. Only once per attempt; the reply text carries no password, the line is masked as always.
+    const bool pw_wants_old = pw_line && !pw_ok && !s_pwTwoArg && rptr::passwordAnswerWantsOld(reply.text) &&
+                              s_sessionPassword[0] != '\0' && new_pw[0] != '\0';
     if (was_read) {
         // A read's answer becomes the row's VALUE - and only when it parses as that line's format.
         if (rptr::settingsApplyRead(&s_settings, s_cli.line, reply.text)) ++s_settingsSerial;
     }
     // A read's own text ("> RPT-Test-A") is not a notice: the VALUE is the feedback. An error on a read is.
-    if (pw_line) {
+    if (pw_line && pw_wants_old) {
+        noteAnswer("the repeater wants the old password too, sending again", false);
+    } else if (pw_line) {
         // The ROW and the answer line say the outcome, never the reply (which carries the new password).
         s_settings.passwordChanged = pw_ok;
         ++s_settingsSerial;
-        noteAnswer(rptr::passwordAnswerText(pw_ok), !pw_ok);
+        noteAnswer(rptr::passwordAnswerText(pw_ok, reply.text), !pw_ok);
     } else if (!pw_reply && (!was_read || bad)) {
         noteAnswer(reply.text, bad);
     }
     if (pending && (pw_line || !pw_reply)) {
         s_cli.clear();
-        if (pw_line) {
+        if (pw_line && pw_wants_old) {
+            char two[sizeof(s_cli.line)];
+            const int n2 = rptr::cliPasswordTwoArg(two, sizeof(two), s_sessionPassword, new_pw);
+            s_second[0] = '\0';
+            if (n2 > 0 && sendCliLocked(two, (int)rptr::SetRow::AdminPassword, false, nowMs())) {
+                s_pwTwoArg = true;
+            } else {
+                noteAnswer("password not changed (the second form could not be sent)", true);
+            }
+            memset(two, 0, sizeof(two));
+        } else if (pw_line) {
             // Remember passwords On AND this repeater already had a remembered login: keep it in step with the
             // new password. No remembered login means nothing is written (the user never asked us to store it).
             if (pw_ok && s_remember && findRemembered(s_target) >= 0) rememberPassword(s_target, new_pw);
+            // The session's own login password follows the change, so a later change in this session is right.
+            if (pw_ok) snprintf(s_sessionPassword, sizeof(s_sessionPassword), "%s", new_pw);
+            s_pwTwoArg = false;
             s_second[0] = '\0';
             // No read ladder: `password` is a write, and there is no `get password` to read back.
         } else if (!was_read && !bad && s_second[0] != '\0') {

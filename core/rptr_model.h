@@ -47,6 +47,9 @@ int passwordFilter(const char* src, char* out, size_t cap);
 int  cliPassword(char* out, size_t cap, const char* password);
 bool passwordAnswerOk(const char* reply);                 // reply starts with "password now:"
 const char* passwordAnswerText(bool ok);                  // "password changed" / "password not changed"
+const char* passwordAnswerText(bool ok, const char* reply);   // S526 v104: + the fork's "wrong password" reason
+bool passwordAnswerWantsOld(const char* reply);           // S526 v104: "Error: usage: password <old> <new>"
+int  cliPasswordTwoArg(char* out, size_t cap, const char* old_pw, const char* new_pw);   // "password <old> <new>"
 // A password line must never print. cliLogText maps it to exactly "password <hidden>" and leaves every other
 // line alone; cliLineIsPassword says which one it is.
 bool cliLineIsPassword(const char* line);
@@ -306,7 +309,7 @@ bool settingsApplyRead(Settings* s, const char* read_cmd, const char* reply);
 // ------------------------------------------------------------------------------------- the CLI line builders
 // Each writes the exact line and returns its length, or 0 for a refused argument (out left empty).
 int cliName(char* out, size_t cap, const char* name, bool positionShared);
-int cliOwner(char* out, size_t cap, const char* owner);
+int cliOwner(char* out, size_t cap, const char* owner);   // "" clears it (S526 v104)
 int cliLat(char* out, size_t cap, int32_t latE6);                       // "set lat 46.25000"
 int cliLon(char* out, size_t cap, int32_t lonE6);                       // "set lon 14.40000"
 int cliPosition(char* out, size_t cap, int32_t latE6, int32_t lonE6);   // both, " · " between (as cliRadioApply)
