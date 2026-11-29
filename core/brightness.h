@@ -54,7 +54,10 @@ inline uint8_t next(uint8_t current) {
 // duty: on the glass the user saw no change above 20 %. These ten numbers are the measured shape of the panel
 // (10 -> 2 % is just visible, 100 -> 100 % is full). They are the ONE table: the Settings row, the start call
 // and the wake restore all go through pwmPercent(). The stored NVS value stays the USER step.
-constexpr uint8_t kPwmTable[10] = {2, 3, 5, 7, 9, 12, 15, 19, 25, 100};
+// S526 v98 (Claude): the floor is the lowest PWM Filip has SEEN lit (10 %, S525/S526). v97 started at 2 % and the
+// panel was black at the user's stored 10 % step. Steps between 10 and ~25 % are where the glass changes.
+constexpr uint8_t kPwmMinVisible = 10;
+constexpr uint8_t kPwmTable[10] = {10, 11, 13, 14, 16, 17, 19, 20, 25, 100};
 constexpr int     kPwmCount     = 10;
 
 static_assert(sizeof(kPwmTable) / sizeof(kPwmTable[0]) == kPwmCount, "the PWM table has ten steps");

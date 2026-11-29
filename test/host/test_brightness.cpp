@@ -99,17 +99,17 @@ void test_stored_value() {
 
 // ---------------------------------------------------------------------------- 4. the PWM curve (S526 rB)
 void test_pwm_curve() {
-  printf("test  the ONE 10-entry PWM table: monotonic, ends at 100, 10/50/100 map to 2/9/100\n");
+  printf("test  the ONE 10-entry PWM table: monotonic, ends at 100, 10/50/100 map to 10/16/100, never below the seen floor\n");
   // The user's ten steps, in order, with the BSP percents the panel really needs.
   CHECK_EQ(tm::bright::kPwmCount, 10);
-  CHECK_EQ(tm::bright::kPwmTable[0], 2);
-  CHECK_EQ(tm::bright::kPwmTable[1], 3);
-  CHECK_EQ(tm::bright::kPwmTable[2], 5);
-  CHECK_EQ(tm::bright::kPwmTable[3], 7);
-  CHECK_EQ(tm::bright::kPwmTable[4], 9);
-  CHECK_EQ(tm::bright::kPwmTable[5], 12);
-  CHECK_EQ(tm::bright::kPwmTable[6], 15);
-  CHECK_EQ(tm::bright::kPwmTable[7], 19);
+  CHECK_EQ(tm::bright::kPwmTable[0], 10);
+  CHECK_EQ(tm::bright::kPwmTable[1], 11);
+  CHECK_EQ(tm::bright::kPwmTable[2], 13);
+  CHECK_EQ(tm::bright::kPwmTable[3], 14);
+  CHECK_EQ(tm::bright::kPwmTable[4], 16);
+  CHECK_EQ(tm::bright::kPwmTable[5], 17);
+  CHECK_EQ(tm::bright::kPwmTable[6], 19);
+  CHECK_EQ(tm::bright::kPwmTable[7], 20);
   CHECK_EQ(tm::bright::kPwmTable[8], 25);
   CHECK_EQ(tm::bright::kPwmTable[9], 100);
   // ARMED: strictly rising, so no two user steps look the same on the glass; the top is full duty.
@@ -118,15 +118,17 @@ void test_pwm_curve() {
   CHECK_EQ(tm::bright::kPwmTable[tm::bright::kPwmCount - 1], 100);
 
   // The mapping the Settings row and the panel call both run.
-  CHECK_EQ(tm::bright::pwmPercent(10), 2);
-  CHECK_EQ(tm::bright::pwmPercent(50), 9);
+  CHECK_EQ(tm::bright::pwmPercent(10), 10);
+  // S526 v98, ARMED vs v97's table (2 %): no step may go below the lowest PWM seen lit on the glass.
+  for (int i = 0; i < tm::bright::kPwmCount; ++i) CHECK(tm::bright::kPwmTable[i] >= tm::bright::kPwmMinVisible);
+  CHECK_EQ(tm::bright::pwmPercent(50), 16);
   CHECK_EQ(tm::bright::pwmPercent(100), 100);
   // A corrupt stored value still lands on a real table entry (never 0).
-  CHECK_EQ(tm::bright::pwmPercent(0), 2);
+  CHECK_EQ(tm::bright::pwmPercent(0), 10);
   CHECK_EQ(tm::bright::pwmPercent(250), 100);
   // A value between steps takes the nearest entry.
-  CHECK_EQ(tm::bright::pwmPercent(14), 2);
-  CHECK_EQ(tm::bright::pwmPercent(16), 3);
+  CHECK_EQ(tm::bright::pwmPercent(14), 10);
+  CHECK_EQ(tm::bright::pwmPercent(16), 11);
 }
 
 // ---------------------------------------------------------------------------- 5. the coalesced write
