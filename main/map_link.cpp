@@ -907,6 +907,8 @@ bool               g_last_view_loaded   = false;
 // S525 r4: the manual "My position" (local only, never in an advert).
 om::map::MyPosition g_my_position;
 bool                g_my_position_loaded = false;
+// S526 rA: the map's name labels (default ON).
+bool g_names_shown = true;
 
 void loadMapSettings() {
     if (g_map_settings_loaded) return;
@@ -1018,6 +1020,28 @@ bool saveLastView(const om::map::SavedView& view) {
     g_last_view_loaded = true;
     ESP_LOGI(TAG, "map settings: last view saved (z%u, w%u at %ld,%ld)", (unsigned)view.z, (unsigned)view.w,
              (long)view.wx, (long)view.wy);
+    return true;
+}
+
+bool namesShown() {
+    loadMapSettings();
+    static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        nvs_handle_t h;
+        if (nvs_open("mcset", NVS_READONLY, &h) == ESP_OK) {
+            uint8_t v = 1;
+            if (nvs_get_u8(h, "mapnames", &v) == ESP_OK) g_names_shown = (v != 0);
+            nvs_close(h);
+        }
+    }
+    return g_names_shown;
+}
+
+bool setNamesShown(bool on) {
+    if (!writeU8("mapnames", on ? 1 : 0)) return false;
+    g_names_shown = on;
+    ESP_LOGI(TAG, "map settings: name labels %s", on ? "on" : "off");
     return true;
 }
 

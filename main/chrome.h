@@ -18,8 +18,11 @@ namespace ui {
 
 // One chip in the hint bar: the key as printed on it, and what it does here.
 struct HintItem {
-    const char* key;     // "up/dn", "Enter", "esc"
-    const char* label;   // "move", "open", "back"
+    const char* key;      // "up/dn", "Enter", "esc"
+    const char* label;    // "move", "open", "back"
+    // S526 rA: an option that is ON is marked in its own chip (gold cap ink + outline, gold label). Default
+    // false, so every pre-S526 initialiser ({"esc", "back"}) still compiles and means OFF.
+    bool on = false;
 };
 
 // Clock left; the two notification icons next to it (S516/EST-482); battery, wifi and gear sigils right.
@@ -37,7 +40,9 @@ void drawHintBar(Screen& s, tm::Page active, const HintItem* hints, int hint_cou
 
 // One key cap, the hint bar's own style (S514/EST-444): dark plate, 1 px outline, dim ink. The bar's chips and
 // the Chat composer's Enter cap both call this, so "the same key-cap style" is one function, not two lookalikes.
-void drawKeyCap(Screen& s, int x, int y, int w, int h, const char* text, uint16_t ink);
+// `on` (S526 rA): the chip's option is ON — the cap keeps its dark plate and takes the app's gold accent for
+// both its ink and its outline, and drawHintBar draws the label gold too.
+void drawKeyCap(Screen& s, int x, int y, int w, int h, const char* text, uint16_t ink, bool on = false);
 
 // The composer's Enter cap: the same cap with a drawn return arrow before the word (the generated font carries
 // Latin-1 + Latin Extended-A only, so there is no U+21B5 glyph), centred as one group. `ink` is the whole cap's

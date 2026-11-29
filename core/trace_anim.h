@@ -28,10 +28,12 @@ namespace ui {
 
 constexpr int      kTraceMaxPoints   = 12;    // sender + 8 hops + us, with room to spare
 constexpr int      kTraceMaxHops     = 8;     // MeshCore's own path limit
-constexpr uint32_t kTraceHopMs       = 420;
+constexpr uint32_t kTraceHopMs       = 550;   // S526 rA: 420 -> 550 ms per hop (user: "a little bit slower")
 constexpr uint32_t kTraceFadeMs      = 900;
 constexpr uint32_t kTraceDirectMs    = 1400;
-constexpr uint16_t kTraceTailPct     = 35;
+constexpr uint16_t kTraceTailPct     = 35;    // used by the pre-S526 tail; the live trail is now the WHOLE travelled part
+constexpr int      kTraceDashOn      = 3;     // S526 rA: 3 px on, 3 px off, the route's dotted 1 px line
+constexpr int      kTraceDashPeriod  = 6;
 constexpr int16_t  kTraceRingStartR  = 3;
 constexpr int16_t  kTraceRingMaxR    = 26;
 constexpr int      kTraceInFlightMax = 8;     // OM runs 40; this panel's frame budget caps it at 8
@@ -82,6 +84,7 @@ struct TraceRoute {
     int        count  = 0;
     uint8_t    hops   = 0;
     uint8_t    kind   = 0;
+    uint8_t    type   = 0;    // S526 rA: the MeshCore payload type (typeColour)
     uint32_t   fp     = 0;
     bool       direct = false;
     uint32_t   start_ms = 0;   // when the engine may begin this route (the replay stagger)
@@ -92,8 +95,16 @@ struct TraceRoute {
 // positioned contact is skipped, never guessed. S525 r4: when `have_me`, the manual My position is appended as
 // the LAST point and is also the resolver's end anchor, so the dot arrives at us.
 // False when there is nothing to animate: fewer than 2 points and not a direct route with (at least) one point.
-bool traceBuildRoute(const mc::ContactStore& store, const mc::RxRow& row, TraceRoute* out, bool have_me = false,
-                     int32_t me_lat_e6 = 0, int32_t me_lon_e6 = 0);
+// S526 rA: NO default arguments. Me is part of the route's END, so a caller that forgets it draws a trace that
+// stops at the last repeater; the compiler now refuses that instead of falling back to (false, 0, 0).
+bool traceBuildRoute(const mc::ContactStore& store, const mc::RxRow& row, TraceRoute* out, bool have_me,
+                     int32_t me_lat_e6, int32_t me_lon_e6);
+
+// The queue's OWN route-building path, pure and host-tested (map_page's traceQueueRow calls exactly this). The
+// page reads the saved My position once per row and hands it in here; the two live paths (the T replay and the
+// feed) cannot disagree about whether the route ends at us.
+bool tracePrepareRoute(const mc::ContactStore& store, const mc::RxRow& row, bool have_me, int32_t me_lat_e6,
+                       int32_t me_lon_e6, TraceRoute* out);
 
 // The caller's current view: lat/lon e6 -> SCREEN pixel. False = this frame cannot be placed (draw nothing, keep
 // the clock running).
@@ -103,6 +114,7 @@ typedef bool (*TraceProject)(int32_t lat_e6, int32_t lon_e6, int32_t* x, int32_t
 struct TraceAnimFrame {
     uint32_t fp        = 0;
     uint8_t  kind      = 0;
+    uint8_t  type      = 0;    // S526 rA: typeColour(f.type), carried from the row
     bool     live      = false;   // something is animating
     bool     direct    = false;   // a ring, no line
     TracePt  route[kTraceMaxPoints] = {};
@@ -110,6 +122,8 @@ struct TraceAnimFrame {
     TracePt  dot        = {};
     bool     hasDot     = false;
     uint8_t  dotAlpha   = 0;
+    // S526 rA: the TRAVELLED part, route start -> dot (the whole route while it fades). The old 35 % tail is
+    // gone: the solid trail now starts where the packet started.
     TracePt  tail[kTraceMaxPoints + 1] = {};
     int      tailCount  = 0;
     uint8_t  tailAlpha  = 0;
@@ -146,6 +160,36 @@ class TraceEngine {
     bool known(uint32_t fp) const;   // already active or pending
     void promote(uint32_t now_ms);
 };
+
+// ------------------------------------------------------------------------ S526 rA: the line geometry, pure
+// The offset that makes a bold line the SAME width whatever its angle: across the line's MAJOR axis, i.e. in x
+// for a steep line (|dy| > |dx|) and in y for a flat one. The old code always offset in y, so a steep 2 px path
+// read ~1 px wide and a flat one 2 px + a halo on one side only. The halo uses the same two offsets.
+inline void traceBoldOffset(int x0, int y0, int x1, int y1, int* ox, int* oy) {
+    if (ox == nullptr || oy == nullptr) return;
+    const int dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    const int dy = y1 > y0 ? y1 - y0 : y0 - y1;
+    if (dy > dx) {
+        *ox = 1;
+        *oy = 0;
+    } else {
+        *ox = 0;
+        *oy = 1;
+    }
+}
+
+// The dotted route line: one step per pixel along the major axis (integer only, no float, no per-pixel length),
+// with ONE phase carried across the whole route so the 3-on/3-off pattern is continuous through every corner.
+inline int traceDashSteps(int x0, int y0, int x1, int y1) {
+    const int dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    const int dy = y1 > y0 ? y1 - y0 : y0 - y1;
+    return dy > dx ? dy : dx;
+}
+inline bool traceDashLit(int phase) {
+    int p = phase % kTraceDashPeriod;
+    if (p < 0) p += kTraceDashPeriod;
+    return p < kTraceDashOn;
+}
 
 }  // namespace ui
 }  // namespace om

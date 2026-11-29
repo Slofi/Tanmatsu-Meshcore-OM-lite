@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "map_focus.h"
+#include "rx_log.h"   // S526 rA: rxLogIndexForFp, the resync's "nothing selected" rule
 #include "rx_menu.h"
 
 namespace {
@@ -41,7 +42,10 @@ using om::ui::MapAction;
 using om::ui::MapFocus;
 
 MapAction act(bool open, MapFocus focus, tm::Key key, char ch = '\0') {
-    return om::ui::mapKeyAction(open, focus, key, ch);
+    return om::ui::mapKeyAction(open, focus, /*has_selection=*/false, key, ch);
+}
+MapAction actsel(bool open, MapFocus focus, tm::Key key, char ch = '\0') {
+    return om::ui::mapKeyAction(open, focus, /*has_selection=*/true, key, ch);
 }
 
 void testPanelClosed() {
@@ -53,6 +57,7 @@ void testPanelClosed() {
     CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, 'd'), MapAction::OpenPanel);
     CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, 't'), MapAction::ToggleTraces);
     CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, 'p'), MapAction::SetMyPosition);
+    CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, 'l'), MapAction::ToggleNames);
     CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, '+'), MapAction::ZoomIn);
     CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, '-'), MapAction::ZoomOut);
     CHECK_EQ(act(false, MapFocus::Map, tm::Key::Enter), MapAction::None);
@@ -69,6 +74,7 @@ void testMapFocus() {
     CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, 'd'), MapAction::ClosePanel);
     CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, 't'), MapAction::ToggleTraces);
     CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, 'a'), MapAction::ToggleAll);
+    CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, 'l'), MapAction::ToggleNames);
     CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, 'p'), MapAction::SetMyPosition);
     CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, '+'), MapAction::ZoomIn);
     CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, '-'), MapAction::ZoomOut);
@@ -76,12 +82,48 @@ void testMapFocus() {
     CHECK_EQ(act(true, MapFocus::Map, tm::Key::Enter), MapAction::None);
 }
 
+// S526 rA item 2: the panel opens with NOTHING selected, and Esc is one level per press.
+void testNothingSelected() {
+    // D opens on the MAP with fp 0; Enter does nothing anywhere without a selection.
+    CHECK_EQ(act(true, MapFocus::Map, tm::Key::Enter), MapAction::None);
+    CHECK_EQ(act(true, MapFocus::List, tm::Key::Enter), MapAction::None);
+    // S526 review (Claude), ARMED: the LIST bar's t / l chips are live keys (v96 rA drew them but returned None).
+    CHECK_EQ(act(true, MapFocus::List, tm::Key::Char, 't'), MapAction::ToggleTraces);
+    CHECK_EQ(act(true, MapFocus::List, tm::Key::Char, 'l'), MapAction::ToggleNames);
+    // ARMED: Esc with NO selection closes the panel (it does not silently do nothing).
+    CHECK_EQ(act(true, MapFocus::Map, tm::Key::Esc), MapAction::ClosePanel);
+    CHECK_EQ(act(true, MapFocus::List, tm::Key::Esc), MapAction::ClosePanel);
+    // ARMED: Esc WITH a selection clears it and keeps the panel open (ClearSelection, never ClosePanel).
+    CHECK_EQ(actsel(true, MapFocus::Map, tm::Key::Esc), MapAction::ClearSelection);
+    CHECK_EQ(actsel(true, MapFocus::List, tm::Key::Esc), MapAction::ClearSelection);
+    // Up/Down are still SelUp/SelDown with nothing selected; main.cpp turns those into "select the newest".
+    CHECK_EQ(act(true, MapFocus::List, tm::Key::Up), MapAction::SelUp);
+    CHECK_EQ(act(true, MapFocus::List, tm::Key::Down), MapAction::SelDown);
+    // Enter WITH a selection still opens the menu.
+    CHECK_EQ(actsel(true, MapFocus::List, tm::Key::Enter), MapAction::OpenMenu);
+
+    // ARMED, the resync's own rule: fp 0 stays "nothing selected" whatever rows exist (the v95 bug was the
+    // resync adopting row 0 on every draw), and a selection that left the ring falls to nothing selected
+    // instead of to the row that slid into its slot.
+    const uint32_t fps[3] = {0xAAA, 0xBBB, 0xCCC};
+    CHECK_EQ(om::mc::rxLogIndexForFp(fps, 3, 0), -1);       // fp 0 is NOT row 0
+    CHECK_EQ(om::mc::rxLogIndexForFp(fps, 3, 0xBBB), 1);   // follows its packet
+    CHECK_EQ(om::mc::rxLogIndexForFp(fps, 3, 0xDDD), -1);  // left the ring: nothing selected
+}
+
+void testPanSteps() {
+    CHECK_EQ(om::ui::mapPanStepPx(false, false), 64);   // kTilePx / 4, unchanged
+    CHECK_EQ(om::ui::mapPanStepPx(true, false), 256);   // Shift x4
+    CHECK_EQ(om::ui::mapPanStepPx(false, true), 8);     // Ctrl /8
+    CHECK_EQ(om::ui::mapPanStepPx(true, true), 8);      // Ctrl wins: the finer step is never a surprise
+}
+
 void testListFocus() {
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Up), MapAction::SelUp);
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Down), MapAction::SelDown);
-    CHECK_EQ(act(true, MapFocus::List, tm::Key::Enter), MapAction::OpenMenu);
+    CHECK_EQ(actsel(true, MapFocus::List, tm::Key::Enter), MapAction::OpenMenu);   // S526: only WITH a selection
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Tab), MapAction::FocusMap);
-    CHECK_EQ(act(true, MapFocus::List, tm::Key::Esc), MapAction::FocusMap);
+    CHECK_EQ(act(true, MapFocus::List, tm::Key::Esc), MapAction::ClosePanel);   // S526: nothing selected = close
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Left), MapAction::None);
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Right), MapAction::None);
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Char, 'd'), MapAction::ClosePanel);
@@ -207,6 +249,8 @@ void testDetails() {
 
 int main() {
     testPanelClosed();
+    testNothingSelected();
+    testPanSteps();
     testMapFocus();
     testListFocus();
     testMenuRows();

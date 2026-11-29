@@ -40,6 +40,7 @@ struct MapView {
     const mc::RxLog* rx = nullptr;
     bool     panel_open   = false;
     bool     traces       = false;
+    bool     show_names   = true;    // S526 rA: 'l' — node/repeater label plates (markers always stay)
     bool     screen_on    = true;    // S525: no animation sampling while the panel is dark (nothing costs)
     bool     show_all     = false;   // A: every decoded packet, not only messages + DMs + adverts
     int      panel_sel    = 0;       // index into the newest-first filtered view
@@ -47,7 +48,8 @@ struct MapView {
     // S524 r8: WHICH focus place has the keys. D opens the panel on the MAP; Tab moves to the LIST.
     bool     list_focus = false;
     // The selected transmission's fingerprint: its path is drawn whenever the panel is open (on the MAP
-    // focus too), so the old separate "pin" state is gone. 0 = nothing drawn.
+    // focus too), so the old separate "pin" state is gone. 0 = NOTHING SELECTED (S526 rA): no path, and no
+    // selection box on any row either — the panel opens in this state.
     uint32_t sel_fp = 0;
 
     // S525 r4: the manual My position (local only, never sent). Drawn as a 2 px accent ring with a dot when

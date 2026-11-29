@@ -9,6 +9,7 @@
 #include "map_view.h"
 #include "rx_log.h"
 #include "trace_anim.h"
+#include "type_colour.h"   // S526 rA: payload-type colours
 
 namespace {
 
@@ -175,6 +176,7 @@ void testRouteOrderAndSkip() {
 
     om::mc::RxRow row;
     row.kind      = (uint8_t)om::mc::RxKind::Msg;
+    row.type      = om::ui::kTypeGrpTxt;
     row.fp        = 0xABCD1234;
     row.hops      = 3;
     row.hash_size = 1;
@@ -184,13 +186,14 @@ void testRouteOrderAndSkip() {
     snprintf(row.label, sizeof(row.label), "SENDER");
 
     om::ui::TraceRoute r;
-    CHECK(om::ui::traceBuildRoute(s, row, &r));
+    CHECK(om::ui::traceBuildRoute(s, row, &r, false, 0, 0));
     // sender -> A -> B (X skipped), in path order. This is the order the dot must travel.
     CHECK_EQ(r.count, 3);
     CHECK_EQ(r.pts[0].lat_e6, 10000000);
     CHECK_EQ(r.pts[1].lat_e6, 11000000);
     CHECK_EQ(r.pts[2].lat_e6, 12000000);
     CHECK_EQ(r.pts[2].lon_e6, 22000000);
+    CHECK_EQ(r.type, om::ui::kTypeGrpTxt);   // S526 rA: the payload type rides with the route
 
     // Fewer than two points and not direct = no animation.
     om::mc::RxRow lonely;
@@ -200,7 +203,7 @@ void testRouteOrderAndSkip() {
     lonely.hash_size = 1;
     lonely.path[0]   = 0x0C;   // only the unpositioned repeater
     om::ui::TraceRoute none;
-    CHECK(!om::ui::traceBuildRoute(s, lonely, &none));
+    CHECK(!om::ui::traceBuildRoute(s, lonely, &none, false, 0, 0));
 
     // A direct row with its sender position is one point, and it DOES animate (the ring).
     om::mc::RxRow direct;
@@ -209,7 +212,7 @@ void testRouteOrderAndSkip() {
     direct.hops = 0;
     snprintf(direct.label, sizeof(direct.label), "SENDER");
     om::ui::TraceRoute d;
-    CHECK(om::ui::traceBuildRoute(s, direct, &d));
+    CHECK(om::ui::traceBuildRoute(s, direct, &d, false, 0, 0));
     CHECK(d.direct);
     CHECK_EQ(d.count, 1);
 }
@@ -244,28 +247,31 @@ void testAnimation() {
     CHECK_EQ(f[0].dot.x, 0);
     CHECK_EQ(f[0].dotAlpha, 255);
 
-    // Halfway through the single leg (210 ms): x = 50.
-    CHECK_EQ(e.sample(1210, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    // Halfway through the single leg (275 ms of S526's 550 ms hop): x = 50.
+    CHECK_EQ(e.sample(1275, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
     CHECK_EQ(f[0].dot.x, 50);
-    // The tail is the last 35 % of the route: at 35 % both ends coincide; at 50 % it starts at 15 % = x 15.
+    // S526 rA: the trail is the WHOLE travelled part (route start -> dot), so at halfway it starts at x 0.
     CHECK(f[0].tailCount >= 2);
-    CHECK_EQ(f[0].tail[0].x, 15);
+    CHECK_EQ(f[0].tail[0].x, 0);
+    CHECK_EQ(f[0].tail[0].y, 0);
+    CHECK_EQ(f[0].tailAlpha, 255);
 
     // PAN the view by +100 px between two samples at the SAME animation time: the dot must move with the map.
     g_pan_x = 100;
-    CHECK_EQ(e.sample(1210, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK_EQ(e.sample(1275, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
     CHECK_EQ(f[0].dot.x, 150);   // 50 on the route + 100 pan
     g_pan_x = 0;
 
     // Arrival: the dot is at the end, then the 900 ms fade.
-    CHECK_EQ(e.sample(1420, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK_EQ(e.sample(1550, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
     CHECK_EQ(f[0].dot.x, 100);
     CHECK_EQ(f[0].dotAlpha, 255);
-    CHECK_EQ(e.sample(1420 + 450, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK_EQ(e.sample(1550 + 450, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
     CHECK(f[0].dotAlpha < 255 && f[0].dotAlpha > 0);
-    CHECK(f[0].tailAlpha < 230);
+    CHECK(f[0].tailAlpha < 255 && f[0].tailAlpha > 0);
+    CHECK_EQ(f[0].tail[0].x, 0);   // the faded trail is the WHOLE route, from its start
     // 900 ms after arrival the route is retired and costs nothing.
-    CHECK_EQ(e.sample(1420 + 900, projectLatLon, f, om::ui::kTraceInFlightMax), 0);
+    CHECK_EQ(e.sample(1550 + 900, projectLatLon, f, om::ui::kTraceInFlightMax), 0);
     CHECK(!e.busy());
 
     // A projection that fails draws nothing but does not lose the route (it runs out and retires).
@@ -275,7 +281,7 @@ void testAnimation() {
     CHECK(f[0].live);
     CHECK_EQ(f[0].routeCount, 0);
     CHECK(!f[0].hasDot);
-    CHECK_EQ(e2.sample(1000 + 420 + 900, projectFail, f, om::ui::kTraceInFlightMax), 0);
+    CHECK_EQ(e2.sample(1000 + 550 + 900, projectFail, f, om::ui::kTraceInFlightMax), 0);
 }
 
 void testDirectRing() {
@@ -344,7 +350,7 @@ void testRouteEndsAtMe() {
     snprintf(row.label, sizeof(row.label), "SENDER2");
 
     om::ui::TraceRoute r;
-    CHECK(om::ui::traceBuildRoute(s, row, &r));
+    CHECK(om::ui::traceBuildRoute(s, row, &r, false, 0, 0));
     CHECK_EQ(r.count, 3);   // sender + A + B, no me (old behaviour)
 
     // Me at 13,23: appended LAST (the packet arrives at us), and the resolver uses it as the end anchor.
@@ -373,7 +379,78 @@ void testRouteEndsAtMe() {
     CHECK_EQ(r.pts[0].lat_e6, 13000000);
 
     // Direct + unknown sender + NO me: exactly the old ring at the (absent) sender point = nothing to draw.
-    CHECK(!om::ui::traceBuildRoute(s, direct, &r));
+    CHECK(!om::ui::traceBuildRoute(s, direct, &r, false, 0, 0));
+}
+
+// S526 rA item 1: the QUEUE's own path (tracePrepareRoute, what map_page's traceQueueRow calls on BOTH the T
+// replay and the feed) ends at the saved My position and arms "me" from the caller, never from a default.
+void testPrepareRouteEndsAtMe() {
+    om::mc::ContactStore s;
+    uint8_t             ks[32], ka[32];
+    key1(ks, 0x41);
+    key1(ka, 0x4A);
+    addContact(s, ks, (uint8_t)om::mc::NodeType::Chat, "SENDER3", 10000000, 20000000);
+    addContact(s, ka, (uint8_t)om::mc::NodeType::Repeater, "RPTR-A3", 11000000, 21000000);
+
+    om::mc::RxRow row;
+    row.kind      = (uint8_t)om::mc::RxKind::Msg;
+    row.type      = om::ui::kTypeAck;
+    row.fp        = 0x6161;
+    row.hops      = 1;
+    row.hash_size = 1;
+    row.path[0]   = 0x4A;
+    snprintf(row.label, sizeof(row.label), "SENDER3");
+
+    om::ui::TraceRoute r;
+    CHECK(om::ui::tracePrepareRoute(s, row, true, 13000000, 23000000, &r));
+    CHECK_EQ(r.count, 3);                       // sender + hop + ME
+    CHECK_EQ(r.pts[2].lat_e6, 13000000);        // ARMED: last point is me
+    CHECK_EQ(r.pts[2].lon_e6, 23000000);
+    CHECK_EQ(r.type, om::ui::kTypeAck);
+
+    // Without a position the same path stops at the last hop (the old behaviour, explicit now).
+    CHECK(om::ui::tracePrepareRoute(s, row, false, 0, 0, &r));
+    CHECK_EQ(r.count, 2);
+}
+
+// S526 rA item 3: the bold line's second copy/halo is offset ACROSS the line, so every angle is 2 px + halo.
+void testBoldOffset() {
+    int ox = -9, oy = -9;
+    om::ui::traceBoldOffset(0, 0, 100, 0, &ox, &oy);    // flat: offset in y
+    CHECK_EQ(ox, 0);
+    CHECK_EQ(oy, 1);
+    om::ui::traceBoldOffset(0, 0, 0, 100, &ox, &oy);    // vertical: offset in x
+    CHECK_EQ(ox, 1);
+    CHECK_EQ(oy, 0);
+    om::ui::traceBoldOffset(0, 0, 10, 90, &ox, &oy);    // steep: x
+    CHECK_EQ(ox, 1);
+    CHECK_EQ(oy, 0);
+    om::ui::traceBoldOffset(0, 0, 90, 10, &ox, &oy);    // flat-ish: y
+    CHECK_EQ(ox, 0);
+    CHECK_EQ(oy, 1);
+    om::ui::traceBoldOffset(0, 0, 40, 40, &ox, &oy);    // 45 deg: y (|dy| == |dx|)
+    CHECK_EQ(oy, 1);
+    // The dotted route: 3 on / 3 off, and the step count is the segment's major axis (integer only).
+    CHECK(om::ui::traceDashLit(0));
+    CHECK(om::ui::traceDashLit(2));
+    CHECK(!om::ui::traceDashLit(3));
+    CHECK(!om::ui::traceDashLit(5));
+    CHECK(om::ui::traceDashLit(6));
+    CHECK_EQ(om::ui::traceDashSteps(0, 0, 100, 0), 100);
+    CHECK_EQ(om::ui::traceDashSteps(0, 0, 0, 100), 100);
+    CHECK_EQ(om::ui::traceDashSteps(10, 10, 13, 14), 4);
+}
+
+// S526 rA item 5: OM's payload-type table, a few entries and the default, in RGB565.
+void testTypeColours() {
+    CHECK_EQ(om::ui::typeColour(0x00), om::ui::typeRgb565(0xEA, 0xB3, 0x08));   // REQ
+    CHECK_EQ(om::ui::typeColour(0x01), om::ui::typeRgb565(0xF5, 0x9E, 0x0B));   // RESPONSE
+    CHECK_EQ(om::ui::typeColour(0x04), om::ui::typeRgb565(0x3B, 0x82, 0xF6));   // ADVERT
+    CHECK_EQ(om::ui::typeColour(0x09), om::ui::typeRgb565(0xF9, 0x73, 0x16));   // TRACE
+    CHECK_EQ(om::ui::typeColour(0x05), om::ui::typeColour(0x06));              // GRP_TXT == GRP_DATA
+    CHECK_EQ(om::ui::typeColour(0x0A), om::ui::typeColour(0x0B));              // MULTIPART == CONTROL
+    CHECK_EQ(om::ui::typeColour(0xFF), om::ui::typeRgb565(0x94, 0xA3, 0xB8));   // anything else
+    CHECK_EQ(om::ui::typeColour(0x0C), om::ui::typeRgb565(0x94, 0xA3, 0xB8));   // the next unknown byte too
 }
 
 int main() {
@@ -385,6 +462,9 @@ int main() {
     testDirectRing();
     testConcurrencyCap();
     testRouteEndsAtMe();
+    testPrepareRouteEndsAtMe();
+    testBoldOffset();
+    testTypeColours();
     if (g_failures != 0) {
         printf("test_trace_anim: %d checks, %d failures\n", g_checks, g_failures);
         return 1;

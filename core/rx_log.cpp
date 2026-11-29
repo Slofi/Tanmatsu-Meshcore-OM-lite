@@ -196,6 +196,14 @@ int rxLogSelIndexForFp(const uint32_t* fps, int count, uint32_t fp, int prev_ind
     return prev_index;
 }
 
+int rxLogIndexForFp(const uint32_t* fps, int count, uint32_t fp) {
+    if (fps == nullptr || fp == 0) return -1;
+    for (int i = 0; i < count; ++i) {
+        if (fps[i] == fp) return i;
+    }
+    return -1;
+}
+
 void rxTypeTag(uint8_t type, char out[8]) {
     if (out == nullptr) return;
     const char* tag = nullptr;

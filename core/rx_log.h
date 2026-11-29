@@ -101,6 +101,11 @@ int    rxLogViewIndex(const RxLog& l, bool all, size_t n);   // logical index of
 // "a packet arriving must not move the box" rule is a host test.
 int rxLogSelIndexForFp(const uint32_t* fps, int count, uint32_t fp, int prev_index);
 
+// S526 rA: the panel may have NOTHING selected (fp == 0). This answers the one question the resync must ask
+// instead of clamping to a neighbour: WHERE is that transmission now? -1 = it left the ring -> the panel falls to
+// "nothing selected", never to the row that slid into its slot. fp == 0 is always -1.
+int rxLogIndexForFp(const uint32_t* fps, int count, uint32_t fp);
+
 size_t rxLogBytes();
 
 // S524 r7: the HEARD panel's short name for a MeshCore payload type (Packet.h): REQ, RESP, DM, ACK, ADV, MSG,

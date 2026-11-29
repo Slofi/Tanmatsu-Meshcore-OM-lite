@@ -111,6 +111,7 @@ bool traceBuildRoute(const mc::ContactStore& store, const mc::RxRow& row, TraceR
     out->count  = 0;
     out->hops   = row.hops;
     out->kind   = row.kind;
+    out->type   = row.type;
     out->fp     = row.fp;
     out->direct = row.hops == 0;
 
@@ -150,6 +151,13 @@ bool traceBuildRoute(const mc::ContactStore& store, const mc::RxRow& row, TraceR
     // still animates: the expanding ring. With me set and no sender, that one point IS me.
     if (out->count < 2 && !(out->direct && out->count == 1)) return false;
     return true;
+}
+
+// S526 rA: the queue path. NOTHING here may substitute a default for ME: the caller passes what it read from the
+// saved position, and the route either ends there or (with have_me false) at the last positioned hop.
+bool tracePrepareRoute(const mc::ContactStore& store, const mc::RxRow& row, bool have_me, int32_t me_lat_e6,
+                       int32_t me_lon_e6, TraceRoute* out) {
+    return traceBuildRoute(store, row, out, have_me, me_lat_e6, me_lon_e6);
 }
 
 void TraceEngine::reset() {
@@ -234,6 +242,7 @@ int TraceEngine::sample(uint32_t now_ms, TraceProject project, TraceAnimFrame* o
         TraceAnimFrame f;
         f.fp   = r.fp;
         f.kind = r.kind;
+        f.type = r.type;
 
         // Project the GEO route through THIS frame's view: the pan/zoom fix. A point that cannot be placed makes
         // this frame draw nothing, but the clock keeps running (the route is not lost).
@@ -283,12 +292,12 @@ int TraceEngine::sample(uint32_t now_ms, TraceProject project, TraceAnimFrame* o
         f.routeCount = r.count;
         for (int k = 0; k < r.count; ++k) f.route[k] = px[k];
 
-        const double tail = (double)kTraceTailPct / 100.0;
+        // S526 rA: the trail is the WHOLE travelled part, route start -> dot (the user's "leaving a bit thicker
+        // line behind it"). The pre-S526 35 % tail is no longer used: `from` is 0.0, one slice per frame.
         if (elapsed <= dur) {
             const double head = (double)elapsed / (double)dur;
-            const double from = head > tail ? head - tail : 0.0;
-            f.tailCount  = slice(g, px, from, head, f.tail, (int)(sizeof(f.tail) / sizeof(f.tail[0])));
-            f.tailAlpha  = 230;
+            f.tailCount  = slice(g, px, 0.0, head, f.tail, (int)(sizeof(f.tail) / sizeof(f.tail[0])));
+            f.tailAlpha  = 255;
             f.hasDot     = pointAt(g, px, head, &f.dot);
             f.dotAlpha   = 255;
             f.live       = true;
@@ -302,8 +311,8 @@ int TraceEngine::sample(uint32_t now_ms, TraceProject project, TraceAnimFrame* o
             continue;
         }
         const double fade = (double)into / (double)kTraceFadeMs;
-        f.tailCount  = slice(g, px, 1.0 - tail, 1.0, f.tail, (int)(sizeof(f.tail) / sizeof(f.tail[0])));
-        f.tailAlpha  = (uint8_t)lround((1.0 - fade) * 230.0);
+        f.tailCount  = slice(g, px, 0.0, 1.0, f.tail, (int)(sizeof(f.tail) / sizeof(f.tail[0])));
+        f.tailAlpha  = (uint8_t)lround((1.0 - fade) * 255.0);
         f.hasDot     = pointAt(g, px, 1.0, &f.dot);
         f.dotAlpha   = (uint8_t)lround((1.0 - fade) * 255.0);
         f.live       = true;

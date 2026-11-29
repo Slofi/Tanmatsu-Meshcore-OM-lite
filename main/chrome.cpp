@@ -523,11 +523,14 @@ int drawPageHead(Screen& s, const char* title, const char* right_text) {
     return head_top + kTmHeadH;
 }
 
-void drawKeyCap(Screen& s, int x, int y, int w, int h, const char* text, uint16_t ink) {
+void drawKeyCap(Screen& s, int x, int y, int w, int h, const char* text, uint16_t ink, bool on) {
     // The hint bar's own cap: the fill and the outline are the SAME two colours the bar has always used
     // (S513), so a chip in the bar and the composer's Enter cap cannot drift apart.
+    // S526 rA: an ON option keeps the plate and takes kAcc for both its ink and its outline — the gold already
+    // means "this is the live choice" (the focus ring, the Launcher's active page key).
     s.fillRect(x, y, w, h, rgb565(0x232220));
-    s.frame(x, y, w, h, 1, rgb565(0x3a3936));
+    s.frame(x, y, w, h, 1, on ? (uint16_t)kAcc : (uint16_t)rgb565(0x3a3936));
+    if (on) ink = kAcc;
     // S516 (Claude; Filip: "Node page has < > in the tips bar, and Chat has l/r there.. change both to arrows
     // pls.."): the hint font has no arrow glyphs (U+2190/2192 are not in sans_hint11), so a Left/Right chip
     // ("l/r" or "<>", every page that uses one) is drawn as two filled triangles, the way the Enter cap draws
@@ -623,7 +626,9 @@ void drawHintBar(Screen& s, tm::Page active, const HintItem* hints, int hint_cou
     }
 
     int hx = kTmPad;
-    for (int i = 0; i < hint_count && hints && i < 6; i++) {
+    // S526 rA: the Map now carries up to 7 chips with the panel open, all of which fit 800 px (measured on
+    // sans_hint11: see the S526 notes). The 6 cap was the Launcher-era limit and would silently drop the last one.
+    for (int i = 0; i < hint_count && hints && i < 8; i++) {
         if (hints[i].key == nullptr || hints[i].key[0] == '\0') continue;
         // S515/EST-467: the cap grows with its key text, because "Enter" is five glyphs and a 30 px cap
         // clipped it. A short key still gets the old 30 px, so no bar quietly changes width for nothing.
@@ -636,9 +641,9 @@ void drawHintBar(Screen& s, tm::Page active, const HintItem* hints, int hint_cou
         // and the six page keys must all stay readable on the right.
         const int item_w = kw + 4 + 8 + lw + 10;
         if (hx + item_w > right_start - 8) break;   // no room: stop rather than overlap the page keys
-        drawKeyCap(s, hx, cy - 9, kw, 18, hints[i].key, kDim);
+        drawKeyCap(s, hx, cy - 9, kw, 18, hints[i].key, hints[i].on ? (uint16_t)kAcc : kDim, hints[i].on);
         hx += kw + 4;
-        drawText(s, Face::Hint, hx, bl, hints[i].label, kDimmer);
+        drawText(s, Face::Hint, hx, bl, hints[i].label, hints[i].on ? (uint16_t)kAcc : kDimmer);
         hx += 8 + lw + 10;
     }
 

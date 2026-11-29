@@ -3185,10 +3185,20 @@ extern "C" void app_main(void) {
             const om::mc::RxRow* r    = om::mc::rxLogAt(om::mc::rxLog(), (size_t)live);
             map_panel_view_fp[i]      = (r != nullptr) ? r->fp : 0;
         }
-        map_panel_sel = om::mc::rxLogSelIndexForFp(map_panel_view_fp, n, map_panel_fp, map_panel_sel);
-        if (n > 0) {
-            map_panel_fp = map_panel_view_fp[map_panel_sel];   // own the row at this slot (nearest when one left)
-        } else {
+        // S526 rA: NOTHING SELECTED IS A REAL STATE (fp == 0). The old resync owned "the row at this slot" on
+        // every draw, so D's reset lasted one frame and row 0's path appeared at once. Now:
+        //   · fp == 0 stays 0 (the panel opens in this state, and D's close clears it);
+        //   · fp != 0 is re-found by fingerprint; if that packet LEFT the ring the panel falls to nothing
+        //     selected — never to the row that slid into its slot (the old nearest-index clamp).
+        if (map_panel_fp != 0) {
+            const int at = om::mc::rxLogIndexForFp(map_panel_view_fp, n, map_panel_fp);
+            if (at < 0) {
+                map_panel_fp = 0;
+            } else {
+                map_panel_sel = at;
+            }
+        }
+        if (n == 0) {
             map_panel_fp     = 0;
             map_panel_sel    = 0;
             map_panel_scroll = 0;
@@ -3253,6 +3263,7 @@ extern "C" void app_main(void) {
         mv.show_my_centre = map_my_centre_until_ms != 0 &&
                             (int32_t)(mynow - map_my_centre_until_ms) < 0;
         mv.traces        = map_traces;
+        mv.show_names    = om::maplink::namesShown();   // S526 rA: cached in map_link, no flash read on a draw
         mv.screen_on     = !g_screen_power.off;   // S525: a dark panel samples no trace frames
         mv.show_all      = map_show_all;
         mv.panel_sel     = map_panel_sel;
@@ -4925,11 +4936,27 @@ extern "C" void app_main(void) {
                     }
                 } else if (page_now == tm::Page::Map) {
                     // S524 r5: the map is 600 px while the HEARD panel is open; mapDrawW() is the ONE helper that
-                    // says so, shared with the page's own compose. Pan by a quarter tile, zoom keeps the centre.
-                    const int  step  = om::map::kTilePx / 4;
+                    // says so, shared with the page's own compose. Pan steps: plain = a quarter tile (64 px),
+                    // Shift = x4, Ctrl = /8 (core/map_focus.h's mapPanStepPx, host-tested).
+                    static_assert((int)(om::map::kTilePx / 4) == om::ui::kMapPanPxNormal,
+                                  "the plain pan step must stay kTilePx/4");
+                    static_assert((int)om::map::kTilePx == om::ui::kMapPanPxShift, "Shift pans one tile");
                     const int  map_w = om::ui::mapDrawW(map_panel_open);
                     const bool is_ch = (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD);
                     const char ch    = is_ch ? (char)ev.args_keyboard.ascii : '\0';
+                    // S526 rA: the BSP carries modifiers on BOTH event kinds (bsp/input.h:212-238). Grey-arrow
+                    // NAVIGATION events get the modifier state held at that moment, so Shift/Ctrl + an arrow
+                    // arrives here; the keyboard copy does too (a letter's own event). Only the Map uses it.
+                    const uint32_t mods = (ev.type == INPUT_EVENT_TYPE_NAVIGATION)
+                                              ? ev.args_navigation.modifiers
+                                              : ((ev.type == INPUT_EVENT_TYPE_KEYBOARD)
+                                                     ? ev.args_keyboard.modifiers
+                                                     : 0u);
+                    const bool mod_shift = (mods & BSP_INPUT_MODIFIER_SHIFT) != 0;
+                    const bool mod_ctrl  = (mods & BSP_INPUT_MODIFIER_CTRL) != 0;
+                    // Once per boot, at info, on the FIRST modified PAN (set in the Pan case below): proof for
+                    // the console that the modifier really arrived with an arrow, and no line per key press.
+                    static bool s_shift_logged = false, s_ctrl_logged = false;
                     auto mapZoom = [&](int want) {
                         map_z = om::map::zoomTo(map_z, want, &map_wx, &map_wy, map_w, om::ui::kMapAreaH);
                         map_highlight    = false;
@@ -4940,9 +4967,11 @@ extern "C" void app_main(void) {
                     // the store lock at the moment a sheet is opened; the fingerprint names the transmission.
                     auto mapOpenMenu = [&]() {
                         om::mc::StoreLock l;
-                        const int live = om::mc::rxLogViewIndex(om::mc::rxLog(), map_show_all,
-                                                                (size_t)map_panel_sel);
-                        const om::mc::RxRow* r = om::mc::rxLogAt(om::mc::rxLog(), (size_t)live);
+                        // S526 rA: the selection is a fingerprint, not a slot; find it directly so a packet
+                        // that arrived between two resyncs cannot open the menu on a neighbour.
+                        size_t live = 0;
+                        if (map_panel_fp == 0 || !om::mc::rxLogFind(om::mc::rxLog(), map_panel_fp, &live)) return;
+                        const om::mc::RxRow* r = om::mc::rxLogAt(om::mc::rxLog(), live);
                         if (r == nullptr || r->fp == 0) return;
                         map_menu_fp     = r->fp;
                         map_menu_sender = -1;
@@ -5103,7 +5132,8 @@ extern "C" void app_main(void) {
                     } else {
                         using om::ui::MapAction;
                         const MapAction act = om::ui::mapKeyAction(
-                            map_panel_open, map_panel_list ? om::ui::MapFocus::List : om::ui::MapFocus::Map, k, ch);
+                            map_panel_open, map_panel_list ? om::ui::MapFocus::List : om::ui::MapFocus::Map,
+                            map_panel_fp != 0, k, ch);
                         switch (act) {
                             case MapAction::OpenPanel:
                                 // S525: the canvas narrows 800 -> 600; shift the top-left so the visible CENTRE
@@ -5137,11 +5167,31 @@ extern "C" void app_main(void) {
                             case MapAction::LeavePage:
                                 handled = false;   // the core's Esc route leaves the page
                                 break;
-                            case MapAction::FocusList: {
+                            case MapAction::FocusList:
+                                // S526 rA: Tab does NOT select a row. The panel opens with nothing selected
+                                // and only Up/Down pick the newest one.
                                 map_panel_list = true;
-                                const int count = mapPanelResync();
-                                if (count > 0 && map_panel_fp == 0)
-                                    map_panel_fp = map_panel_view_fp[map_panel_sel];
+                                (void)mapPanelResync();
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            case MapAction::ClearSelection:
+                                // S526 rA: Esc with a row selected. The path goes, the panel STAYS open, and
+                                // the focus returns to the MAP (so the next Esc closes the panel).
+                                map_panel_fp   = 0;
+                                map_panel_list = false;
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            case MapAction::ToggleNames: {
+                                // S526 rA: 'l' toggles the node / repeater labels (markers stay), remembered in
+                                // NVS "mcset" like the other map settings.
+                                const bool on = !om::maplink::namesShown();
+                                if (om::maplink::setNamesShown(on)) {
+                                    om::ui::noticeSet(on ? "Names on" : "Names off", 1500);
+                                } else {
+                                    om::ui::noticeSet("Names not saved", 2000);
+                                }
                                 handled = true;
                                 dirty   = true;
                                 break;
@@ -5154,7 +5204,11 @@ extern "C" void app_main(void) {
                             case MapAction::SelUp:
                             case MapAction::SelDown: {
                                 const int count = mapPanelResync();
-                                if (count > 0) {
+                                if (count > 0 && map_panel_fp == 0) {
+                                    // S526 rA: with NOTHING selected, either arrow selects the NEWEST row.
+                                    map_panel_sel = 0;
+                                    map_panel_fp  = map_panel_view_fp[0];
+                                } else if (count > 0) {
                                     map_panel_sel += (act == MapAction::SelDown) ? 1 : -1;
                                     if (map_panel_sel < 0) map_panel_sel = 0;
                                     if (map_panel_sel >= count) map_panel_sel = count - 1;
@@ -5176,10 +5230,23 @@ extern "C" void app_main(void) {
                             case MapAction::PanDown:
                             case MapAction::PanLeft:
                             case MapAction::PanRight: {
-                                const int dx = (act == MapAction::PanLeft) ? -step
-                                               : (act == MapAction::PanRight) ? step : 0;
-                                const int dy = (act == MapAction::PanUp) ? -step
-                                               : (act == MapAction::PanDown) ? step : 0;
+                                // S526 rA: Shift = 256 px (x4), Ctrl = 8 px (/8), plain = 64 px, decided by the
+                                // pure mapPanStepPx (host-tested). Modifiers are read per event, above.
+                                if (mod_shift && !s_shift_logged) {
+                                    s_shift_logged = true;
+                                    ESP_LOGI(TAG, "map pan: shift x4 seen");
+                                    om::ui::noticeSet("Shift pan x4", 1500);
+                                }
+                                if (mod_ctrl && !s_ctrl_logged) {
+                                    s_ctrl_logged = true;
+                                    ESP_LOGI(TAG, "map pan: ctrl /8 seen");
+                                    om::ui::noticeSet("Ctrl pan /8", 1500);
+                                }
+                                const int pstep = om::ui::mapPanStepPx(mod_shift, mod_ctrl);
+                                const int dx = (act == MapAction::PanLeft) ? -pstep
+                                               : (act == MapAction::PanRight) ? pstep : 0;
+                                const int dy = (act == MapAction::PanUp) ? -pstep
+                                               : (act == MapAction::PanDown) ? pstep : 0;
                                 om::map::panBy(map_z, &map_wx, &map_wy, dx, dy, map_w, om::ui::kMapAreaH);
                                 map_highlight    = false;
                                 map_view_changed = true;

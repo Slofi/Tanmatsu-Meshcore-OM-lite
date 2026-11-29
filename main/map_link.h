@@ -72,6 +72,11 @@ bool saveLastView(const om::map::SavedView& view);
 // S525 r4: the manual MY POSITION, in the same NVS "mcset" namespace (mylat/mylon/myset). Absent = not set.
 // Never sent on the air: this board has no GPS and an advert carrying a hand-typed position would be a claim
 // the user did not make. Cached like the rows above, so a draw opens no flash.
+// S526 rA: 'l' — the node / repeater NAME labels on the map. ON by default, remembered in NVS "mcset" under
+// "mapnames" (the same namespace as mylat/lastw), so it survives a restart. Cached like the rows above.
+bool namesShown();
+bool setNamesShown(bool on);
+
 bool loadMyPosition(om::map::MyPosition* out);
 bool saveMyPosition(const om::map::MyPosition& p);   // refused (and the old value kept) when not drawable
 bool clearMyPosition();

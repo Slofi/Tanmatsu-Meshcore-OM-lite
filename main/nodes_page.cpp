@@ -323,16 +323,27 @@ void drawNodes(Screen& s, const NodesView& v) {
     // S516/EST-480: the two shortcut hints are BACK ("a advert" -> "a adv").
     // S516/EST-482: the six PAGE KEYS no longer appear on this page, so the compact path is gone; the six
     // chips end at x=501 (measured on sans_hint11.bin), leaving 281 px to the right edge. Nothing is dropped.
+    // S526 rA: 'f fav' is an ON chip while the FOCUSED node is a favourite (the toggle's own state, read from
+    // the contact the box is on). The six chips are unchanged otherwise.
+    bool fav_on = false;
+    if (v.store != nullptr && v.order != nullptr && v.focused >= 0 && v.focused < v.order_count) {
+        const int ci = v.order[v.focused];
+        if (ci >= 0 && (size_t)ci < v.store->count) fav_on = v.store->c[ci].favourite;
+    }
     static const HintItem hints_list[] = {{"<>", "view"}, {"Enter", "menu"}, {"/", "search"},
-                                          {"esc", "back"}, {"f", "fav"}, {"a", "adv"}};
+                                          {"esc", "back"}, {"f", "fav", false}, {"a", "adv"}};
     static const HintItem hints_search[] = {{"type", "search"}, {"dn", "list"}, {"esc", "clear/back"}};
     static const HintItem hints_menu[]   = {{"up/dn", "move"}, {"Enter", "choose"}, {"esc", "close"}};
     if (v.menu_open)
         drawHintBar(s, tm::Page::Nodes, hints_menu, 3);
     else if (v.search_focused)
         drawHintBar(s, tm::Page::Nodes, hints_search, 3);
-    else
-        drawHintBar(s, tm::Page::Nodes, hints_list, 6);
+    else {
+        HintItem bar[6];
+        for (int i = 0; i < 6; ++i) bar[i] = hints_list[i];
+        bar[4].on = fav_on;
+        drawHintBar(s, tm::Page::Nodes, bar, 6);
+    }
 }
 
 void drawNodeMenu(Screen& s, const mc::Contact& c, int focus, uint32_t now, bool ping_pending,

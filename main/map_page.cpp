@@ -19,6 +19,7 @@
 #include "rx_path.h"      // S524 r5: hash -> positioned hop (whole-route rule)
 #include "time_source.h"  // hhmmOf: the panel row's HH:MM
 #include "trace_anim.h"   // S525 r3: the live animated traces (pure, host-tested)
+#include "type_colour.h"  // S526 rA: the Map's colours by MeshCore payload type (OM's table)
 #include "tm_theme.h"
 #include "../../firmware/src/ui/theme.h"
 
@@ -128,7 +129,7 @@ int measureLabel(void* ctx, const char* utf8) {
 
 // Every positioned node in the view gets a marker, then the names that fit. `drawW` is the map's width with the
 // panel respected, so a marker can never be drawn under the panel.
-void drawMapNodes(Screen& s, const MapView& v, int drawW) {
+void drawMapNodes(Screen& s, const MapView& v, int drawW, bool names) {
     if (v.store == nullptr || v.store->c == nullptr) return;
 
     const int64_t t0 = esp_timer_get_time();
@@ -152,7 +153,7 @@ void drawMapNodes(Screen& s, const MapView& v, int drawW) {
             s.ring(px, py, kHighlightRingR, kHighlightRingW, kAcc);
     }
 
-    if (v.z >= om::map::kLabelMinZoom) {
+    if (names && v.z >= om::map::kLabelMinZoom) {
         const int nc = om::map::collectLabelCandidates(*v.store, v.z, v.wx, v.wy, drawW, kMapAreaH, g_label_cand,
                                                        kLabelCap);
         labels = om::map::placeLabels(*v.store, g_label_cand, nc, drawW, kMapAreaH, &measureLabel,
@@ -182,15 +183,6 @@ void drawMapNodes(Screen& s, const MapView& v, int drawW) {
 }
 
 // ------------------------------------------------------------------ S524 r5: the traces, the pinned path, the panel
-uint16_t kindColour(uint8_t kind) {
-    switch (kind) {
-        case (uint8_t)mc::RxKind::Msg: return rgb565(0xb48cff);      // a channel text: violet
-        case (uint8_t)mc::RxKind::Dm: return rgb565(0xb48cff);       // a DM: the same violet
-        case (uint8_t)mc::RxKind::Advert: return kClient;            // an advert: blue
-        default: return kDimmer;                                     // everything else: grey
-    }
-}
-
 // The raw projection: unlike projectForView it does NOT cull, because a path segment has to be clipped at the
 // map edge, not dropped when one end is off-screen.
 bool projectRaw(const MapView& v, int32_t lat_e6, int32_t lon_e6, int* x, int* y) {
@@ -209,14 +201,18 @@ bool projectRaw(const MapView& v, int32_t lat_e6, int32_t lon_e6, int* x, int* y
 
 void drawSeg(Screen& s, int drawW, int x0, int y0, int x1, int y1, uint16_t col, bool bold) {
     if (bold) {
-        // A 1 px halo above and below, then two colour rows: a pinned path reads over a bright road and a dark
-        // forest alike without a blending pass.
-        s.line(x0, y0 - 1, x1, y1 - 1, (uint16_t)kMapVoid, kMapAreaX, kMapAreaY, kMapAreaX + drawW,
+        // S526 rA: the second copy (and its halo) is offset ACROSS the line's major axis, not always in y. The
+        // old y-only offset made a steep bold line ~1 px wide and a flat one 2 px + a one-sided halo; this makes
+        // every angle the same 2 px + halo. traceBoldOffset is the pure, host-tested rule.
+        int ox = 0, oy = 1;
+        traceBoldOffset(x0, y0, x1, y1, &ox, &oy);
+        s.line(x0 - ox, y0 - oy, x1 - ox, y1 - oy, (uint16_t)kMapVoid, kMapAreaX, kMapAreaY, kMapAreaX + drawW,
                kMapAreaY + kMapAreaH);
-        s.line(x0, y0 + 1, x1, y1 + 1, (uint16_t)kMapVoid, kMapAreaX, kMapAreaY, kMapAreaX + drawW,
+        s.line(x0 + ox, y0 + oy, x1 + ox, y1 + oy, (uint16_t)kMapVoid, kMapAreaX, kMapAreaY, kMapAreaX + drawW,
                kMapAreaY + kMapAreaH);
         s.line(x0, y0, x1, y1, col, kMapAreaX, kMapAreaY, kMapAreaX + drawW, kMapAreaY + kMapAreaH);
-        s.line(x0, y0 + 1, x1, y1 + 1, col, kMapAreaX, kMapAreaY, kMapAreaX + drawW, kMapAreaY + kMapAreaH);
+        s.line(x0 + ox, y0 + oy, x1 + ox, y1 + oy, col, kMapAreaX, kMapAreaY, kMapAreaX + drawW,
+               kMapAreaY + kMapAreaH);
     } else {
         s.line(x0, y0, x1, y1, col, kMapAreaX, kMapAreaY, kMapAreaX + drawW, kMapAreaY + kMapAreaH);
     }
@@ -380,7 +376,12 @@ void traceMarkViewSeen(bool /*show_all*/) {
 // named once at debug level and never animated: no guessed hop, no invented endpoint.
 bool traceQueueRow(const mc::RxRow& r, uint32_t start_ms) {
     TraceRoute route;
-    if (!traceBuildRoute(mc::contacts(), r, &route)) {
+    // S526 rA: the saved My position goes on BOTH live paths (the T replay and the feed). loadMyPosition is
+    // cached in map_link (no flash read here), exactly as main.cpp:3247 reads it for the draw. The build has no
+    // default arguments any more, so this cannot silently fall back to "no me".
+    om::map::MyPosition mp;
+    om::maplink::loadMyPosition(&mp);
+    if (!tracePrepareRoute(mc::contacts(), r, mp.set, mp.lat_e6, mp.lon_e6, &route)) {
         ESP_LOGD("tm/map", "trace: %08lx has fewer than 2 positioned points, not animated", (unsigned long)r.fp);
         return false;
     }
@@ -441,23 +442,55 @@ long mapTraceLastComposeMs() { return g_trace_compose_ms; }
 namespace {
 
 // The animated route lines and tails, drawn AFTER the tiles and BEFORE the node markers.
+// S526 rA: ONE dotted segment, integer stepping along the major axis, 3 px on / 3 px off. `phase` is carried
+// across the whole route, so the pattern runs continuously through every corner. No float, no per-pixel length,
+// no blending: a lit step is one framebuffer write.
+void drawDottedSeg(Screen& s, int x0, int y0, int x1, int y1, uint16_t col, int* phase, int drawW) {
+    const int n = traceDashSteps(x0, y0, x1, y1);
+    if (n <= 0) {
+        if (traceDashLit(*phase) && x0 >= kMapAreaX && x0 < kMapAreaX + drawW && y0 >= kMapAreaY &&
+            y0 < kMapAreaY + kMapAreaH)
+            s.px(x0, y0, col);
+        if (phase != nullptr) ++(*phase);
+        return;
+    }
+    const int dx = x1 - x0, dy = y1 - y0;
+    for (int i = 0; i <= n; ++i) {
+        if (traceDashLit(*phase)) {
+            const int x = x0 + (dx * i) / n;
+            const int y = y0 + (dy * i) / n;
+            if (x >= kMapAreaX && x < kMapAreaX + drawW && y >= kMapAreaY && y < kMapAreaY + kMapAreaH)
+                s.px(x, y, col);
+        }
+        ++(*phase);
+    }
+}
+
 void drawTraceUnder(Screen& s, int drawW) {
     for (int i = 0; i < g_trace_frame_count; ++i) {
         const TraceAnimFrame& f = g_trace_frames[i];
         if (!f.live || f.direct || f.routeCount < 2) continue;
-        const uint16_t col = kindColour(f.kind);
-        const int x0 = kMapAreaX, y0 = kMapAreaY, x1 = kMapAreaX + drawW, y1 = kMapAreaY + kMapAreaH;
-        // The route: a faint 1 px context line, so the dot and tail read against it.
+        const uint16_t col = typeColour(f.type);
+        // The not-yet-travelled route stays visible the whole time as a thin DOTTED 1 px line in the packet's
+        // colour, faded like v95's context line (110/255). After arrival the dotted line fades WITH the solid
+        // trail (both read f.tailAlpha), so the route does not vanish twice.
+        const uint8_t roa = f.tailAlpha > 0 ? (uint8_t)((110u * (unsigned)f.tailAlpha) / 255u) : 110u;
+        const uint16_t rc = fade565(col, roa);
+        int            phase = 0;
         for (int k = 0; k + 1 < f.routeCount; ++k) {
-            s.line(f.route[k].x, f.route[k].y, f.route[k + 1].x, f.route[k + 1].y,
-                   fade565(col, 110), x0, y0, x1, y1);
+            drawDottedSeg(s, f.route[k].x, f.route[k].y, f.route[k + 1].x, f.route[k + 1].y, rc, &phase, drawW);
         }
-        // The tail: 2 px, behind the dot (OM/L2).
+        // The travelled part: a SOLID 2 px line from the route's start to the dot (S526 rA: the whole travelled
+        // polyline, not a 35 % tail), bold by the same across-major-axis rule as drawSeg.
         if (f.tailCount >= 2 && f.tailAlpha > 0) {
             const uint16_t tc = fade565(col, f.tailAlpha);
             for (int k = 0; k + 1 < f.tailCount; ++k) {
-                s.line(f.tail[k].x, f.tail[k].y, f.tail[k + 1].x, f.tail[k + 1].y, tc, x0, y0, x1, y1);
-                s.line(f.tail[k].x, f.tail[k].y + 1, f.tail[k + 1].x, f.tail[k + 1].y + 1, tc, x0, y0, x1, y1);
+                int ox = 0, oy = 1;
+                traceBoldOffset(f.tail[k].x, f.tail[k].y, f.tail[k + 1].x, f.tail[k + 1].y, &ox, &oy);
+                s.line(f.tail[k].x, f.tail[k].y, f.tail[k + 1].x, f.tail[k + 1].y, tc, kMapAreaX, kMapAreaY,
+                       kMapAreaX + drawW, kMapAreaY + kMapAreaH);
+                s.line(f.tail[k].x + ox, f.tail[k].y + oy, f.tail[k + 1].x + ox, f.tail[k + 1].y + oy, tc,
+                       kMapAreaX, kMapAreaY, kMapAreaX + drawW, kMapAreaY + kMapAreaH);
             }
         }
     }
@@ -468,7 +501,7 @@ void drawTraceAbove(Screen& s) {
     for (int i = 0; i < g_trace_frame_count; ++i) {
         const TraceAnimFrame& f = g_trace_frames[i];
         if (!f.live) continue;
-        const uint16_t col = kindColour(f.kind);
+        const uint16_t col = typeColour(f.type);
         if (f.direct) {
             if (f.ringR > 0) s.ring(f.ring.x, f.ring.y, f.ringR, 2, fade565(col, f.ringAlpha));
         } else if (f.hasDot) {
@@ -521,7 +554,8 @@ void drawPanel(Screen& s, const MapView& v, int drawW) {
         if (r == nullptr) continue;
 
         const int ry = kMapAreaY + kHeardHeaderH + row * kHeardRowH;
-        if (n == sel) {
+        // S526 rA: NOTHING SELECTED draws NO box on any row (D opens the panel in that state).
+        if (v.sel_fp != 0 && n == sel) {
             s.fillRect(x0 + 2, ry, kMapPanelW - 4, kHeardRowH - 2, (uint16_t)kSelBg);
             // S524 r8: the gold ring means "the LIST has the keys". With the MAP focused the selected row keeps
             // only the plain highlight, so nothing gold suggests Up/Down would pick a transmission.
@@ -542,14 +576,14 @@ void drawPanel(Screen& s, const MapView& v, int drawW) {
         mc::rxTypeTag(r->type, tag);
         const int tag_x = x0 + 7 + time_w + 4;
         const int tag_w = (hf != nullptr && hf->ready()) ? hf->textWidth(tag) : 14;
-        drawText(s, Face::Hint, tag_x, bl, tag, kindColour(r->kind));
+        drawText(s, Face::Hint, tag_x, bl, tag, typeColour(r->type));
 
         // Right column, drawn right to left: ! then +n then the hop badge. This keeps the label's width honest.
         int cursor = x0 + kMapPanelW - 6;
 
         mc::RxPathResult p;
         const bool resolved = (r->hops > 0 && v.store != nullptr &&
-                               mc::resolveRxPath(*v.store, r->path, r->hops, r->hash_size, &p));
+                               mc::resolveRxPath(*v.store, r->path, r->hops, r->hash_size, &p, v.my_set, v.my_lat_e6, v.my_lon_e6));
         const bool partial = (r->hops > 0) && (!resolved || p.partial);
         if (partial) {
             const int w = 6;
@@ -577,13 +611,13 @@ void drawPanel(Screen& s, const MapView& v, int drawW) {
         }
         const Font* bf = fontFor(Face::Hint);
         const int   bw = (bf != nullptr && bf->ready()) ? bf->textWidth(badge) : 24;
-        drawText(s, Face::Hint, cursor - bw, bl, badge, kindColour(r->kind));
+        drawText(s, Face::Hint, cursor - bw, bl, badge, typeColour(r->type));
         cursor -= bw + 4;
 
         const int label_x = tag_x + tag_w + 4;
         const int label_w = cursor - label_x;
         if (r->label[0] != '\0' && label_w > 4)
-            drawTextClipped(s, Face::Hint, label_x, bl, label_w, r->label, kindColour(r->kind));
+            drawTextClipped(s, Face::Hint, label_x, bl, label_w, r->label, typeColour(r->type));
     }
 }
 
@@ -690,14 +724,15 @@ void drawMap(Screen& s, const MapView& v) {
                     const mc::RxRow* r = mc::rxLogAt(*v.rx, live);
                     if (r != nullptr) {
                         mc::RxPathResult p;
-                        if (mc::resolveRxPath(*v.store, r->path, r->hops, r->hash_size, &p)) {
+                        if (mc::resolveRxPath(*v.store, r->path, r->hops, r->hash_size, &p, v.my_set, v.my_lat_e6, v.my_lon_e6)) {
                             const int sender = mc::rxPathSenderNode(*v.store, r->label);
-                            (void)drawPath(s, v, p, sender, drawW, true, true, true, kindColour(r->kind));
+                            (void)drawPath(s, v, p, sender, drawW, true, true, v.show_names,
+                                           typeColour(r->type));
                         }
                     }
                 }
             }
-            drawMapNodes(s, v, drawW);
+            drawMapNodes(s, v, drawW, v.show_names);
             // S525 r4: ME, above the node markers and every label, below the trace dots. A distinct 2 px accent
             // ring with a small centre dot, so it is never mistaken for a node's own disc.
             if (v.my_set) {
@@ -768,15 +803,38 @@ void drawMap(Screen& s, const MapView& v) {
         static const HintItem hints[] = {{"up/dn", "move"}, {"Enter", "choose"}, {"esc", "back"}};
         drawHintBar(s, tm::Page::Map, hints, 3);
     } else if (v.panel_open && v.list_focus) {
-        static const HintItem hints[] = {{"up/dn", "pick"}, {"Enter", "menu"}, {"tab", "map"}, {"esc", "map"}};
-        drawHintBar(s, tm::Page::Map, hints, 4);
+        // S526 rA: Esc's label says which of its two jobs it will do here (clear a selection / close), and
+        // t/l are ON chips. Enter only exists while something is selected; the chip stays so the bar keeps its
+        // width and the row a user has just selected shows the same keys as before.
+        static const HintItem hints[] = {{"up/dn", "pick"}, {"Enter", "menu"}, {"tab", "map"}, {"esc", "close"},
+                                         {"t", "traces", false}, {"l", "names", false}};
+        HintItem bar[6];
+        for (int i = 0; i < 6; ++i) bar[i] = hints[i];
+        if (v.sel_fp != 0) bar[3].label = "clear";
+        bar[4].on = v.traces;
+        bar[5].on = v.show_names;
+        drawHintBar(s, tm::Page::Map, bar, 6);
     } else if (v.panel_open) {
-        static const HintItem hints[] = {{"dpad", "pan"}, {"+/-", "zoom"}, {"tab", "list"},
-                                         {"t", "traces"},  {"a", "all"},   {"d", "close"}};
-        drawHintBar(s, tm::Page::Map, hints, 6);
+        // 8 chips: the 6 that exist today, plus 'l names' and the Esc level ('close' / 'clear'). Measured on
+        // sans_hint11: they end at x = 653, so 121 px stay clear of the right edge (the bar is 800 wide).
+        static const HintItem hints[] = {{"dpad", "pan"},  {"+/-", "zoom"},  {"tab", "list"}, {"t", "traces", false},
+                                         {"a", "all", false}, {"l", "names", false}, {"d", "close"},
+                                         {"esc", "close"}};
+        HintItem bar[8];
+        for (int i = 0; i < 8; ++i) bar[i] = hints[i];
+        bar[3].on = v.traces;
+        bar[4].on = v.show_all;
+        bar[5].on = v.show_names;
+        if (v.sel_fp != 0) bar[7].label = "clear";
+        drawHintBar(s, tm::Page::Map, bar, 8);
     } else {
-        static const HintItem hints[] = {{"dpad", "pan"}, {"+/-", "zoom"}, {"t", "traces"}, {"d", "heard"}};
-        drawHintBar(s, tm::Page::Map, hints, 4);
+        static const HintItem hints[] = {{"dpad", "pan"}, {"+/-", "zoom"}, {"t", "traces", false},
+                                         {"l", "names", false}, {"d", "heard"}};
+        HintItem on[5];
+        for (int i = 0; i < 5; ++i) on[i] = hints[i];
+        on[2].on = v.traces;
+        on[3].on = v.show_names;
+        drawHintBar(s, tm::Page::Map, on, 5);
     }
 }
 
