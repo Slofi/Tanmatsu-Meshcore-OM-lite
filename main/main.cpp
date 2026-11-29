@@ -325,6 +325,10 @@ void screenLightsOn() {
 }
 
 static void leaveToLauncher() {
+    // S526 (Filip: "no sound when restarting tanmatsu via Esc - Reboot.. Screen is ok, but no sound. and make it
+    // still a 1s longer"): the same pre-rendered goodbye as power off, queued FIRST (it plays on the P4's I2S, not
+    // the C6 that is cycled below), and the frame held 2.5 s from its blit (was 1.5 s), measured and logged.
+    const uint32_t goodbye_ms = om::audioout::playShutdown();
     // S515/EST-468: hand the LEDs back BEFORE the handover, like the backlight: all dark, then automatic mode,
     // so the launcher's Wi-Fi/power indicators are not left dim or off.
     om::led::restoreAutomatic();
@@ -362,10 +366,17 @@ static void leaveToLauncher() {
     drawTextCentred(g_screen, Face::Body, kTmW / 2, 268, "The device restarts to switch apps.", kDim);
     // S526 (Filip: "no 'fish' on the restart screen?"): the same farewell as the power-off frame, same place.
     drawTextCentred(g_screen, Face::Body, kTmW / 2, 300, "So long, and thanks for all the fish.", kAcc);
-    const bool shown = g_screen.present();
-    ESP_LOGI(TAG, "back-to-the-menu frame drawn (panel blit %s)", shown ? "ok" : "REFUSED");
+    const bool    shown       = g_screen.present();
+    const int64_t t_blit_us   = esp_timer_get_time();
+    ESP_LOGI(TAG, "back-to-the-menu frame drawn (panel blit %s), goodbye sound %lu ms", shown ? "ok" : "REFUSED",
+             (unsigned long)goodbye_ms);
     powerCycleC6();          // hand the launcher a C6 it can attach to; the message stays on screen
-    vTaskDelay(pdMS_TO_TICKS(1500));   // S501: long enough to read (600 ms was missed on glass)
+    // S501: long enough to read (600 ms was missed on glass); S526: 2.5 s from the blit, the C6 cycle included.
+    constexpr uint32_t kRebootFrameMs = 2500;
+    const uint32_t     spent_ms       = (uint32_t)((esp_timer_get_time() - t_blit_us) / 1000);
+    if (spent_ms < kRebootFrameMs) vTaskDelay(pdMS_TO_TICKS(kRebootFrameMs - spent_ms));
+    ESP_LOGI(TAG, "back-to-the-menu frame held %lu ms (want %lu)",
+             (unsigned long)((esp_timer_get_time() - t_blit_us) / 1000), (unsigned long)kRebootFrameMs);
     g_screen.clear(0x0000);
     g_screen.present();
     vTaskDelay(pdMS_TO_TICKS(150));
@@ -1070,6 +1081,7 @@ enum class ChatField : uint8_t { None = 0, Tag, KeyName, KeyB64, ScopeRegion, Re
 enum class ConfirmTarget : uint8_t { Name = 0, RemoveChannel, ShowKey, RemoveContact, ClearContacts, ForgetRptr,
                                      DeleteEverywhere, ClearRadio, RemoveFromRadio,
                                      RptrSetting,     // EST-470: one sheet for every safe setting
+                                     RptrForgetLogin, // S526 rE: 'r' on the RPTR list, ONE remembered login
                                      DeleteDmConversation,   // S524: the Chat list's Backspace
                                      MyPosition,             // S525 r4: Set / Clear the manual position
                                      Advert };               // S526 rC: the 'a' key's Local / Flood sheet
@@ -1078,6 +1090,12 @@ enum class ConfirmTarget : uint8_t { Name = 0, RemoveChannel, ShowKey, RemoveCon
 // these are only where the cursor and the typed password are.
 int          g_rptr_mode      = 0;    // 0 list, 1 login, 2 status (matches om::ui::RptrMode)
 int          g_rptr_focus     = 0;
+// S526 rE: the list re-sorts as answers arrive (answers > favourites > contacts), so the cursor is held by
+// the row's key prefix. g_rptr_focus is only the index into the CURRENT order; it is re-resolved from the
+// prefix on every key and every draw, and loginStartByKey() resolves the same prefix, so the row shown is the
+// repeater logged in to.
+uint8_t      g_rptr_focus_key[6] = {};
+bool         g_rptr_focus_key_valid = false;
 char         g_rptr_pw[om::rptr::kPasswordMax + 1] = "";
 size_t       g_rptr_pw_len    = 0;
 uint32_t     g_rptr_status_ms = 0;
@@ -1144,6 +1162,7 @@ char          g_confirm_text[224] = "Other nodes will see the new name after the
 char          g_confirm_apply[16] = "Apply";
 char          g_confirm_alt[16]  = "";   // S525 r4: the optional third button ("Clear"); empty = none
 bool          g_confirm_danger  = false;
+char          g_confirm_rptr_name[40] = "";   // S526 rE: the RPTR row the Forget-login sheet names
 
 // One getter per row, with the ROW's id naming the slot (core/settings_model.h's row-aware getter). It
 // reads the live table + stored scope on every draw; the ticket's words are "default"/"no scope"/"scope #x".
@@ -3676,6 +3695,28 @@ extern "C" void app_main(void) {
         }
         dirty = true;
     };
+    // S526 rE: the ONE order can change under the cursor while the page is open (a late scan answer goes to
+    // the top, a contact becomes a favourite). The cursor therefore follows its ROW BY PREFIX; g_rptr_focus is
+    // only this instant's index into that order, which is also the index loginStartByKey() will resolve.
+    auto resolveRptrFocus = [&]() {
+        om::rptrlink::lock();
+        const om::rptr::FoundList& fl = om::rptrlink::found();
+        if (fl.count <= 0) {
+            g_rptr_focus = 0;
+            g_rptr_focus_key_valid = false;
+        } else {
+            int at = g_rptr_focus_key_valid ? fl.indexOf(g_rptr_focus_key) : -1;
+            if (at < 0) {   // the row is gone (or there was no key yet): take the index, clamped
+                if (g_rptr_focus < 0) g_rptr_focus = 0;
+                if (g_rptr_focus >= fl.count) g_rptr_focus = fl.count - 1;
+                memcpy(g_rptr_focus_key, fl.rows[g_rptr_focus].prefix, sizeof(g_rptr_focus_key));
+                g_rptr_focus_key_valid = true;
+            } else {
+                g_rptr_focus = at;
+            }
+        }
+        om::rptrlink::unlock();
+    };
     auto drawRptrPage = [&]() {
         om::ui::RptrView rv;
         rv.clock       = clockText();
@@ -3696,6 +3737,22 @@ extern "C" void app_main(void) {
         pending = om::rptrlink::statusPending();
         serial = om::rptrlink::statusSerial();
         snprintf(target_copy, sizeof(target_copy), "%s", om::rptrlink::target());
+        // Resolve the cursor against THIS copy (the same order the page will draw): find the focused row by
+        // its prefix, or take the clamped index when the row is gone. Never a stale index over a re-sorted list.
+        if (found_copy.count <= 0) {
+            g_rptr_focus = 0;
+            g_rptr_focus_key_valid = false;
+        } else {
+            const int at = g_rptr_focus_key_valid ? found_copy.indexOf(g_rptr_focus_key) : -1;
+            if (at < 0) {
+                if (g_rptr_focus < 0) g_rptr_focus = 0;
+                if (g_rptr_focus >= found_copy.count) g_rptr_focus = found_copy.count - 1;
+                memcpy(g_rptr_focus_key, found_copy.rows[g_rptr_focus].prefix, sizeof(g_rptr_focus_key));
+                g_rptr_focus_key_valid = true;
+            } else {
+                g_rptr_focus = at;
+            }
+        }
         om::rptrlink::unlock();
         (void)serial;
         rv.scanning     = found_copy.listening;
@@ -3742,7 +3799,9 @@ extern "C" void app_main(void) {
         // EST-470: every change goes through the shared confirm sheet, drawn over the status view (the same
         // frame the Settings sub-page and the Nodes page use). The row behind keeps the OLD value: the sheet is
         // what will put a line on the air, and only an answer from the repeater changes a value.
-        if (settings_frame.confirmOpen() && g_confirm_target == ConfirmTarget::RptrSetting) {
+        if (settings_frame.confirmOpen() &&
+            (g_confirm_target == ConfirmTarget::RptrSetting ||
+             g_confirm_target == ConfirmTarget::RptrForgetLogin)) {
             om::ui::SettingsView sv;
             sv.confirm        = true;
             sv.confirm_title  = g_confirm_title;
@@ -4378,54 +4437,133 @@ extern "C" void app_main(void) {
                         const bool is_char = (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD);
                         const char ch      = is_char ? (char)ev.args_keyboard.ascii : '\0';
                         if (g_rptr_mode == 0) {
-                            int n = 0;
-                            {
-                                om::rptrlink::lock();
-                                n = om::rptrlink::found().count;
-                                om::rptrlink::unlock();
-                            }
-                            if (k == tm::Key::Up) {
-                                if (g_rptr_focus > 0) --g_rptr_focus;
-                                dirty = true;
-                            } else if (k == tm::Key::Down) {
-                                if (n > 0 && g_rptr_focus + 1 < n) ++g_rptr_focus;
-                                dirty = true;
-                            } else if (is_char && ch == 's') {
-                                if (om::rptrlink::scanStart()) {
-                                    g_rptr_focus = 0;
-                                    om::ui::noticeSet("Scanning for repeaters", 2000);
-                                } else {
-                                    om::ui::noticeSet("Scan not sent (radio busy)", 3000);
+                            // S526 rE: the Forget-login sheet owns every key while it is up; it opens on
+                            // Cancel and Cancel changes nothing.
+                            if (settings_frame.confirmOpen() &&
+                                g_confirm_target == ConfirmTarget::RptrForgetLogin) {
+                                handled = true;
+                                dirty   = true;
+                                const tm::SetKey sk = (k == tm::Key::Enter) ? tm::SetKey::Enter
+                                                       : (k == tm::Key::Esc) ? tm::SetKey::Esc
+                                                       : (k == tm::Key::Left) ? tm::SetKey::Left
+                                                       : (k == tm::Key::Right) ? tm::SetKey::Right
+                                                                               : tm::SetKey::None;
+                                const tm::SettingsKeyResult r =
+                                    tm::settingsKey(settings_frame, sk, nullptr, 0);
+                                if (r.event == tm::SettingsEvent::ConfirmApplied) {
+                                    if (om::rptrlink::forgetPassword(g_confirm_rptr_name)) {
+                                        char notice[80];
+                                        snprintf(notice, sizeof(notice), "Stored login forgotten for %s",
+                                                 g_confirm_rptr_name);
+                                        om::ui::noticeSet(notice, 3000);
+                                    } else {
+                                        char notice[80];
+                                        snprintf(notice, sizeof(notice), "No stored login for %s",
+                                                 g_confirm_rptr_name);
+                                        om::ui::noticeSet(notice, 3000);
+                                    }
                                 }
-                                dirty = true;
-                            } else if (k == tm::Key::Enter && n > 0) {
-                                char name[40] = "";
+                            } else {
+                                resolveRptrFocus();   // the order may have changed since the last frame
+                                int n = 0;
                                 {
                                     om::rptrlink::lock();
-                                    if (g_rptr_focus >= 0 && g_rptr_focus < om::rptrlink::found().count) {
-                                        const om::rptr::Found& f = om::rptrlink::found().rows[g_rptr_focus];
-                                        if (f.name[0] != '\0')
-                                            snprintf(name, sizeof(name), "%s", f.name);
-                                        else
-                                            snprintf(name, sizeof(name), "%02x%02x%02x", f.prefix[0],
-                                                     f.prefix[1], f.prefix[2]);
-                                    }
+                                    n = om::rptrlink::found().count;
                                     om::rptrlink::unlock();
                                 }
-                                // The L2 remembers the password per repeater: a known one is pre-filled and the
-                                // page only shows its dots. passwordFor() is the one reader and it never logs.
-                                g_rptr_pw[0] = '\0';
-                                g_rptr_pw_len = 0;
-                                if (name[0] != '\0' && om::rptrlink::hasRemembered(name)) {
-                                    char pw[om::rptr::kPasswordMax + 1];
-                                    if (om::rptrlink::passwordFor(name, pw, sizeof(pw)))
-                                        g_rptr_pw_len = (size_t)om::rptr::passwordFilter(pw, g_rptr_pw, sizeof(g_rptr_pw));
+                                if (k == tm::Key::Up) {
+                                    if (g_rptr_focus > 0) --g_rptr_focus;
+                                    g_rptr_focus_key_valid = false;
+                                    resolveRptrFocus();
+                                    dirty = true;
+                                } else if (k == tm::Key::Down) {
+                                    if (n > 0 && g_rptr_focus + 1 < n) ++g_rptr_focus;
+                                    g_rptr_focus_key_valid = false;
+                                    resolveRptrFocus();
+                                    dirty = true;
+                                } else if (is_char && ch == 's') {
+                                    if (om::rptrlink::scanStart()) {
+                                        g_rptr_focus = 0;
+                                        g_rptr_focus_key_valid = false;
+                                        om::ui::noticeSet("Scanning for repeaters", 2000);
+                                    } else {
+                                        om::ui::noticeSet("Scan not sent (radio busy)", 3000);
+                                    }
+                                    dirty = true;
+                                } else if (is_char && ch == 'r') {
+                                    // S526 rE: 'r' forgets THAT row's remembered login. The contact (and
+                                    // therefore the row) is deliberately NOT removed.
+                                    char name[40] = "";
+                                    bool row_ok = false;
+                                    {
+                                        om::rptrlink::lock();
+                                        if (g_rptr_focus >= 0 && g_rptr_focus < om::rptrlink::found().count) {
+                                            const om::rptr::Found& f = om::rptrlink::found().rows[g_rptr_focus];
+                                            if (f.name[0] != '\0')
+                                                snprintf(name, sizeof(name), "%s", f.name);
+                                            else
+                                                snprintf(name, sizeof(name), "%02x%02x%02x", f.prefix[0],
+                                                         f.prefix[1], f.prefix[2]);
+                                            row_ok = true;
+                                        }
+                                        om::rptrlink::unlock();
+                                    }
+                                    if (row_ok && om::rptrlink::hasRemembered(name)) {
+                                        snprintf(g_confirm_rptr_name, sizeof(g_confirm_rptr_name), "%s", name);
+                                        snprintf(g_confirm_title, sizeof(g_confirm_title), "Forget login");
+                                        snprintf(g_confirm_text, sizeof(g_confirm_text),
+                                                 "Forget the stored password for %s? The repeater stays in your "
+                                                 "contacts.",
+                                                 name);
+                                        snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Forget");
+                                        g_confirm_danger = false;
+                                        g_confirm_target = ConfirmTarget::RptrForgetLogin;
+                                        settings_frame.beginConfirm(g_rptr_focus);   // opens on Cancel
+                                    } else {
+                                        char notice[80];
+                                        snprintf(notice, sizeof(notice), "No stored login for %s",
+                                                 row_ok ? name : "this repeater");
+                                        om::ui::noticeSet(notice, 3000);
+                                    }
+                                    dirty = true;
+                                } else if (k == tm::Key::Enter && n > 0) {
+                                    char     name[40] = "";
+                                    uint8_t  key[6]   = {};
+                                    bool     row_ok   = false;
+                                    {
+                                        om::rptrlink::lock();
+                                        if (g_rptr_focus >= 0 && g_rptr_focus < om::rptrlink::found().count) {
+                                            const om::rptr::Found& f = om::rptrlink::found().rows[g_rptr_focus];
+                                            if (f.name[0] != '\0')
+                                                snprintf(name, sizeof(name), "%s", f.name);
+                                            else
+                                                snprintf(name, sizeof(name), "%02x%02x%02x", f.prefix[0],
+                                                         f.prefix[1], f.prefix[2]);
+                                            memcpy(key, f.prefix, sizeof(key));
+                                            row_ok = true;
+                                        }
+                                        om::rptrlink::unlock();
+                                    }
+                                    // The L2 remembers the password per repeater: a known one is pre-filled and the
+                                    // page only shows its dots. passwordFor() is the one reader and it never logs.
+                                    g_rptr_pw[0] = '\0';
+                                    g_rptr_pw_len = 0;
+                                    if (row_ok && name[0] != '\0' && om::rptrlink::hasRemembered(name)) {
+                                        char pw[om::rptr::kPasswordMax + 1];
+                                        if (om::rptrlink::passwordFor(name, pw, sizeof(pw)))
+                                            g_rptr_pw_len =
+                                                (size_t)om::rptr::passwordFilter(pw, g_rptr_pw, sizeof(g_rptr_pw));
+                                    }
+                                    if (row_ok) {
+                                        memcpy(g_rptr_focus_key, key, sizeof(g_rptr_focus_key));
+                                        g_rptr_focus_key_valid = true;
+                                        g_rptr_mode = 1;
+                                        g_rptr_note[0] = '\0';
+                                    }
+                                    dirty = true;
+                                } else if (k == tm::Key::Esc) {
+                                    handled = false;   // the normal OM Lite back path
                                 }
-                                g_rptr_mode = 1;
-                                g_rptr_note[0] = '\0';
-                                dirty = true;
-                            } else if (k == tm::Key::Esc) {
-                                handled = false;   // the normal OM Lite back path
                             }
                         } else if (g_rptr_mode == 1) {
                             if (k == tm::Key::Esc) {
@@ -4440,7 +4578,7 @@ extern "C" void app_main(void) {
                             } else if (k == tm::Key::Enter) {
                                 if (g_rptr_pw_len == 0) {
                                     snprintf(g_rptr_note, sizeof(g_rptr_note), "type the password first");
-                                } else if (om::rptrlink::loginStart(g_rptr_focus, g_rptr_pw)) {
+                                } else if (om::rptrlink::loginStartByKey(g_rptr_focus_key, g_rptr_pw)) {
                                     snprintf(g_rptr_note, sizeof(g_rptr_note), "sending…");
                                 } else {
                                     snprintf(g_rptr_note, sizeof(g_rptr_note), "not sent (no key or radio busy)");
@@ -4486,10 +4624,14 @@ extern "C" void app_main(void) {
                                         g_rptr_set_edit  = false;
                                         om::rptrlink::logout();
                                     } else {
-                                        ESP_LOGI(TAG, "rptr: \"%s\" sent", g_rptr_set_line);
+                                        char shown[128];
+                                        om::rptr::cliLogText(shown, sizeof(shown), g_rptr_set_line);
+                                        ESP_LOGI(TAG, "rptr: \"%s\" sent", shown);
                                     }
                                 } else if (r.event == tm::SettingsEvent::ConfirmCancelled) {
-                                    ESP_LOGI(TAG, "rptr: \"%s\" cancelled; nothing sent", g_rptr_set_line);
+                                    char shown[128];
+                                    om::rptr::cliLogText(shown, sizeof(shown), g_rptr_set_line);
+                                    ESP_LOGI(TAG, "rptr: \"%s\" cancelled; nothing sent", shown);
                                 }
                             } else if (g_rptr_set_edit) {
                                 // The shared text field. Nothing is sent from here: Enter builds the line and
@@ -4528,30 +4670,61 @@ extern "C" void app_main(void) {
                                             om::ui::noticeSet("Not sent: type \"lat, lon\", e.g. 46.25, 14.50",
                                                               3500);
                                         }
+                                    } else if (row == (int)om::rptr::SetRow::AdminPassword) {
+                                        // S526 rE: `password <new>`; empty, spaces-only and >15 are refused
+                                        // before a sheet is raised. The line stays in RAM and is never logged.
+                                        n = om::rptr::cliPassword(line, sizeof(line), g_rptr_set_text);
+                                        if (n == 0) {
+                                            om::ui::noticeSet(
+                                                "Not sent: 1-15 characters, and spaces only is not a password",
+                                                3500);
+                                        }
                                     }
                                     if (n > 0) {
                                         g_rptr_set_edit = false;
-                                        // A Position change is TWO commands (`set lat` then `set lon`,
-                                        // CommonCLI.cpp:557-563): the sheet names both (the joined line), the link
-                                        // sends `set lat` and then `set lon`, the second only after the first OK.
-                                        char        lat_line[48] = "";
-                                        char        lon_line[48] = "";
-                                        const char* second       = nullptr;
-                                        if (row == (int)om::rptr::SetRow::Position) {
-                                            int32_t la = 0, lo = 0;
-                                            if (om::rptr::cliParseTypedPosition(g_rptr_set_text, &la, &lo) &&
-                                                om::rptr::cliLat(lat_line, sizeof(lat_line), la) > 0 &&
-                                                om::rptr::cliLon(lon_line, sizeof(lon_line), lo) > 0) {
-                                                second = lon_line;
+                                        if (row == (int)om::rptr::SetRow::AdminPassword) {
+                                            // The sheet's fixed words never contain the password or the line.
+                                            snprintf(g_rptr_set_line, sizeof(g_rptr_set_line), "%s", line);
+                                            g_rptr_set_line2[0] = '\0';
+                                            snprintf(g_confirm_title, sizeof(g_confirm_title),
+                                                     "Change admin password?");
+                                            snprintf(g_confirm_text, sizeof(g_confirm_text),
+                                                     "The repeater's admin password changes now. Keep the new one "
+                                                     "somewhere safe.");
+                                            snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Change");
+                                            g_confirm_danger = false;
+                                            g_confirm_target = ConfirmTarget::RptrSetting;
+                                            settings_frame.beginConfirm(row);   // opens on Cancel
+                                            dirty = true;
+                                        } else {
+                                            // A Position change is TWO commands (`set lat` then `set lon`,
+                                            // CommonCLI.cpp:557-563): the sheet names both (the joined line), the link
+                                            // sends `set lat` and then `set lon`, the second only after the first OK.
+                                            char        lat_line[48] = "";
+                                            char        lon_line[48] = "";
+                                            const char* second       = nullptr;
+                                            if (row == (int)om::rptr::SetRow::Position) {
+                                                int32_t la = 0, lo = 0;
+                                                if (om::rptr::cliParseTypedPosition(g_rptr_set_text, &la, &lo) &&
+                                                    om::rptr::cliLat(lat_line, sizeof(lat_line), la) > 0 &&
+                                                    om::rptr::cliLon(lon_line, sizeof(lon_line), lo) > 0) {
+                                                    second = lon_line;
+                                                }
                                             }
+                                            rptrConfirm(row, line, lat_line[0] != '\0' ? lat_line : nullptr, second,
+                                                        false);
                                         }
-                                        rptrConfirm(row, line, lat_line[0] != '\0' ? lat_line : nullptr, second,
-                                                    false);
                                     }
-                                } else if (is_char && ch >= 0x20 && ch <= 0x7E &&
-                                           g_rptr_set_text_len + 1 < sizeof(g_rptr_set_text)) {
-                                    g_rptr_set_text[g_rptr_set_text_len++] = ch;
-                                    g_rptr_set_text[g_rptr_set_text_len]   = '\0';
+                                } else if (is_char && ch >= 0x20 && ch <= 0x7E) {
+                                    // S526 rE: the password field stops at kPasswordMax; the other text rows
+                                    // keep the buffer's own limit.
+                                    const size_t max_len = row == (int)om::rptr::SetRow::AdminPassword
+                                                               ? (size_t)om::rptr::kPasswordMax
+                                                               : sizeof(g_rptr_set_text) - 1;
+                                    if (g_rptr_set_text_len < max_len) {
+                                        g_rptr_set_text[g_rptr_set_text_len++] = ch;
+                                        g_rptr_set_text[g_rptr_set_text_len]   = '\0';
+                                    }
                                 }
                             } else if (k == tm::Key::Esc) {
                                 g_rptr_mode = 0;
@@ -4595,7 +4768,13 @@ extern "C" void app_main(void) {
                                 dirty = true;
                             } else if (k == tm::Key::Enter && g_rptr_set_focus >= 0) {
                                 const int row = g_rptr_set_focus;
-                                if (om::rptr::setRowIsText(row)) {
+                                if (om::rptr::setRowIsPassword(row)) {
+                                    // S526 rE: the field opens EMPTY and is drawn as dots; the stored password
+                                    // is never read back into it.
+                                    g_rptr_set_text[0]  = '\0';
+                                    g_rptr_set_text_len = 0;
+                                    g_rptr_set_edit     = true;
+                                } else if (om::rptr::setRowIsText(row)) {
                                     // Pre-filled with the repeater's own answer, so a change is an EDIT.
                                     char v[128] = "";
                                     rptrRowValue(row, v, sizeof(v));
@@ -5823,11 +6002,11 @@ extern "C" void app_main(void) {
                             toggleFavourite(nodesFocusedStoreIndex());
                             handled = true;
                             dirty   = true;
-                        } else if (is_char && om::ui::nodesSlashOpensSearch(ch)) {
+                        } else if (is_char && om::ui::nodesSearchKeyOpensSearch(ch)) {
                             nodes_bar = true;
                             handled   = true;
                             dirty     = true;
-                            ESP_LOGI(TAG, "nodes search: opened with '/'");
+                            ESP_LOGI(TAG, "nodes search: opened with 's'");
                         }
                     }
                 }

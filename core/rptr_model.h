@@ -14,7 +14,11 @@ namespace om {
 namespace rptr {
 
 // --------------------------------------------------------------------------------------------- limits
-constexpr int kMaxFound = 16;        // discovery answers kept per scan
+// S526 rE: 64, not 16. The device has 103 archived contacts plus the radio's nodes, and mergeContacts()
+// fills the list with every type-2 contact on every pass; at 16 the user's own Argus (a favourite, far down
+// the table) could never hold a row. A scan answer now also always gets a row (see addAnswer), so this is the
+// worst-case footprint, not a display limit: 64 x 84 B = 5376 B of .bss (was 16 x 84 = 1344 B; +4032 B).
+constexpr int kMaxFound = 64;        // rows kept (current-scan answers + contact repeaters)
 constexpr int kPasswordMax = 15;     // MeshCore's sendLogin() truncates at 15 characters (BaseChatMesh.cpp:612)
 constexpr int kNameMax = 31;         // NodePrefs::node_name[32]
 constexpr int kPubKeyBytes = 32;     // MeshCore's full public key
@@ -37,6 +41,16 @@ constexpr uint32_t requestDeadlineMs(uint32_t estMs, uint32_t extraMs, uint32_t 
 // put a byte on the air that the repeater would never match.
 bool passwordChar(char c);
 int passwordFilter(const char* src, char* out, size_t cap);
+// S526 rE (SETTINGS › Admin password): the CLI line `password <new>` and the one success test. Upstream's
+// CommonCLI.cpp:267-272 answers `password now: <pw>` (it ECHOES it), so passwordAnswerOk() is the only reader;
+// the reply text never reaches the glass or a log. cliPassword refuses empty, spaces-only and > kPasswordMax.
+int  cliPassword(char* out, size_t cap, const char* password);
+bool passwordAnswerOk(const char* reply);                 // reply starts with "password now:"
+const char* passwordAnswerText(bool ok);                  // "password changed" / "password not changed"
+// A password line must never print. cliLogText maps it to exactly "password <hidden>" and leaves every other
+// line alone; cliLineIsPassword says which one it is.
+bool cliLineIsPassword(const char* line);
+int  cliLogText(char* out, size_t cap, const char* line);
 
 // ---------------------------------------------------------------------------------------------- found
 // One discovery answer. MeshCore's control-data DISCOVER_RESP carries the tag, the node type, the SNR the
@@ -52,24 +66,50 @@ struct Found {
   bool hasSignal = false;            // S525: WE measured how we heard it, in dBm (our SNR is a misread)
   int8_t signalDbm = 0;
   uint8_t hops = 0;                  // path length of the answer (0: it came straight to us)
-  uint32_t heardMs = 0;              // millis() when it arrived
+  // S526 rE: the list's ONE order (FoundList::sort). `scanAnswer` marks a row from the CURRENT scan: those
+  // come first, strongest signal first. `favourite` and `heardAt` come from the contact table and order the
+  // contact-only rows after the answers (favourites, then the newest heard). These fit the three bytes that
+  // were already padding before the aligned uint32, so Found stays 84 B and 64 rows cost exactly +4032 B.
+  bool scanAnswer = false;           // this row answered the scan that is (or just was) open
+  bool favourite = false;            // Contact::favourite, refreshed by mergeContacts()
+  uint32_t heardAt = 0;              // the contact's own heard_at (epoch s), newest first
+};
+
+// What one addAnswer()/upsertContact() did. `at` is the row's index in the ONE order, or -1 when the row was
+// refused. `evicted` names the contact-only row a scan answer pushed out (the shell logs it: never silent).
+struct AddOutcome {
+  int     at = -1;
+  bool    evicted = false;
+  uint8_t evictedPrefix[6] = {};
 };
 
 struct FoundList {
   Found rows[kMaxFound];
   int count = 0;
   bool listening = false;
+  bool scanned = false;      // S526 rE: a scan has been started this session (the header's "· N answered")
   uint32_t startedMs = 0;
   uint32_t tag = 0;          // the random tag the request carried; answers must echo it
   uint32_t serial = 0;       // bumps on every change, so the shell knows to redraw
 
   void begin(uint32_t tagSeed, uint32_t nowMs);
-  // One answer. Returns the row index (an existing prefix updates in place), or -1 when the list is full.
-  int addAnswer(const uint8_t* key, int keyLen, const char* name, bool inContacts, bool hasIn, int8_t in4,
-                bool hasSignal, int8_t signalDbm, uint8_t hops, uint32_t nowMs);
+  // One SCAN answer. The row is found by prefix; a new one is appended, and when the list is full it REPLACES
+  // the lowest-priority contact-only row (never another scan answer). Returns the row's index in the ONE order,
+  // or -1 when even that is impossible (every row is an answer).
+  AddOutcome addAnswer(const uint8_t* key, int keyLen, const char* name, bool inContacts, bool hasIn, int8_t in4,
+                       bool hasSignal, int8_t signalDbm, uint8_t hops, uint32_t nowMs);
+  // One contact repeater (mergeContacts). Updates the metadata of a row that already exists (its name, favourite
+  // flag and heard_at) and never clears that row's scan-answer state; a new contact is only added while there is
+  // room (no eviction: an answer is stronger than a contact). Returns the row's index, or -1 when refused.
+  AddOutcome upsertContact(const uint8_t* key, const char* name, bool favourite, uint32_t heardAt, uint32_t nowMs);
   // The scan window closes: listening becomes false and one serial bump follows.
   void tick(uint32_t nowMs);
   int indexOf(const uint8_t* prefix6) const;
+  // The page's count of rows from the current scan ("N repeaters · M answered").
+  int answeredCount() const;
+  // THE one place the order is decided: current-scan answers (strongest signal first), then favourites, then
+  // the other contacts by last heard (newest first); prefix is the deterministic final tie-break.
+  void sort();
   // "N found" for the header ("listening, 2 found" while the window is open).
   void stateText(char* out, size_t cap) const;
 };
@@ -208,6 +248,7 @@ enum class SetRow : uint8_t {
   AdvertLocal,
   AdvertFlood,
   ClockSync,
+  AdminPassword,
   Reboot,
   Count
 };
@@ -217,6 +258,7 @@ const char* setRowLabel(int row);       // "Name", "Owner info", ... ("" out of 
 bool        setRowIsText(int row);      // Name/Owner/Position: the shared text field
 bool        setRowIsToggle(int row);    // Repeat/Power save: Enter flips it (behind the confirm)
 bool        setRowIsStepper(int row);   // TX power: `+`/`-` move the draft, Enter opens the confirm
+bool        setRowIsPassword(int row);  // Admin password: a text field shown as dots, then the confirm
 bool        setRowIsAction(int row);    // Advert local/flood, Clock sync, Reboot
 const char* setRowReadCmd(int row);     // the first `get` line that fills this row, nullptr for an action
 const char* setRowReadCmd2(int row);    // Position's second line ("get lon"), nullptr otherwise
@@ -239,6 +281,9 @@ struct Settings {
   bool    powerSave = false;
   bool    txOk = false;
   uint8_t tx = 0;
+  // S526 rE: the Admin password row shows "••••" until the repeater answers "password now:", then
+  // "password changed" for the rest of this session. It is a notice, never a value that was read back.
+  bool    passwordChanged = false;
   void    reset() { *this = Settings(); }
   bool    positionOk() const { return latOk && lonOk; }
 };

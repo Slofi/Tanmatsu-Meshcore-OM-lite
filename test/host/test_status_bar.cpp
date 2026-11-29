@@ -107,10 +107,38 @@ void wifiVisibility() {
     CHECK_EQ(v.bars, 3);
 }
 
+void batteryBlock() {
+    // S526 rE: the charging bolt lives in the gap that was already between the percentage and Wi-Fi.
+    // right = 800 - 18 (kTmPad), "73%" = 24 px, icon 22, battery/percent/Wi-Fi positions as v101.
+    om::ui::BatteryBlock b = om::ui::statusBarBatteryBlock(782, 24, false);
+    CHECK_EQ(b.icon_x, 760);
+    CHECK_EQ(b.pct_right, 754);
+    CHECK_EQ(b.bolt_x, -1);          // not charging: no bolt
+    CHECK_EQ(b.wifi_cx, 708);        // unchanged from v101
+    b = om::ui::statusBarBatteryBlock(782, 24, true);
+    CHECK_EQ(b.icon_x, 760);         // the icon did not move
+    CHECK_EQ(b.pct_right, 754);      // nor did the percentage
+    CHECK_EQ(b.bolt_x, 719);
+    CHECK(b.bolt_x + om::ui::kBatteryBoltW <= 754 - 24 - 4);   // 4 px gap to the text's left edge
+    CHECK(b.bolt_x > b.wifi_cx + 10);                          // 1 px gap from the Wi-Fi icon's right edge
+    // The longest text the bar can show ("100%", 31 px) still fits the same way.
+    b = om::ui::statusBarBatteryBlock(782, 31, true);
+    CHECK_EQ(b.pct_right, 754);
+    CHECK_EQ(b.bolt_x, 712);
+    CHECK(b.bolt_x + om::ui::kBatteryBoltW <= 754 - 31 - 4);
+    CHECK(b.bolt_x > b.wifi_cx + 10);
+    // No percentage text: the icon and the Wi-Fi centre keep v101's places, and there is no bolt.
+    b = om::ui::statusBarBatteryBlock(782, 0, true);
+    CHECK_EQ(b.icon_x, 760);
+    CHECK_EQ(b.bolt_x, -1);
+    CHECK_EQ(b.wifi_cx, 738);
+}
+
 }  // namespace
 
 int main() {
     batteryText();
+    batteryBlock();
     rssiBars();
     wifiVisibility();
     if (g_failures == 0) {

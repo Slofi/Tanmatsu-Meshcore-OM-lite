@@ -27,6 +27,9 @@ void begin();       // load the remembered passwords + the switch
 void tick();        // scan window, login deadline, status deadline (main task loop)
 
 bool scanStart();                                   // queue the zero-hop discover; false when nothing went out
+// S526 rE: the SAME login by the row's key prefix. The list re-sorts as answers arrive (answers first, then
+// favourites, then contacts by last heard), so the shell holds the focused prefix, not a stale index.
+bool loginStartByKey(const uint8_t* prefix6, const char* password);
 bool loginStart(int found_index, const char* password);
 void logout();
 bool statusRequest();                               // refresh the open repeater's status
@@ -53,6 +56,7 @@ bool setRememberEnabled(bool on);
 int  rememberedCount();
 bool hasRemembered(const char* name);
 bool passwordFor(const char* name, char* out, size_t cap);
+bool forgetPassword(const char* name);   // S526 rE: forget ONE repeater's login (contact stays)
 bool forgetAllPasswords();
 
 // ------------------------------------------------------------------- EST-470: the safe settings (part 2a)

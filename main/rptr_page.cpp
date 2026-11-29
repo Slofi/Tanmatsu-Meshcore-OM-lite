@@ -336,7 +336,18 @@ void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
         snprintf(line, sizeof(line), "%s", v.set_edit_label != nullptr ? v.set_edit_label : "");
         drawText(s, Face::Hint, x - 2, fy - 16, line, kDim);
         char shown[80];
-        snprintf(shown, sizeof(shown), "%s_", v.set_edit_text != nullptr ? v.set_edit_text : "");
+        if (v.set_focus >= 0 && om::rptr::setRowIsPassword(v.set_focus)) {
+            // S526 rE: the Admin password field is drawn as dots, never as the typed text.
+            const char* typed = v.set_edit_text != nullptr ? v.set_edit_text : "";
+            size_t      n     = strlen(typed);
+            if (n > (size_t)om::rptr::kPasswordMax) n = (size_t)om::rptr::kPasswordMax;
+            size_t o = 0;
+            for (size_t i = 0; i < n; ++i) shown[o++] = '.';
+            shown[o++] = '_';
+            shown[o]   = '\0';
+        } else {
+            snprintf(shown, sizeof(shown), "%s_", v.set_edit_text != nullptr ? v.set_edit_text : "");
+        }
         drawTextClipped(s, Face::Row, x + 6, textBaseline(s, Face::Row, fy, field_h), rw - 20, shown, kInk);
         drawText(s, Face::Hint, x - 2, fy + field_h + 4, "Enter sends · Esc cancels",
                  kDimmer);
@@ -361,18 +372,19 @@ void drawRptr(Screen& s, const RptrView& v) {
     drawFoundRows(s, v, list_x0, list_x1, work_top + 44);
     drawText(s, Face::Meta, list_x0, work_top + 18, "REPEATERS", kDim);
     {
-        // S514 (Claude; Filip: the Scan button had "an extra s at the end, outside the border, and the text is not
-        // centred"): the text was drawn LEFT-aligned from the box's centre, so "SCAN  s" ran out of the box. It is
-        // measured and centred now, and the key is left to the hint bar ("s scan"), where every other key lives.
-        const char* chip = v.scanning ? "SCAN…" : "SCAN";
-        const int   fw   = 90;
-        const int   bx   = list_x1 - kTmRingInset - fw;
-        s.fillRect(bx, work_top + 4, fw, 24, kPanel);
-        s.frame(bx, work_top + 4, fw, 24, 1, kLine);
-        const Font* f  = fontFor(Face::Meta);
-        const int   tw = (f != nullptr && f->ready()) ? f->textWidth(chip) : fw - 16;
-        const int   tx = tw < fw ? bx + (fw - tw) / 2 : bx + 4;
-        drawText(s, Face::Meta, tx, textBaseline(s, Face::Meta, work_top + 4, 24), chip, kDim);
+        // S526 rE: the SCAN chip is gone (a box that could not be pressed; `s` scans and the hint bar says
+        // so). In its place, right-aligned on the REPEATERS line: the count, plus how many rows answered the
+        // CURRENT scan while/after a scan. "Listening…" still lives in the detail pane where it always did.
+        const int count    = v.found != nullptr ? v.found->count : 0;
+        const int answered = v.found != nullptr ? v.found->answeredCount() : 0;
+        char state[64];
+        if (v.found != nullptr && (v.found->listening || v.found->scanned)) {
+            snprintf(state, sizeof(state), "%d repeater%s \xC2\xB7 %d answered", count, count == 1 ? "" : "s",
+                     answered);
+        } else {
+            snprintf(state, sizeof(state), "%d repeater%s", count, count == 1 ? "" : "s");
+        }
+        drawTextRight(s, Face::Meta, list_x1 - kTmRingInset, work_top + 18, state, kDim);
     }
     if (v.found != nullptr && v.found->count == 0 && !v.found->listening) {
         drawText(s, Face::Meta, list_x0, work_top + 70, "none answered", kDimmer);
@@ -389,12 +401,16 @@ void drawRptr(Screen& s, const RptrView& v) {
     else
         drawListDetail(s, v, x, rw, work_top);
 
-    HintItem hints[4];
+    HintItem hints[5];
     int n = 0;
     hints[n++] = {"up/dn", "move"};
     if (v.mode == RptrMode::List) {
         hints[n++] = {"Enter", "log in"};
         hints[n++] = {"s", "scan"};
+        // S526 rE: measured on sans_hint11 (main/fonts/sans_hint11.bin): the five items are 96 + 93 + 78 +
+        // 117 + 78 = 462 px; they start at x=18 and end at 480, while the bar's non-Launcher limit is
+        // right_start - 8 = 774 (800 - kTmPad - 8), so 294 px stay free and nothing is dropped.
+        hints[n++] = {"r", "forget login"};
         hints[n++] = {"esc", "back"};
     } else if (v.mode == RptrMode::Login) {
         hints[n++] = {"Enter", "send"};

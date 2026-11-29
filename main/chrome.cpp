@@ -518,6 +518,8 @@ void drawCardPlate(Screen& s, int x, int y, int w, int h, int radius, int thickn
                         radius - thickness, fill);
 }
 
+void drawChargeBolt(Screen& s, int x, int y, uint16_t c);   // S526 rE, defined below drawStatusBar
+
 void drawStatusBar(Screen& s, const char* clock, int battery_pct, bool charging) {
     const int W = kTmW;
     s.fillRect(0, 0, W, kTmStatusH, kBar);
@@ -534,28 +536,31 @@ void drawStatusBar(Screen& s, const char* clock, int battery_pct, bool charging)
     int right = W - kTmPad;
     // S526 rC (Filip): the "o" gear placeholder is gone, and so is its 26 px slot. The right end of the bar
     // now carries, from the edge leftwards: the battery ICON, its percentage TEXT, then the Wi-Fi icon.
+    // S526 rE: the 2 px white bar inside the battery is gone; while charging, a gold BOLT sits left of the
+    // percentage, in the gap that was already there, and the percentage takes kAcc. Nothing else moves.
     if (battery_pct >= 0) {
-        // a small battery: outline + fill + optional bolt
-        const int bw = 22, bh = 11, by = (kTmStatusH - bh) / 2;
-        s.frame(right - bw, by, bw, bh, 1, kDim);
-        s.fillRect(right - bw + bh + 2, by + 3, 2, bh - 6, kDim);   // terminal
-        const int shown_pct = statusBarBatteryPct(battery_pct);
-        const int inner_w = (bw - 4) * shown_pct / 100;
-        s.fillRect(right - bw + 2, by + 2, inner_w, bh - 4,
-                   statusBarBatteryLow(battery_pct) ? (uint16_t)0xF800 : (uint16_t)kGreen);
-        if (charging) s.fillRect(right - bw + bw / 2 - 1, by + 2, 2, bh - 4, 0xFFFF);
-        right -= bw;
-
-        // The percentage, left of the icon. Same Hint face; red exactly when the fill is red (pct < 15).
         char pct[8];
-        if (statusBarBatteryText(pct, sizeof(pct), battery_pct)) {
-            const Font* hf = fontFor(Face::Hint);
-            const int   pw = (hf != nullptr && hf->ready()) ? hf->textWidth(pct) : 18;
-            drawTextRight(s, Face::Hint, right - 6, textBaseline(s, Face::Hint, 0, kTmStatusH), pct,
-                          statusBarBatteryLow(battery_pct) ? (uint16_t)0xF800 : (uint16_t)kDim);
-            right -= pw + 6;
+        const bool  have_pct = statusBarBatteryText(pct, sizeof(pct), battery_pct);
+        const Font* hf = fontFor(Face::Hint);
+        const int   pw = have_pct ? ((hf != nullptr && hf->ready()) ? hf->textWidth(pct) : 18) : 0;
+        const BatteryBlock bb = statusBarBatteryBlock(right, pw, charging);
+        const int by = (kTmStatusH - kBatteryIconH) / 2;
+        s.frame(bb.icon_x, by, kBatteryIconW, kBatteryIconH, 1, kDim);
+        s.fillRect(bb.icon_x + kBatteryIconH + 2, by + 3, 2, kBatteryIconH - 6, kDim);   // terminal
+        const int shown_pct = statusBarBatteryPct(battery_pct);
+        const int inner_w   = (kBatteryIconW - 4) * shown_pct / 100;
+        s.fillRect(bb.icon_x + 2, by + 2, inner_w, kBatteryIconH - 4,
+                   statusBarBatteryLow(battery_pct) ? (uint16_t)0xF800 : (uint16_t)kGreen);
+        if (charging && bb.bolt_x >= 0) {
+            drawChargeBolt(s, bb.bolt_x, by + (kBatteryIconH - kBatteryBoltH) / 2, kAcc);
         }
-        right -= 10;
+        // The percentage, left of the icon. Gold while charging; red exactly when the fill is red (pct < 15).
+        if (have_pct) {
+            drawTextRight(s, Face::Hint, bb.pct_right, textBaseline(s, Face::Hint, 0, kTmStatusH), pct,
+                          charging ? (uint16_t)kAcc
+                                   : (statusBarBatteryLow(battery_pct) ? (uint16_t)0xF800 : (uint16_t)kDim));
+        }
+        right = bb.wifi_cx + 12;   // the Wi-Fi icon keeps its old place (its centre is bb.wifi_cx)
     }
 
     // S526 rC: the REAL Wi-Fi state, cached by main/wifi_status.cpp's probe task. NotStarted/Unknown draws
@@ -563,6 +568,15 @@ void drawStatusBar(Screen& s, const char* clock, int battery_pct, bool charging)
     const om::wifi::Status ws = om::wifi::status();
     const WifiView         wv = statusBarWifi(ws.link, ws.rssi_known, ws.rssi_dbm);
     if (wv.visible) drawWifiStatusIcon(s, right - 12, icon_cy, wv.bars, kDim, kDimmer);
+}
+
+// S526 rE: the charging mark. A 7 x 11 px lightning BOLT (filled rows, gold kAcc), drawn LEFT of the
+// percentage text. It replaces the 2 px white bar in the middle of the battery, which read as a glitch.
+void drawChargeBolt(Screen& s, int x, int y, uint16_t c) {
+    static const int8_t kRows[kBatteryBoltH][2] = {
+        {4, 3}, {3, 3}, {2, 3}, {1, 3}, {0, 7}, {3, 3}, {2, 3}, {1, 3}, {0, 3}, {0, 2}, {0, 1},
+    };
+    for (int i = 0; i < kBatteryBoltH; ++i) s.fillRect(x + kRows[i][0], y + i, kRows[i][1], 1, c);
 }
 
 int drawPageHead(Screen& s, const char* title, const char* right_text) {

@@ -97,5 +97,37 @@ inline bool statusBarBatteryText(char* out, size_t cap, int pct) {
 // The fill's own red rule (battery_pct < 15), exposed so the text and the bar cannot disagree.
 constexpr bool statusBarBatteryLow(int pct) { return pct >= 0 && pct < 15; }
 
+// S526 rE: the battery block's geometry, in ONE place. The charging bolt (7 x 11 px, kAcc) sits LEFT of the
+// percentage text, inside the 10 px gap that already separated the text from the Wi-Fi icon; the icon and the
+// percentage do not move, and the Wi-Fi centre does not either. `right` is the bar's inner right edge (W - pad);
+// `text_w` is the measured percentage width (0 = no text). bolt_x is -1 when no bolt is drawn.
+constexpr int kBatteryIconW = 22;
+constexpr int kBatteryIconH = 11;
+constexpr int kBatteryBoltW = 7;
+constexpr int kBatteryBoltH = 11;
+struct BatteryBlock {
+    int icon_x;
+    int pct_right;
+    int bolt_x;
+    int wifi_cx;
+};
+constexpr BatteryBlock statusBarBatteryBlock(int right, int text_w, bool charging) {
+    BatteryBlock b{};
+    const int icon_right = right;
+    b.icon_x             = icon_right - kBatteryIconW;
+    const int icon_left  = b.icon_x;
+    b.pct_right          = icon_left - 6;
+    b.bolt_x             = -1;
+    int r                = icon_left;
+    if (text_w > 0) {
+        const int pct_left = b.pct_right - text_w;
+        if (charging) b.bolt_x = pct_left - 4 - kBatteryBoltW;
+        r = pct_left;
+    }
+    r -= 10;
+    b.wifi_cx = r - 12;
+    return b;
+}
+
 }  // namespace ui
 }  // namespace om

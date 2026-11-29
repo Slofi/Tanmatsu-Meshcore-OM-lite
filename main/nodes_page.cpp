@@ -330,7 +330,7 @@ void drawNodes(Screen& s, const NodesView& v) {
         const int ci = v.order[v.focused];
         if (ci >= 0 && (size_t)ci < v.store->count) fav_on = v.store->c[ci].favourite;
     }
-    static const HintItem hints_list[] = {{"<>", "view"}, {"Enter", "menu"}, {"/", "search"},
+    static const HintItem hints_list[] = {{"<>", "view"}, {"Enter", "menu"}, {"s", "search"},
                                           {"esc", "back"}, {"f", "fav", false}, {"a", "adv"}};
     static const HintItem hints_search[] = {{"type", "search"}, {"dn", "list"}, {"esc", "clear/back"}};
     static const HintItem hints_menu[]   = {{"up/dn", "move"}, {"Enter", "choose"}, {"esc", "close"}};

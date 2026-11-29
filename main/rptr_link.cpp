@@ -155,16 +155,20 @@ bool sendCliLocked(const char* line, int row, bool is_read, uint32_t now) {
     const size_t n = rptr::buildCli(self, s_targetKey, s_targetSecret, uniqueTimestamp(), line,
                                     s_targetPathLen == 0xFF ? nullptr : s_targetPath, s_targetPathLen, frame,
                                     sizeof(frame));
+    // S526 rE: `password <new>` and its echo are the only strings that must never reach a log. Every line log
+    // goes through cliLogText, which maps that command to exactly "password <hidden>".
+    char shown[80];
+    rptr::cliLogText(shown, sizeof(shown), line);
     if (n == 0) {
-        ESP_LOGW("rptr", "cli: \"%s\" could not be built", line);
+        ESP_LOGW("rptr", "cli: \"%s\" could not be built", shown);
         return false;
     }
     if (!mc::queueRptrFrame(frame, n)) {
-        ESP_LOGW("rptr", "cli: \"%s\" not queued (radio busy)", line);
+        ESP_LOGW("rptr", "cli: \"%s\" not queued (radio busy)", shown);
         return false;
     }
     s_cli.begin(line, (uint8_t)row, is_read, now, rptr::requestDeadlineMs(kEstimateMs, 0, rptr::kStatusMinMs));
-    ESP_LOGI("rptr", "cli sent: \"%s\" (one line at a time, %lu ms deadline)", line,
+    ESP_LOGI("rptr", "cli sent: \"%s\" (one line at a time, %lu ms deadline)", shown,
              (unsigned long)rptr::requestDeadlineMs(kEstimateMs, 0, rptr::kStatusMinMs));
     return true;
 }
@@ -212,12 +216,17 @@ void unlock() {
 
 // The list also shows repeater CONTACTS heard from adverts (the ticket's second half of item 2), not only the
 // answers to this scan. They enter the SAME FoundList, so the row index the page uses is the index loginStart()
-// resolves — one list, one order. A contact is merged at most once per two seconds; addAnswer() keys on the
+// resolves — one list, one order. A contact is merged at most once per two seconds; the model keys on the
 // public-key prefix, so a repeater that both advertises and answers a scan is still one row.
+// S526 rE: the merge now carries the contact's favourite flag and heard_at, because that is what the ONE order
+// uses after the current scan answers (favourites first, then newest heard). It UPDATES an existing row's
+// metadata instead of skipping it, so a contact that becomes a favourite is re-sorted on the next pass.
 void mergeContacts() {
     struct Row {
-        uint8_t pub[meshcore::kPubKeyBytes];
-        char    name[rptr::kNameMax + 1];
+        uint8_t  pub[meshcore::kPubKeyBytes];
+        char     name[rptr::kNameMax + 1];
+        bool     favourite;
+        uint32_t heard_at;
     };
     // S515/EST-463: only REPEATERS are merged, and the radio may hold 300 of them (kMaxRadio). This used to be
     // sized by the contact table, which is now 2,000 rows and would have cost ~130 KB of .bss for a list that
@@ -231,15 +240,20 @@ void mergeContacts() {
             if (cs.c[i].type != 2) continue;   // ADV_TYPE_REPEATER only
             memcpy(rows[n].pub, cs.c[i].pub, meshcore::kPubKeyBytes);
             snprintf(rows[n].name, sizeof(rows[n].name), "%s", cs.c[i].name);
+            rows[n].favourite = cs.c[i].favourite;
+            rows[n].heard_at  = cs.c[i].heard_at;
             ++n;
         }
     }
     if (n == 0) return;
     lock();
     for (size_t i = 0; i < n; ++i) {
-        if (s_found.indexOf(rows[i].pub) >= 0) continue;
-        s_found.addAnswer(rows[i].pub, (int)meshcore::kPubKeyBytes, rows[i].name, true, false, 0, false, 0, 0,
-                          nowMs());
+        const rptr::AddOutcome out =
+            s_found.upsertContact(rows[i].pub, rows[i].name, rows[i].favourite, rows[i].heard_at, nowMs());
+        if (out.at < 0) {
+            ESP_LOGW("rptr", "rptr: list full: %02x%02x%02x refused (contact, no room; %d rows)",
+                     rows[i].pub[0], rows[i].pub[1], rows[i].pub[2], s_found.count);
+        }
     }
     unlock();
 }
@@ -262,8 +276,10 @@ void tick() {
     const rptr::CliEvent cli_event = s_cli.tick(now);
     if (cli_event == rptr::CliEvent::TimedOut) {
         // The same estimate the line was sent with is how long the next line is held (the model already moved the
-        // deadline on; tick() is the only place that does).
-        ESP_LOGW("rptr", "cli: no answer to \"%s\" within %lu ms yet; holding the next line %lu ms", s_cli.line,
+        // deadline on; tick() is the only place that does). The line itself is masked: a password never prints.
+        char shown[80];
+        rptr::cliLogText(shown, sizeof(shown), s_cli.line);
+        ESP_LOGW("rptr", "cli: no answer to \"%s\" within %lu ms yet; holding the next line %lu ms", shown,
                  (unsigned long)cli_est_ms, (unsigned long)cli_est_ms);
         // A paired change stops here: its first half is unproven, so `set lon` is never sent after a lost `set lat`.
         s_second[0] = '\0';
@@ -313,13 +329,14 @@ bool scanStart() {
     return true;
 }
 
-bool loginStart(int found_index, const char* password) {
+bool loginStartByKey(const uint8_t* prefix6, const char* password) {
     char pw[rptr::kPasswordMax + 1];
     rptr::passwordFilter(password, pw, sizeof(pw));
-    if (pw[0] == '\0') return false;
+    if (pw[0] == '\0' || prefix6 == nullptr) return false;
 
     lock();
-    if (found_index < 0 || found_index >= s_found.count) {
+    const int found_index = s_found.indexOf(prefix6);
+    if (found_index < 0) {
         unlock();
         return false;
     }
@@ -393,6 +410,20 @@ bool loginStart(int found_index, const char* password) {
     ESP_LOGI("rptr", "login sent to \"%s\" (%s), waiting %lu ms", name,
              path_len == 0xFF ? "flood" : "direct", (unsigned long)(kEstimateMs + rptr::kLoginExtraMs));
     return true;
+}
+
+// The index form: resolve it ONCE under the lock and hand the identity (the prefix) to the same path, so a
+// re-sort between the caller's read and this call cannot send the password to the wrong repeater.
+bool loginStart(int found_index, const char* password) {
+    lock();
+    if (found_index < 0 || found_index >= s_found.count) {
+        unlock();
+        return false;
+    }
+    uint8_t prefix[6];
+    memcpy(prefix, s_found.rows[found_index].prefix, sizeof(prefix));
+    unlock();
+    return loginStartByKey(prefix, password);
 }
 
 void logout() {
@@ -484,13 +515,22 @@ void onControl(const meshcore::View& pkt, int signal_dbm) {
         }
     }
     lock();
-    const int at = s_found.addAnswer(f.key, f.keyLen, name, in_contacts, f.hasSnrIn, f.snrIn4, f.hasSignal,
-                                     f.signalDbm, f.hops, nowMs());
+    const rptr::AddOutcome out = s_found.addAnswer(f.key, f.keyLen, name, in_contacts, f.hasSnrIn, f.snrIn4,
+                                                   f.hasSignal, f.signalDbm, f.hops, nowMs());
     unlock();
-    if (at >= 0) {
+    if (out.at >= 0) {
+        // S526 rE (d): an eviction is never silent either. Both lines carry the 3-byte prefixes only.
+        if (out.evicted) {
+            ESP_LOGW("rptr", "rptr: list full: %02x%02x%02x evicted %02x%02x%02x (contact only)",
+                     f.prefix[0], f.prefix[1], f.prefix[2], out.evictedPrefix[0], out.evictedPrefix[1],
+                     out.evictedPrefix[2]);
+        }
         ESP_LOGI("rptr", "answer %02x%02x%02x: snr in %d/4 (repeater's), signal %d dBm (ours), key %u B, %d found",
                  f.prefix[0], f.prefix[1], f.prefix[2], (int)f.snrIn4, (int)f.signalDbm, (unsigned)f.keyLen,
-                 at + 1);
+                 out.at + 1);
+    } else {
+        ESP_LOGW("rptr", "rptr: list full: %02x%02x%02x refused (every row is this scan's answer)",
+                 f.prefix[0], f.prefix[1], f.prefix[2]);
     }
 }
 
@@ -625,6 +665,11 @@ bool settingsSend(const char* line, int row, bool is_read, const char* second) {
         s_second[0] = '\0';
         if (second != nullptr && second[0] != '\0') snprintf(s_second, sizeof(s_second), "%s", second);
     }
+    if (sent && row == (int)rptr::SetRow::AdminPassword) {
+        // A new attempt starts from the bullets again; only the repeater's answer may say "password changed".
+        s_settings.passwordChanged = false;
+        ++s_settingsSerial;
+    }
     if (sent && row == (int)rptr::SetRow::Reboot) {
         // `reboot` is the ONE line that can never answer: CommonCLI.cpp:199-200 calls board->reboot(), which
         // does not return, so no reply is ever built. Holding the slot for 8 s would only paint "no answer"
@@ -663,20 +708,42 @@ bool onCliAnswer(const meshcore::View& pkt) {
     rptr::CliReply reply;
     if (!rptr::parseCliReply(plain, plain_len, &reply)) return false;   // a PLAIN text: the DM code's
 
-    const bool bad = rptr::cliAnswerKind(reply.text) != rptr::CliAnswer::Ok;
     lock();
     const bool    pending = s_cli.used;
     const bool    was_read = s_cli.isRead;
     const uint8_t row = s_cli.row;
+    // S526 rE: the password command's reply ECHOES the password ("password now: <pw>"). Recognise it from
+    // the pending line AND from the reply itself, so even a reply that arrives after the late window closed
+    // is logged masked and never becomes a notice.
+    const bool pw_line  = pending && rptr::cliLineIsPassword(s_cli.line);
+    const bool pw_reply = rptr::passwordAnswerOk(reply.text);
+    const bool pw_ok    = pw_line && pw_reply;
+    const bool bad      = pw_line ? !pw_ok : (rptr::cliAnswerKind(reply.text) != rptr::CliAnswer::Ok);
+    char       new_pw[rptr::kPasswordMax + 1] = "";
+    if (pw_line && s_cli.line[8] == ' ')
+        snprintf(new_pw, sizeof(new_pw), "%.*s", rptr::kPasswordMax, s_cli.line + 9);
     if (was_read) {
         // A read's answer becomes the row's VALUE - and only when it parses as that line's format.
         if (rptr::settingsApplyRead(&s_settings, s_cli.line, reply.text)) ++s_settingsSerial;
     }
     // A read's own text ("> RPT-Test-A") is not a notice: the VALUE is the feedback. An error on a read is.
-    if (!was_read || bad) noteAnswer(reply.text, bad);
-    if (pending) {
+    if (pw_line) {
+        // The ROW and the answer line say the outcome, never the reply (which carries the new password).
+        s_settings.passwordChanged = pw_ok;
+        ++s_settingsSerial;
+        noteAnswer(rptr::passwordAnswerText(pw_ok), !pw_ok);
+    } else if (!pw_reply && (!was_read || bad)) {
+        noteAnswer(reply.text, bad);
+    }
+    if (pending && (pw_line || !pw_reply)) {
         s_cli.clear();
-        if (!was_read && !bad && s_second[0] != '\0') {
+        if (pw_line) {
+            // Remember passwords On AND this repeater already had a remembered login: keep it in step with the
+            // new password. No remembered login means nothing is written (the user never asked us to store it).
+            if (pw_ok && s_remember && findRemembered(s_target) >= 0) rememberPassword(s_target, new_pw);
+            s_second[0] = '\0';
+            // No read ladder: `password` is a write, and there is no `get password` to read back.
+        } else if (!was_read && !bad && s_second[0] != '\0') {
             // The first half of a PAIRED change (`set lat`) answered OK, so the second (`set lon`) goes out now,
             // on its own; the answer to THAT one is what triggers the re-read. A refused or lost first half drops
             // the second, so the repeater never ends up with a half-applied position.
@@ -704,7 +771,12 @@ bool onCliAnswer(const meshcore::View& pkt) {
         }
     }
     unlock();
-    ESP_LOGI("rptr", "cli answer: \"%s\"%s", reply.text, bad ? " (not OK)" : "");
+    if (pw_line || pw_reply) {
+        // THE masked line: the command and its echo never print.
+        ESP_LOGI("rptr", "cli: password <hidden> -> %s", (pw_line ? pw_ok : pw_reply) ? "ok" : "error");
+    } else {
+        ESP_LOGI("rptr", "cli answer: \"%s\"%s", reply.text, bad ? " (not OK)" : "");
+    }
     return true;
 }
 
@@ -751,6 +823,20 @@ bool passwordFor(const char* name, char* out, size_t cap) {
     if (i < 0) return false;
     snprintf(out, cap, "%s", s_mem[i].password);
     return out[0] != '\0';
+}
+
+// S526 rE: `r` on the RPTR list. Forget THIS repeater's remembered login only; the contact (and the row) stay.
+bool forgetPassword(const char* name) {
+    const int i = findRemembered(name);
+    if (i < 0) return false;
+    s_mem[i] = Remembered();   // the password is gone from RAM before NVS is touched
+    if (s_nvsOk) {
+        char key[4] = {'e', (char)('0' + i), 0, 0};
+        nvs_erase_key(s_nvs, key);
+        nvs_commit(s_nvs);
+    }
+    ESP_LOGI("rptr", "stored login forgotten for \"%s\"", name);
+    return true;
 }
 
 bool forgetAllPasswords() {

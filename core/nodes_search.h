@@ -147,9 +147,10 @@ inline NodesEscResult nodesFocusEsc(bool* bar, char* query, size_t* len, int* ro
   return NodesEscResult::LeftBar;
 }
 
-// '/' from anywhere on the Nodes page puts the focus in the bar. It is a shortcut, not a character: the
-// caller must not also append it.
-inline bool nodesSlashOpensSearch(char c) { return c == '/'; }
+// 's' from the Nodes LIST puts the focus in the bar (S526, Filip: "'/' is for search.. change it to 's'"; it was
+// '/'). It is a shortcut, not a character: the caller must not also append it. While the bar has focus an 's' is
+// text (the list branch is not reached then), exactly like 'a' (nodesAdvertAllowed below).
+inline bool nodesSearchKeyOpensSearch(char c) { return c == 's' || c == 'S'; }
 
 // The advert key is the LIST's key. While the bar has focus a typed 'a' is TEXT, so only a list-focused 'a'
 // may send. One predicate, so the key handler and the test cannot disagree.

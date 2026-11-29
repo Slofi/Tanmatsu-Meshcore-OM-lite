@@ -218,18 +218,26 @@ void testFoundList() {
     om::rptr::FoundList l;
     l.begin(0xAABBCCDDu, 1000);
     CHECK_EQ(l.count, 0);
+    CHECK_EQ(l.answeredCount(), 0);
     CHECK(l.listening);
-    CHECK_EQ(l.addAnswer(g_a, 32, "", false, true, 12, true, 4, 0, 1100), 0);
-    CHECK_EQ(l.addAnswer(g_a, 32, "TEST-RPT", true, true, 16, true, 8, 1, 1200), 0);   // same row
+    CHECK(l.scanned);
+    om::rptr::AddOutcome o = l.addAnswer(g_a, 32, "", false, true, 12, true, 4, 0, 1100);
+    CHECK_EQ(o.at, 0);
+    CHECK(!o.evicted);
+    o = l.addAnswer(g_a, 32, "TEST-RPT", true, true, 16, true, 8, 1, 1200);   // same row
+    CHECK_EQ(o.at, 0);
     CHECK_EQ(l.count, 1);
+    CHECK_EQ(l.answeredCount(), 1);
     CHECK_STR(l.rows[0].name, "TEST-RPT");
     CHECK(l.rows[0].inContacts);
+    CHECK(l.rows[0].scanAnswer);
     CHECK_EQ(l.rows[0].snrIn4, 16);
     CHECK_EQ(l.rows[0].signalDbm, 8);   // S525: our reading overwrote the earlier -? value in dBm
     CHECK_EQ(l.rows[0].hops, 1);
     // A prefix-only answer for a new key keeps only the bytes it carried.
     const uint8_t p2[6] = {9, 8, 7, 6, 5, 4};
-    CHECK_EQ(l.addAnswer(p2, 6, nullptr, false, false, 0, false, 0, 2, 1300), 1);
+    o = l.addAnswer(p2, 6, nullptr, false, false, 0, false, 0, 2, 1300);
+    CHECK_EQ(o.at, 1);
     CHECK_EQ(l.rows[1].keyLen, 6);
     // The window closes exactly at kScanWindowMs.
     l.tick(1000 + om::rptr::kScanWindowMs - 1);
@@ -239,14 +247,114 @@ void testFoundList() {
     char text[32];
     l.stateText(text, sizeof(text));
     CHECK_STR(text, "2 found");
-    // Full list refuses a 17th key rather than overwriting one.
-    for (int i = 0; i < 20; i++) {
+    // S526 rE: kMaxFound is 64. Fill the rest with current-scan answers; a NEW answer when EVERY row is an
+    // answer is refused (there is no contact-only row to evict, and an answer never evicts another answer).
+    for (int i = l.count; i < om::rptr::kMaxFound; i++) {
         uint8_t k[32] = {0};
         k[0] = (uint8_t)(100 + i);
         k[1] = 0xEE;
-        l.addAnswer(k, 32, nullptr, false, false, 0, false, 0, 0, 1400);
+        (void)l.addAnswer(k, 32, nullptr, false, false, 0, false, 0, 0, 1400);
     }
     CHECK_EQ(l.count, om::rptr::kMaxFound);
+    uint8_t extra[32] = {0};
+    extra[0] = 0xFE;
+    extra[1] = 0xED;
+    o = l.addAnswer(extra, 32, nullptr, false, false, 0, false, 0, 0, 1500);
+    CHECK_EQ(o.at, -1);
+    CHECK(!o.evicted);
+    CHECK_EQ(l.count, om::rptr::kMaxFound);
+}
+
+// S526 rE: the ONE order and the eviction rule. These checks are armed: with kMaxFound 16 the 20-contact
+// late-answer case below leaves answeredCount() at 0 and indexOf(late) at -1.
+void testFoundListOrder() {
+    using om::rptr::AddOutcome;
+    using om::rptr::FoundList;
+
+    // (1) 20 contact repeaters, THEN the late scan answer: it must get a row (the v101 bug).
+    {
+        FoundList l;
+        l.begin(0x12345678u, 1000);
+        for (int i = 0; i < 20; i++) {
+            uint8_t pub[32] = {0};
+            pub[0] = (uint8_t)(0x40 + i);
+            pub[1] = 0x0A;
+            const AddOutcome c = l.upsertContact(pub, "contact", false, 1000u + (uint32_t)i, 1000);
+            CHECK(c.at >= 0);
+        }
+        CHECK_EQ(l.count, 20);
+        CHECK_EQ(l.answeredCount(), 0);
+        uint8_t late[32] = {0};
+        late[0] = 0xE0;
+        late[1] = 0x8E;
+        late[2] = 0xAD;
+        const AddOutcome a = l.addAnswer(late, 32, "Argus", true, true, 8, true, -40, 0, 5000);
+        CHECK(a.at >= 0);                     // fails on v101: addAnswer returned -1
+        CHECK(l.indexOf(late) >= 0);          // and the row was not there
+        CHECK_EQ(l.answeredCount(), 1);
+        CHECK_EQ(l.rows[a.at].scanAnswer, true);
+        // A scan answer is ahead of every contact, even the newest heard one.
+        CHECK_EQ(a.at, 0);
+    }
+
+    // (2) strongest signal first inside the current scan.
+    {
+        FoundList l;
+        l.begin(1, 1000);
+        uint8_t weak[32] = {0}, strong[32] = {0}, none[32] = {0};
+        weak[0] = 0x10;
+        strong[0] = 0x20;
+        none[0] = 0x30;
+        (void)l.addAnswer(weak, 32, "weak", true, false, 0, true, -80, 0, 1100);
+        (void)l.addAnswer(strong, 32, "strong", true, false, 0, true, -40, 0, 1200);
+        (void)l.addAnswer(none, 32, "none", true, false, 0, false, 0, 0, 1300);
+        CHECK_EQ(l.indexOf(strong), 0);
+        CHECK_EQ(l.indexOf(weak), 1);
+        CHECK_EQ(l.indexOf(none), 2);   // no reading is weaker than any measured one
+    }
+
+    // (3) favourites, then the other contacts by last heard (newest first).
+    {
+        FoundList l;
+        l.begin(2, 1000);
+        uint8_t fav[32] = {0}, old[32] = {0}, recent[32] = {0};
+        fav[0] = 0x51;
+        old[0] = 0x52;
+        recent[0] = 0x53;
+        (void)l.upsertContact(old, "old", false, 100, 1000);
+        (void)l.upsertContact(recent, "recent", false, 300, 1000);
+        (void)l.upsertContact(fav, "favourite", true, 50, 1000);
+        CHECK(l.indexOf(fav) < l.indexOf(recent));
+        CHECK(l.indexOf(fav) < l.indexOf(old));
+        CHECK(l.indexOf(recent) < l.indexOf(old));
+    }
+
+    // (4) the evicted row is the lowest-priority CONTACT-ONLY one (here: the oldest heard), never an answer.
+    {
+        FoundList l;
+        l.begin(3, 1000);
+        uint8_t oldest[32] = {0};
+        for (int i = 0; i < om::rptr::kMaxFound; i++) {
+            uint8_t pub[32] = {0};
+            pub[0] = (uint8_t)(0x60 + i);
+            pub[1] = 0x0B;
+            if (i == 0) memcpy(oldest, pub, sizeof(oldest));
+            const AddOutcome c = l.upsertContact(pub, "contact", false, 100u + (uint32_t)i, 1000);
+            CHECK(c.at >= 0);
+        }
+        CHECK_EQ(l.count, om::rptr::kMaxFound);
+        uint8_t answer[32] = {0};
+        answer[0] = 0xAA;
+        answer[1] = 0xBB;
+        const AddOutcome a = l.addAnswer(answer, 32, "late", true, true, 4, true, -50, 0, 2000);
+        CHECK(a.at >= 0);
+        CHECK(a.evicted);
+        CHECK(memcmp(a.evictedPrefix, oldest, 6) == 0);
+        CHECK(l.indexOf(oldest) < 0);
+        CHECK(l.indexOf(answer) >= 0);
+        CHECK_EQ(l.count, om::rptr::kMaxFound);
+        CHECK_EQ(l.answeredCount(), 1);
+    }
 }
 
 void testPassword() {
@@ -255,6 +363,68 @@ void testPassword() {
     CHECK_STR(out, "abcd!");
     CHECK_EQ(om::rptr::passwordFilter("0123456789abcdefgh", out, sizeof(out)), 15);
     CHECK_STR(out, "0123456789abcde");
+}
+
+// S526 rE: SETTINGS › Admin password. CommonCLI.cpp:267-272 echoes the new password in its reply
+// ("password now: <pw>"), so this pins the ONE success test and the masked text the shell/log uses.
+void testPasswordCommand() {
+    const char* pw = "S3cret phrase";
+    char        line[64];
+    CHECK_EQ(om::rptr::cliPassword(line, sizeof(line), pw), (int)strlen("password S3cret phrase"));
+    CHECK_STR(line, "password S3cret phrase");
+    CHECK(om::rptr::cliLineIsPassword(line));
+    CHECK(!om::rptr::cliLineIsPassword("get name"));
+    CHECK(!om::rptr::cliLineIsPassword("passwordx 1"));
+    // Empty, spaces-only, 16 characters and non-printable are refused before a sheet is raised.
+    CHECK_EQ(om::rptr::cliPassword(line, sizeof(line), ""), 0);
+    CHECK_STR(line, "");
+    CHECK_EQ(om::rptr::cliPassword(line, sizeof(line), "     "), 0);
+    CHECK_EQ(om::rptr::cliPassword(line, sizeof(line), "0123456789abcdef"), 0);   // 16 > 15
+    CHECK(om::rptr::cliPassword(line, sizeof(line), "0123456789abcde") > 0);      // 15 is legal
+    CHECK_EQ(om::rptr::cliPassword(line, sizeof(line), "ab\tcd"), 0);
+
+    // Success is the reply's PREFIX only. A reply that merely starts with "password" is not a success.
+    CHECK(om::rptr::passwordAnswerOk("password now: S3cret phrase"));
+    CHECK(!om::rptr::passwordAnswerOk("password now"));
+    CHECK(!om::rptr::passwordAnswerOk("Error, bad chars"));
+    CHECK(!om::rptr::passwordAnswerOk(nullptr));
+    CHECK_STR(om::rptr::passwordAnswerText(true), "password changed");
+    CHECK_STR(om::rptr::passwordAnswerText(false), "password not changed");
+
+    // The line's log text is exactly "password <hidden>", and neither it nor the answer text may contain ANY
+    // four-character piece of the sample password.
+    CHECK(om::rptr::cliPassword(line, sizeof(line), pw) > 0);   // the refusal checks above emptied it
+    char masked[64];
+    CHECK(om::rptr::cliLogText(masked, sizeof(masked), line) > 0);
+    CHECK_STR(masked, "password <hidden>");
+    CHECK(om::rptr::cliLogText(masked, sizeof(masked), "get name") > 0);
+    CHECK_STR(masked, "get name");
+    const char* answer_text = om::rptr::passwordAnswerText(om::rptr::passwordAnswerOk("password now: S3cret phrase"));
+    CHECK_STR(answer_text, "password changed");
+    for (size_t i = 0; i + 4 <= strlen(pw); i++) {
+        char chunk[5] = {pw[i], pw[i + 1], pw[i + 2], pw[i + 3], '\0'};
+        CHECK(strstr(om::rptr::passwordAnswerText(true), chunk) == nullptr);
+        char logtext[64];
+        CHECK(om::rptr::cliLogText(logtext, sizeof(logtext), line) > 0);
+        CHECK(strstr(logtext, chunk) == nullptr);
+        CHECK(strstr(answer_text, chunk) == nullptr);
+    }
+
+    // The row's value is bullets, then the notice; never a value that was read back.
+    om::rptr::Settings st;
+    char                v[64];
+    CHECK(om::rptr::settingsRowValue(st, (int)om::rptr::SetRow::AdminPassword, v, sizeof(v)));
+    CHECK_STR(v, "\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2");
+    st.passwordChanged = true;
+    CHECK(om::rptr::settingsRowValue(st, (int)om::rptr::SetRow::AdminPassword, v, sizeof(v)));
+    CHECK_STR(v, "password changed");
+    CHECK_STR(om::rptr::setRowLabel((int)om::rptr::SetRow::AdminPassword), "Admin password");
+    CHECK(om::rptr::setRowIsPassword((int)om::rptr::SetRow::AdminPassword));
+    CHECK(!om::rptr::setRowIsText((int)om::rptr::SetRow::AdminPassword));
+    CHECK(!om::rptr::setRowIsAction((int)om::rptr::SetRow::AdminPassword));
+    CHECK(om::rptr::setRowReadCmd((int)om::rptr::SetRow::AdminPassword) == nullptr);
+    CHECK(om::rptr::setRowActionCmd((int)om::rptr::SetRow::AdminPassword) == nullptr);
+    CHECK_EQ((int)om::rptr::SetRow::AdminPassword + 1, (int)om::rptr::SetRow::Reboot);   // before Reboot
 }
 
 void testLoginMachine() {
@@ -880,7 +1050,9 @@ int main() {
     testLoginReply();
     testStatusReply();
     testFoundList();
+    testFoundListOrder();
     testPassword();
+    testPasswordCommand();
     testLoginMachine();
     testFormatting();
     testCliFrames();

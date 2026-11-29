@@ -281,9 +281,12 @@ void test_advert_only_on_list() {
 // ------------------------------------------------------------------------------ 8. the '/' shortcut
 void test_slash_shortcut() {
   printf("test  '/': opens the search, and is not itself a character to append\n");
-  CHECK(om::ui::nodesSlashOpensSearch('/'));
-  CHECK(!om::ui::nodesSlashOpensSearch('a'));
-  CHECK(!om::ui::nodesSlashOpensSearch(','));
+  // S526: 's' opens the search (armed: v101's rule was '/', which now must NOT open it).
+  CHECK(om::ui::nodesSearchKeyOpensSearch('s'));
+  CHECK(om::ui::nodesSearchKeyOpensSearch('S'));
+  CHECK(!om::ui::nodesSearchKeyOpensSearch('/'));
+  CHECK(!om::ui::nodesSearchKeyOpensSearch('a'));
+  CHECK(!om::ui::nodesSearchKeyOpensSearch(','));
 }
 
 }  // namespace

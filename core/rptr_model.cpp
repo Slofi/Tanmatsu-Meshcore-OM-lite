@@ -2,6 +2,7 @@
 // RPTR part 1's pure rules, ported from the L2's firmware/src/rptr_model.cpp (S514/EST-453).
 #include "rptr_model.h"
 
+#include <algorithm>
 #include <stdio.h>
 #include <string.h>
 
@@ -32,10 +33,54 @@ int passwordFilter(const char* src, char* out, size_t cap) {
   return (int)n;
 }
 
+// S526 rE: SETTINGS › Admin password. The line is CommonCLI's `password <new>` (CommonCLI.cpp:267-272); the
+// same rules the page enforces are enforced here, because the builder is the last gate before the air.
+int cliPassword(char* out, size_t cap, const char* password) {
+  if (out == nullptr || cap == 0) return 0;
+  out[0] = '\0';
+  if (password == nullptr || password[0] == '\0') return 0;
+  const size_t len = strlen(password);
+  if (len > (size_t)kPasswordMax) return 0;
+  bool any_non_space = false;
+  for (size_t i = 0; i < len; ++i) {
+    if (!passwordChar(password[i])) return 0;
+    if (password[i] != ' ') any_non_space = true;
+  }
+  if (!any_non_space) return 0;   // spaces-only is not a password
+  const int n = snprintf(out, cap, "password %s", password);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+
+bool passwordAnswerOk(const char* reply) {
+  // CommonCLI.cpp:267-272 answers "password now: <pw>". Only the PREFIX is ever inspected.
+  return reply != nullptr && strncmp(reply, "password now:", 13) == 0;
+}
+
+const char* passwordAnswerText(bool ok) { return ok ? "password changed" : "password not changed"; }
+
+bool cliLineIsPassword(const char* line) {
+  if (line == nullptr) return false;
+  // The only line we ever build is "password <new>"; matching the bare word too costs nothing and covers a
+  // hand-typed/edge case, so no variant can slip into a log.
+  if (strncmp(line, "password", 8) != 0) return false;
+  return line[8] == '\0' || line[8] == ' ';
+}
+
+int cliLogText(char* out, size_t cap, const char* line) {
+  if (out == nullptr || cap == 0) return 0;
+  if (cliLineIsPassword(line)) {
+    const int n = snprintf(out, cap, "password <hidden>");
+    return n > 0 ? n : 0;
+  }
+  const int n = snprintf(out, cap, "%s", line != nullptr ? line : "");
+  return n > 0 ? n : 0;
+}
+
 // ---------------------------------------------------------------------------------------------- found
 void FoundList::begin(uint32_t tagSeed, uint32_t nowMs) {
   count = 0;
   listening = true;
+  scanned = true;   // S526 rE: the header keeps saying "· N answered" after the window closes
   startedMs = nowMs;
   tag = tagSeed;
   ++serial;
@@ -49,12 +94,65 @@ int FoundList::indexOf(const uint8_t* prefix6) const {
   return -1;
 }
 
-int FoundList::addAnswer(const uint8_t* key, int keyLen, const char* name, bool inContacts, bool hasIn,
-                         int8_t in4, bool hasSignal, int8_t signalDbm, uint8_t hops, uint32_t nowMs) {
-  if (key == nullptr || keyLen <= 0) return -1;
+namespace {
+
+// The ONE order's group: current-scan answers first, then favourites, then every other contact.
+int orderGroup(const Found& f) {
+  if (f.scanAnswer) return 0;
+  if (f.favourite) return 1;
+  return 2;
+}
+
+bool orderBefore(const Found& a, const Found& b) {
+  const int ga = orderGroup(a), gb = orderGroup(b);
+  if (ga != gb) return ga < gb;
+  if (ga == 0) {
+    // Strongest signal first. An answer with no signal reading is weaker than any measured one.
+    if (a.hasSignal != b.hasSignal) return a.hasSignal;
+    if (a.hasSignal && a.signalDbm != b.signalDbm) return a.signalDbm > b.signalDbm;
+  } else {
+    // Favourites and plain contacts: newest heard first. 0 is "never heard", so it sorts last.
+    if (a.heardAt != b.heardAt) return a.heardAt > b.heardAt;
+  }
+  return memcmp(a.prefix, b.prefix, 6) < 0;   // deterministic, and prefixes are unique
+}
+
+}  // namespace
+
+void FoundList::sort() {
+  std::sort(rows, rows + count, orderBefore);
+}
+
+int FoundList::answeredCount() const {
+  int n = 0;
+  for (int i = 0; i < count; ++i)
+    if (rows[i].scanAnswer) ++n;
+  return n;
+}
+
+AddOutcome FoundList::addAnswer(const uint8_t* key, int keyLen, const char* name, bool inContacts, bool hasIn,
+                                int8_t in4, bool hasSignal, int8_t signalDbm, uint8_t hops, uint32_t nowMs) {
+  AddOutcome out;
+  if (key == nullptr || keyLen <= 0) return out;
+  (void)nowMs;   // arrival millis is not part of the order any more (the answer group sorts by signal)
   int at = indexOf(key);   // compares the first six bytes, whatever the key length
   if (at < 0) {
-    if (count >= kMaxFound) return -1;
+    if (count >= kMaxFound) {
+      // S526 rE (b): a SCAN ANSWER always gets a row. The lowest-priority row is the LAST one in the one
+      // order; it is evicted only when it is contact-only. An answer never evicts another answer.
+      int victim = -1;
+      for (int i = count - 1; i >= 0; --i) {
+        if (!rows[i].scanAnswer) {
+          victim = i;
+          break;
+        }
+      }
+      if (victim < 0) return out;   // every row is a current-scan answer: refuse rather than lie
+      memcpy(out.evictedPrefix, rows[victim].prefix, 6);
+      out.evicted = true;
+      for (int i = victim; i + 1 < count; ++i) rows[i] = rows[i + 1];
+      --count;
+    }
     at = count++;
     rows[at] = Found();
     memcpy(rows[at].prefix, key, 6);
@@ -79,9 +177,39 @@ int FoundList::addAnswer(const uint8_t* key, int keyLen, const char* name, bool 
   f.hasSignal = hasSignal;
   if (hasSignal) f.signalDbm = signalDbm;
   f.hops = hops;
-  f.heardMs = nowMs;
+  f.scanAnswer = true;   // this row answered the scan that is open now
+  sort();
   ++serial;
-  return at;
+  out.at = indexOf(key);
+  return out;
+}
+
+AddOutcome FoundList::upsertContact(const uint8_t* key, const char* name, bool favourite, uint32_t heardAt,
+                                    uint32_t nowMs) {
+  AddOutcome out;
+  if (key == nullptr) return out;
+  (void)nowMs;
+  int at = indexOf(key);
+  if (at < 0) {
+    // No eviction here: a contact must never push a scan answer (or another contact) out. If there is no
+    // room the caller logs the refusal; the answer path can still give this repeater a row.
+    if (count >= kMaxFound) return out;
+    at = count++;
+    rows[at] = Found();
+    memcpy(rows[at].prefix, key, 6);
+    memcpy(rows[at].key, key, kPubKeyBytes);
+    rows[at].keyLen = (uint8_t)kPubKeyBytes;
+  }
+  Found& f = rows[at];
+  if (name != nullptr && name[0] != '\0') snprintf(f.name, sizeof(f.name), "%s", name);
+  f.inContacts = true;
+  f.favourite = favourite;
+  f.heardAt = heardAt;
+  // Deliberately NOT touching scanAnswer / signal / hops: the contact table cannot un-answer a scan.
+  sort();
+  ++serial;
+  out.at = indexOf(key);
+  return out;
 }
 
 void FoundList::tick(uint32_t nowMs) {
@@ -278,8 +406,9 @@ int snrText(char* out, size_t cap, int8_t snr4) {
 // ====================================================================================== part 2a: settings
 namespace {
 
-const char* const kLabels[kSetRowCount] = {"Name",      "Owner info", "Position", "Repeat",   "Power save",
-                                           "TX power",  "Advert local", "Advert flood", "Clock sync", "Reboot"};
+const char* const kLabels[kSetRowCount] = {"Name",      "Owner info", "Position",   "Repeat",       "Power save",
+                                           "TX power",  "Advert local", "Advert flood", "Clock sync",
+                                           "Admin password", "Reboot"};
 
 // A tiny strict parser: digits, one optional '.', digits. No signs, no exponents. Used by the coordinate and the
 // TX-power readers, so a stray answer ("OK", "Error...") is refused rather than read as a number.
@@ -329,6 +458,7 @@ bool setRowIsToggle(int row) {
   return row == (int)SetRow::Repeat || row == (int)SetRow::PowerSave;
 }
 bool setRowIsStepper(int row) { return row == (int)SetRow::TxPower; }
+bool setRowIsPassword(int row) { return row == (int)SetRow::AdminPassword; }
 bool setRowIsAction(int row) {
   return row == (int)SetRow::AdvertLocal || row == (int)SetRow::AdvertFlood ||
          row == (int)SetRow::ClockSync || row == (int)SetRow::Reboot;
@@ -415,6 +545,10 @@ bool settingsRowValue(const Settings& s, int row, char* out, size_t cap) {
     case SetRow::TxPower:
       if (!s.txOk) return false;
       snprintf(out, cap, "%u dBm", (unsigned)s.tx);
+      return true;
+    case SetRow::AdminPassword:
+      // NEVER a password: four bullets until the repeater answers "password now:", then the notice.
+      snprintf(out, cap, "%s", s.passwordChanged ? "password changed" : "\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2");
       return true;
     default:
       return false;
