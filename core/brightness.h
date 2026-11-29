@@ -48,6 +48,26 @@ inline uint8_t next(uint8_t current) {
   return clamp((int)current + kStep);
 }
 
+// S526 rB: the USER STEP -> the BSP's real PWM percent. The BSP sends p*255/100 straight to the CH32
+// (managed_components/badgeteam__badge-bsp/targets/tanmatsu/badge_bsp_display.c:220) and that firmware drives a
+// LINEAR 0..255 PWM (coprocessor firmware src/application/main.c:197-204), so the panel saturates near 20-25 %
+// duty: on the glass the user saw no change above 20 %. These ten numbers are the measured shape of the panel
+// (10 -> 2 % is just visible, 100 -> 100 % is full). They are the ONE table: the Settings row, the start call
+// and the wake restore all go through pwmPercent(). The stored NVS value stays the USER step.
+constexpr uint8_t kPwmTable[10] = {2, 3, 5, 7, 9, 12, 15, 19, 25, 100};
+constexpr int     kPwmCount     = 10;
+
+static_assert(sizeof(kPwmTable) / sizeof(kPwmTable[0]) == kPwmCount, "the PWM table has ten steps");
+
+// Map any user step into the table. A value between two steps takes the NEAREST entry; a corrupt value outside
+// 10..100 lands on the first/last, so the panel is never dark on a bad byte.
+inline uint8_t pwmPercent(int step_value) {
+  int i = (step_value - kMin + kStep / 2) / kStep;
+  if (i < 0) i = 0;
+  if (i >= kPwmCount) i = kPwmCount - 1;
+  return kPwmTable[i];
+}
+
 // The coalesced NVS write (same shape as volume_popup.h::VolumeSave): every step moves the LIVE value and
 // re-arms the window; only the tick after ~2 s writes the byte.
 struct Save {

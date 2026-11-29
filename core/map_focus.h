@@ -32,6 +32,8 @@ enum class MapAction : uint8_t {
     ToggleTraces,
     ToggleAll,
     SetMyPosition,   // S525 r4: 'p' = take the map centre as the manual "My position" (local only, never sent)
+    SavePick,        // S526 rB: Enter in PICK MODE = save the crosshair point
+    CancelPick,      // S526 rB: Esc in PICK MODE = leave it unchanged
     SelUp,
     SelDown,
     OpenMenu,        // Enter on the selected row (NOTHING selected = None: Enter does nothing)
@@ -55,7 +57,26 @@ inline int mapPanStepPx(bool shift, bool ctrl) {
 // ('\0' otherwise), so '+'/'-'/'t'/'a'/'d' follow the same spelling the rest of the page uses.
 // `has_selection` is the panel's sel_fp != 0. S526 rA: Esc is ONE LEVEL PER PRESS, and the ONE decision that needs
 // to know whether a row is selected is this function (host-tested in test_map_focus.cpp).
-inline MapAction mapKeyAction(bool panel_open, MapFocus focus, bool has_selection, tm::Key key, char ch) {
+// S526 rB: `picking` is the fixed-crosshair PICK MODE. It owns the keys: arrows pan (+ modifiers), +/- zoom,
+// Enter saves, Esc cancels, and EVERY other map key (t/d/a/l/p/tab…) is None, so nothing else can change under
+// the crosshair. The panel is closed while picking, so this branch is checked first.
+inline MapAction mapKeyAction(bool panel_open, MapFocus focus, bool has_selection, tm::Key key, char ch,
+                              bool picking = false) {
+    if (picking) {
+        switch (key) {
+            case tm::Key::Up: return MapAction::PanUp;
+            case tm::Key::Down: return MapAction::PanDown;
+            case tm::Key::Left: return MapAction::PanLeft;
+            case tm::Key::Right: return MapAction::PanRight;
+            case tm::Key::Enter: return MapAction::SavePick;
+            case tm::Key::Esc: return MapAction::CancelPick;
+            case tm::Key::Char:
+                if (ch == '+' || ch == '=') return MapAction::ZoomIn;
+                if (ch == '-') return MapAction::ZoomOut;
+                return MapAction::None;   // t/d/a/l/p and every other letter are ignored while picking
+            default: return MapAction::None;
+        }
+    }
     if (!panel_open) {
         switch (key) {
             case tm::Key::Up: return MapAction::PanUp;

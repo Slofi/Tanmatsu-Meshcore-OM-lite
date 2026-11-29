@@ -47,6 +47,10 @@ MapAction act(bool open, MapFocus focus, tm::Key key, char ch = '\0') {
 MapAction actsel(bool open, MapFocus focus, tm::Key key, char ch = '\0') {
     return om::ui::mapKeyAction(open, focus, /*has_selection=*/true, key, ch);
 }
+MapAction actpick(tm::Key key, char ch = '\0') {
+    return om::ui::mapKeyAction(/*panel_open=*/false, MapFocus::Map, /*has_selection=*/false, key, ch,
+                                /*picking=*/true);
+}
 
 void testPanelClosed() {
     CHECK_EQ(act(false, MapFocus::Map, tm::Key::Up), MapAction::PanUp);
@@ -128,6 +132,29 @@ void testListFocus() {
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Right), MapAction::None);
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Char, 'd'), MapAction::ClosePanel);
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Char, 'p'), MapAction::None);   // the LIST owns Up/Down/Enter
+}
+
+// S526 rB: PICK MODE owns the keys. Arrows move the cross, +/- zoom, Enter saves, Esc cancels, and every
+// other map key is None (the ARMED case: the old code would have toggled traces/panel/names/all while the
+// user was placing a point).
+void testPickMode() {
+    CHECK_EQ(actpick(tm::Key::Up), MapAction::PanUp);
+    CHECK_EQ(actpick(tm::Key::Down), MapAction::PanDown);
+    CHECK_EQ(actpick(tm::Key::Left), MapAction::PanLeft);
+    CHECK_EQ(actpick(tm::Key::Right), MapAction::PanRight);
+    CHECK_EQ(actpick(tm::Key::Char, '+'), MapAction::ZoomIn);
+    CHECK_EQ(actpick(tm::Key::Char, '='), MapAction::ZoomIn);
+    CHECK_EQ(actpick(tm::Key::Char, '-'), MapAction::ZoomOut);
+    CHECK_EQ(actpick(tm::Key::Enter), MapAction::SavePick);
+    CHECK_EQ(actpick(tm::Key::Esc), MapAction::CancelPick);
+    // Every other map key is ignored while picking.
+    CHECK_EQ(actpick(tm::Key::Char, 't'), MapAction::None);
+    CHECK_EQ(actpick(tm::Key::Char, 'd'), MapAction::None);
+    CHECK_EQ(actpick(tm::Key::Char, 'a'), MapAction::None);
+    CHECK_EQ(actpick(tm::Key::Char, 'l'), MapAction::None);
+    CHECK_EQ(actpick(tm::Key::Char, 'p'), MapAction::None);
+    CHECK_EQ(actpick(tm::Key::Tab), MapAction::None);
+    CHECK_EQ(actpick(tm::Key::Backspace), MapAction::None);
 }
 
 void testMenuRows() {
@@ -253,6 +280,7 @@ int main() {
     testPanSteps();
     testMapFocus();
     testListFocus();
+    testPickMode();
     testMenuRows();
     testDirectHopList();
     testHopListOrderAndDistances();

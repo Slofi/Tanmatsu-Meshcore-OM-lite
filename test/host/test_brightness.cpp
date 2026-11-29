@@ -97,7 +97,39 @@ void test_stored_value() {
   CHECK_EQ(tm::bright::fromStored(true, 255), 100);
 }
 
-// ---------------------------------------------------------------------------- 4. the coalesced write
+// ---------------------------------------------------------------------------- 4. the PWM curve (S526 rB)
+void test_pwm_curve() {
+  printf("test  the ONE 10-entry PWM table: monotonic, ends at 100, 10/50/100 map to 2/9/100\n");
+  // The user's ten steps, in order, with the BSP percents the panel really needs.
+  CHECK_EQ(tm::bright::kPwmCount, 10);
+  CHECK_EQ(tm::bright::kPwmTable[0], 2);
+  CHECK_EQ(tm::bright::kPwmTable[1], 3);
+  CHECK_EQ(tm::bright::kPwmTable[2], 5);
+  CHECK_EQ(tm::bright::kPwmTable[3], 7);
+  CHECK_EQ(tm::bright::kPwmTable[4], 9);
+  CHECK_EQ(tm::bright::kPwmTable[5], 12);
+  CHECK_EQ(tm::bright::kPwmTable[6], 15);
+  CHECK_EQ(tm::bright::kPwmTable[7], 19);
+  CHECK_EQ(tm::bright::kPwmTable[8], 25);
+  CHECK_EQ(tm::bright::kPwmTable[9], 100);
+  // ARMED: strictly rising, so no two user steps look the same on the glass; the top is full duty.
+  for (int i = 1; i < tm::bright::kPwmCount; ++i)
+    CHECK(tm::bright::kPwmTable[i] > tm::bright::kPwmTable[i - 1]);
+  CHECK_EQ(tm::bright::kPwmTable[tm::bright::kPwmCount - 1], 100);
+
+  // The mapping the Settings row and the panel call both run.
+  CHECK_EQ(tm::bright::pwmPercent(10), 2);
+  CHECK_EQ(tm::bright::pwmPercent(50), 9);
+  CHECK_EQ(tm::bright::pwmPercent(100), 100);
+  // A corrupt stored value still lands on a real table entry (never 0).
+  CHECK_EQ(tm::bright::pwmPercent(0), 2);
+  CHECK_EQ(tm::bright::pwmPercent(250), 100);
+  // A value between steps takes the nearest entry.
+  CHECK_EQ(tm::bright::pwmPercent(14), 2);
+  CHECK_EQ(tm::bright::pwmPercent(16), 3);
+}
+
+// ---------------------------------------------------------------------------- 5. the coalesced write
 void test_coalesced_save() {
   printf("test  N steps = ONE NVS write, only after 2 s with no step\n");
   tm::bright::Save s;
@@ -129,6 +161,7 @@ int main() {
   test_step_and_clamp();
   test_cycle();
   test_stored_value();
+  test_pwm_curve();
   test_coalesced_save();
   if (g_failures == 0) {
     printf("brightness: %d checks, 0 failures\n", g_checks);

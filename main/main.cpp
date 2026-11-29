@@ -294,7 +294,7 @@ static bool hostedConnectC6() {
 // This trio is the only BSP work: remember both brightnesses, set both to 0, restore them. The loop decides
 // WHEN (press edge, key wake) and skips the panel blit while the state says OFF.
 om::ui::ScreenPower g_screen_power;
-uint8_t             g_disp_bright = 100;   // what the display was before OFF
+uint8_t             g_disp_bright = 100;   // the USER step (10..100); mapped to PWM on every panel call
 uint8_t             g_kbd_bright  = 100;   // …and the keyboard backlight
 
 // S516/EST-478: the volume keys' ~6/s ceiling. One press is one step; the BSP currently sends one edge per
@@ -307,18 +307,19 @@ tm::volume::StepGate g_vol_gate;
 tm::SettingsFrame* g_settings_frame = nullptr;
 
 void screenLightsOff() {
-    uint8_t d = 100, k = 100;
-    if (bsp_display_get_backlight_brightness(&d) != ESP_OK) d = 100;
+    uint8_t k = 100;
     if (bsp_input_get_backlight_brightness(&k) != ESP_OK) k = 100;
     // A second press before the first restore must not remember 0 as "the" brightness.
-    if (d > 0) g_disp_bright = d;
     if (k > 0) g_kbd_bright = k;
+    // S526 rB: the display is NOT read back. Its curve is coarse at the low end (2 % -> raw 5 -> read back
+    // 1 %), so g_disp_bright stays the USER step and screenLightsOn() maps it through the table again.
     bsp_display_set_backlight_brightness(0);
     bsp_input_set_backlight_brightness(0);
 }
 
 void screenLightsOn() {
-    bsp_display_set_backlight_brightness(g_disp_bright);
+    // S526 rB: the wake restore goes through the SAME PWM table as every other display call.
+    bsp_display_set_backlight_brightness(tm::bright::pwmPercent(g_disp_bright));
     bsp_input_set_backlight_brightness(g_kbd_bright);
 }
 
@@ -666,14 +667,20 @@ bool adjustSoundVolume(int delta) {
 // g_disp_bright follows, so screenLightsOn() after a screen-off restores the CHOSEN value. The NVS byte is
 // coalesced like the volume: every step moves the live value, one write ~2 s after the last step.
 const char* gsetScreenBright(tm::Core&) {
-    static char buf[16];
-    snprintf(buf, sizeof(buf), "- %u %% +", (unsigned)om::brightstore::value());
+    // S526 rB: the row shows the USER step AND the real PWM this test round sends. The stored value stays the
+    // step; only the panel call is curved.
+    static char buf[40];
+    const uint8_t step = om::brightstore::value();
+    snprintf(buf, sizeof(buf), "- %u %% +   PWM %u %%", (unsigned)step,
+             (unsigned)tm::bright::pwmPercent(step));
     return buf;
 }
 
+// S526 rB: `v` is the USER step (10..100). g_disp_bright keeps that step (not the PWM), so the wake restore
+// in screenLightsOn() can map it through the SAME table.
 static void applyScreenBrightness(uint8_t v) {
     g_disp_bright = v;
-    bsp_display_set_backlight_brightness(v);
+    bsp_display_set_backlight_brightness(tm::bright::pwmPercent(v));
 }
 
 void generalCycleScreenBright(tm::Core&, const tm::SettingRow&) {
@@ -1606,9 +1613,12 @@ extern "C" void app_main(void) {
     // S525 r6: the user's chosen brightness, not a fixed 100. begin() reads mcset/bright (an absent key is
     // 100, an out-of-range stored byte is clamped into 10..100) and the SAME value is what screenLightsOn()
     // will restore after a screen-off.
+    // S526 rB: begin() returns the USER step; the panel takes the curved PWM (core/brightness.h's ONE table).
+    // g_disp_bright keeps the STEP, so the wake restore maps it again.
     g_disp_bright = om::brightstore::begin();
-    bsp_display_set_backlight_brightness(g_disp_bright);
-    ESP_LOGI(TAG, "[screen] brightness %u %% at start", (unsigned)g_disp_bright);
+    bsp_display_set_backlight_brightness(tm::bright::pwmPercent(g_disp_bright));
+    ESP_LOGI(TAG, "[screen] brightness %u %% (PWM %u %%) at start", (unsigned)g_disp_bright,
+             (unsigned)tm::bright::pwmPercent(g_disp_bright));
 
     // S515/EST-468: the LEDs belong to the system in automatic mode; a previous run (or the launcher's own
     // state) must never leave them dark, so automatic mode is re-asserted here and owned only while blinking.
@@ -1629,12 +1639,12 @@ extern "C" void app_main(void) {
     // S514/EST-457: the emoji subset, parsed once with the L2's own table reader. A rejected blob logs
     // FAILED and leaves every emoji at today's behaviour; it must never take the app down.
     loadEmoji();
+    const int64_t screen_begin_us = esp_timer_get_time();
     if (!g_screen.begin()) {
         ESP_LOGE(TAG, "screen allocation failed — stopping here rather than drawing garbage");
         vTaskDelay(pdMS_TO_TICKS(5000));
         esp_restart();   // back to the stock launcher
     }
-
 #ifdef TM_CALIBRATION
     // One-shot panel calibration (S499): four landscape quadrants in pure R/G/B/W, a black border, a
     // black square at the landscape TOP-LEFT and a "BR" label at the bottom-right. Filip's description of
@@ -1655,16 +1665,41 @@ extern "C" void app_main(void) {
     }
 #endif
 
+    // ---- S526 rB: the OM Lite START SCREEN -------------------------------------------------------------
+    // The panel used to show NOTHING of ours until the Launcher's first frame (~7 s). The fonts are loaded
+    // and the frame buffer exists, so draw "DON'T PANIC" (the largest face the app has, Face::Title — no
+    // scaled text), the version, and a status line that follows the REAL start-up steps below. Every update is
+    // one present(). "Mostly Harmless" is deliberately absent (the user said no). The stock launcher is not
+    // touched: this is our own frame after g_screen.begin().
+    int64_t start_screen_us = 0;
+    auto drawStartScreen = [&](const char* status) {
+        g_screen.clear((uint16_t)kBg);
+        drawTextCentred(g_screen, Face::Title, kTmW / 2, 216, "DON'T PANIC", kAcc);
+        char ver[32];
+        snprintf(ver, sizeof(ver), "OM Lite v%s", tm::kAppVersion);
+        drawTextCentred(g_screen, Face::Body, kTmW / 2, 250, ver, kDim);
+        if (status != nullptr && status[0] != '\0')
+            drawTextCentred(g_screen, Face::Hint, kTmW / 2, kTmH - 26, status, kDim);
+        g_screen.present();
+    };
+    drawStartScreen("Starting...");
+    start_screen_us = esp_timer_get_time();
+    ESP_LOGI(TAG, "start screen drawn (%lld ms after screen begin)",
+             (long long)((start_screen_us - screen_begin_us) / 1000));
+
+    drawStartScreen("Mounting the SD card...");
     batteryPoll();
     mountSd();
     // Step 5: the chat history lives on the card, so it starts only once the card is mounted. A missing card is
     // not fatal: the app runs with RAM-only history and the log says so.
+    drawStartScreen("Reading history...");
     om::sdhistory::begin();
     // S514/EST-450: the sound path starts HERE, after the card is mounted and after hostedConnectC6()
     // above has brought the C6 link up. The BSP already initialised the codec/I2S inside
     // bsp_device_initialize (common/badge_bsp_device.c:84); audioout::begin() takes that handle rather than
     // initialising a second channel. A failure is one log line and the app runs silent: no crash, no
     // boot block.
+    drawStartScreen("Loading nodes and sound...");
     om::soundstore::begin();
     om::audioout::begin();
     // Boot is a normal event row but its stored default is Off (the L2's own default is Bell TK-TK).
@@ -1681,6 +1716,7 @@ extern "C" void app_main(void) {
     om::mc::restoreDmHistory();
     // Step 6 slice 1: prove the pack path (index search, tile read, JPEG decode) with real tiles. central Slovenia,
     // because it is where this device actually is. No UI yet: the numbers in the log are the result.
+    drawStartScreen("Opening the map...");
     om::maplink::begin();
     if (g_sd_mounted) om::maplink::probe(46.15, 14.99);
     // S506: the map is only fast because the P4's hardware JPEG codec does the tiles. Prove at boot that it agrees
@@ -1692,6 +1728,7 @@ extern "C" void app_main(void) {
     core.registry().add(g_om_lite);
     core.registry().add(g_ops_toc);       // LATER: listed, never startable
     core.registry().add(g_mesh_torry);    // LATER: listed, never startable
+    drawStartScreen("Starting the radio...");
     core.start("om-lite");   // the menu shows it running, like the approved preview
     int64_t om_started_us = esp_timer_get_time();
 
@@ -1711,10 +1748,11 @@ extern "C" void app_main(void) {
     const tm::Page    kCardHome[3] = {tm::Page::Nodes, tm::Page::Launcher, tm::Page::Launcher};
     int               menu_focus   = 0;   // OM Lite, as Filip wants the focus to start
     // S516 (Claude; Filip: "ESC on our launcher restarts Tanmatsu.. So pls add confirmation pop-up", and "this
-    // time 'OK' can be default"): Esc on the Launcher asks first. The sheet opens on Leave (the one sheet that
-    // does not start on Cancel); Left/Right move, Enter answers, a second Esc cancels. Closed on any page change.
+    // time 'OK' can be default"): Esc on the Launcher asks first. S526 rB: the sheet is "Reboot to launcher?"
+    // and its main button is "Reboot" (the action was always a reboot into the stock launcher). It opens on
+    // Reboot (the one sheet that does not start on Cancel); Left/Right move, Enter answers, a second Esc cancels.
     bool              leave_confirm_open = false;
-    // S525: three choices now — 0 Cancel, 1 Power off, 2 Leave (om::ui::ConfirmPick). It opens on LEAVE, the
+    // S525: three choices now — 0 Cancel, 1 Power off, 2 Reboot (om::ui::ConfirmPick). It opens on REBOOT, the
     // one sheet that does not start on Cancel (Filip's rule for this sheet).
     uint8_t           leave_confirm_pick = om::ui::kConfirmPickApply;
     // S525: a hold's PowerOff is a one-way door. Once the goodbye has started, NOTHING on the main task may
@@ -1757,7 +1795,9 @@ extern "C" void app_main(void) {
 
     drawLauncher(g_screen, view);
     g_screen.present();
-    ESP_LOGI(TAG, "first frame drawn (%dx%d)", kTmW, kTmH);
+    // S526 rB: how long the start screen was really on the glass, from its first blit to this one.
+    ESP_LOGI(TAG, "first frame drawn (%dx%d); start screen visible %lld ms", kTmW, kTmH,
+             (long long)((esp_timer_get_time() - start_screen_us) / 1000));
 
     // ---- the pages beyond the Launcher (S502, step 4) -----------------------------------------------
     // WHO is on screen is the core router's business (symbol keys, Esc and the history). What each page keeps
@@ -1838,6 +1878,11 @@ extern "C" void app_main(void) {
     bool     map_panel_open   = false;
     bool     map_traces       = false;
     bool     map_show_all     = false;
+    // S526 rB: PICK MODE. A fixed crosshair at the centre; arrows pan, +/- zoom, Enter saves, Esc cancels.
+    // `map_pick_return_settings` remembers door (a) (Settings > MAP > My position): after Enter/Esc the app
+    // goes back to Settings on the SAME row. Door (b) (Map's 'p') stays on the Map.
+    bool     map_pick                 = false;
+    bool     map_pick_return_settings = false;
     int      map_panel_sel    = 0;
     int      map_panel_scroll = 0;
     // S524 r6: the box follows the selected TRANSMISSION by fingerprint, not this newest-first index (which moves
@@ -3263,6 +3308,7 @@ extern "C" void app_main(void) {
         mv.show_my_centre = map_my_centre_until_ms != 0 &&
                             (int32_t)(mynow - map_my_centre_until_ms) < 0;
         mv.traces        = map_traces;
+        mv.picking       = map_pick;   // S526 rB: full-width fixed-crosshair pick mode
         mv.show_names    = om::maplink::namesShown();   // S526 rA: cached in map_link, no flash read on a draw
         mv.screen_on     = !g_screen_power.off;   // S525: a dark panel samples no trace frames
         mv.show_all      = map_show_all;
@@ -3370,6 +3416,54 @@ extern "C" void app_main(void) {
     // keyboard event). It was actively harmful after that — it ended the app after 90 quiet seconds, which
     // is exactly what a radio test or an unattended listen looks like. Leave by Esc, which works.
     bool dirty = true;
+
+    // S526 rB: the TWO DOORS into PICK MODE. (a) Settings > MAP > My position -> here with
+    // `from_settings=true`: the view starts at My position when one is set, else at the Map's normal start
+    // view; Enter/Esc returns to the Settings page on the same row. (b) Map's 'p' -> `from_settings=false`:
+    // the CURRENT view is kept and Enter/Esc stays on the Map. The HEARD panel is closed with the existing
+    // width re-anchor, so the crosshair has the full 800 px.
+    auto enterMapPick = [&](bool from_settings) {
+        if (map_panel_open) {
+            om::map::reanchorViewForWidth(&map_wx, om::ui::mapDrawW(true), om::ui::mapDrawW(false));
+            om::map::clampWorldPixel(map_z, &map_wx, &map_wy, om::ui::mapDrawW(false), om::ui::kMapAreaH);
+            map_panel_open = false;
+            map_panel_list = false;
+            map_panel_fp   = 0;
+        }
+        map_menu_open = false;
+        map_sheet     = 0;
+        map_pick      = true;
+        map_pick_return_settings = from_settings;
+        map_highlight = false;
+        if (from_settings) {
+            map_z = (int)om::maplink::mapStartZoom();
+            om::map::MyPosition mp;
+            om::maplink::loadMyPosition(&mp);
+            if (mp.set) {
+                map_wx = om::map::worldPxXForLon((double)mp.lon_e6 / 1000000.0, map_z) - om::ui::kMapAreaW / 2;
+                map_wy = om::map::worldPxYForLat((double)mp.lat_e6 / 1000000.0, map_z) - om::ui::kMapAreaH / 2;
+                om::map::clampWorldPixel(map_z, &map_wx, &map_wy, om::ui::kMapAreaW, om::ui::kMapAreaH);
+            } else {
+                map_wx = -1;   // the Map's normal start view (Last position or Ljubljana), placed on first draw
+                map_wy = -1;
+            }
+        } else if (map_wx < 0 || map_wy < 0) {
+            map_z = (int)om::maplink::mapStartZoom();
+        }
+        core.goPage(tm::Page::Map);
+        ESP_LOGI(TAG, "map: pick mode (%s)", from_settings ? "Settings > My position" : "'p'");
+        dirty = true;
+    };
+    // Enter saves (the caller does it first); Esc cancels. Both leave pick mode and, for door (a), go back to
+    // Settings without touching the frame's focus, so the same row is under the ring.
+    auto endMapPick = [&]() {
+        map_pick = false;
+        if (map_pick_return_settings) {
+            map_pick_return_settings = false;
+            core.goPage(tm::Page::Settings);
+        }
+        dirty = true;
+    };
 
     // S514/EST-444 (Filip): the module's own-symbol-key hook. Inside an inner level it closes one step:
     // an open channel/DM (mark read, list returns, message scroll resets, composer kept), the Nodes search
@@ -3671,7 +3765,8 @@ extern "C" void app_main(void) {
                         "OM Lite is off the mesh until you switch the Tanmatsu on again.", kDim);
         // Filip, S525: the CH32 firmware's own comment on its power-off call (main.c:358), on the glass.
         drawTextCentred(g_screen, Face::Body, kTmW / 2, 300, "So long, and thanks for all the fish.", kAcc);
-        const bool shown = g_screen.present();
+        const bool    shown    = g_screen.present();
+        const int64_t t_blit_us = esp_timer_get_time();   // S526 rB: the frame's hold is measured from HERE
         ESP_LOGI(TAG, "power-off frame drawn (panel blit %s)", shown ? "ok" : "REFUSED");
         // d. the sheet path saves AFTER the words are on the glass (say it first, the leaveToLauncher rule), so
         //    the sheet never sits frozen during the save. The hold path does not save (see above).
@@ -3684,15 +3779,18 @@ extern "C" void app_main(void) {
         //    S525 review: at least 300 ms from the start, so the frame is readable with the sound off too.
         uint32_t want_ms = sound_ms > 0 ? sound_ms + om::audioout::kAmpSettleMs + 30u : 0u;
         if (clean) {
-            // v90 (Filip on v89: "notice is up for very short time, no time to read"): the sheet path has no CH32
-            // cut behind it, so the frame stays 1.5 s, the S501 rule for the "Back to the menu" frame.
-            if (want_ms < 1500u) want_ms = 1500u;
+            // S526 rB (the user: 1.5 s was too short to read): the sheet path has no CH32 cut behind it, so the
+            // frame stays 3 s. The hold path below keeps its 300-400 ms cap: the CH32 cuts it anyway.
+            if (want_ms < 3000u) want_ms = 3000u;
         } else {
             if (want_ms < 300u) want_ms = 300u;
             if (want_ms > 400u) want_ms = 400u;
         }
         const uint32_t spent_ms = (uint32_t)((esp_timer_get_time() - t0_us) / 1000);
         if (spent_ms < want_ms) vTaskDelay(pdMS_TO_TICKS(want_ms - spent_ms));
+        // S526 rB: how long the goodbye frame was really on the glass, measured from its blit.
+        const uint32_t held_ms = (uint32_t)((esp_timer_get_time() - t_blit_us) / 1000);
+        ESP_LOGI(TAG, "[power] frame held %u ms (want %u)", (unsigned)held_ms, (unsigned)want_ms);
         const esp_err_t rc = bsp_power_off(false);
         ESP_LOGI(TAG, "[power] bsp_power_off rc=%d", (int)rc);
         // S525 review: if the CH32 refused, do not leave the app stuck on "Powering off" with writes stopped
@@ -4588,15 +4686,10 @@ extern "C" void app_main(void) {
                                     else
                                         om::ui::noticeSet("The radio is already empty", 3000);
                                 } else if (g_confirm_target == ConfirmTarget::MyPosition) {
-                                    int32_t lat = 0, lon = 0;
-                                    om::map::MyPosition mp;
-                                    if (mapCentreLatLon(&lat, &lon) &&
-                                        om::map::myPositionFromStored(true, lat, lon, &mp) &&
-                                        om::maplink::saveMyPosition(mp)) {
-                                        om::ui::noticeSet("My position saved", 3000);
-                                    } else {
-                                        om::ui::noticeSet("My position not saved", 3000);
-                                    }
+                                    // S526 rB: DOOR (a). "Pick on map" does not save the unseen last view; it
+                                    // opens the Map in PICK MODE at My position (when set) or the normal start
+                                    // view. Enter saves there; Esc leaves it unchanged; both return HERE.
+                                    enterMapPick(true);
                                 } else if (om::mc::setNodeName(settings_pending_name)) {
                                     om::ui::noticeSet("Node name saved", 3000);
                                     ESP_LOGI(TAG, "settings: node name saved");
@@ -4877,15 +4970,15 @@ extern "C" void app_main(void) {
                                     } else if (row != nullptr && row->id == kNodesRowClear) {
                                         raiseClearContacts(r.row);
                                     } else if (row != nullptr && row->id == kMapRowMyPosition) {
-                                        // S525 r4: the shared sheet. Cancel / Clear (only when set) / Set to
-                                        // the map centre. The value does not change until Apply.
+                                        // S526 rB: the sheet is now DOOR (a). "Pick on map" opens the Map in
+                                        // pick mode; "Clear" is the same optional third button as before.
                                         om::map::MyPosition cur;
                                         om::maplink::loadMyPosition(&cur);
                                         snprintf(g_confirm_title, sizeof(g_confirm_title), "My position");
                                         snprintf(g_confirm_text, sizeof(g_confirm_text),
-                                                 "Set to the centre of the map view? Stored on this device "
-                                                 "only and never sent on the air.");
-                                        snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Set");
+                                                 "Move the crosshair on the map to your position. "
+                                                 "Stored on this device only and never sent on the air.");
+                                        snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Pick on map");
                                         g_confirm_alt[0] = '\0';
                                         g_confirm_danger = false;
                                         g_confirm_target = ConfirmTarget::MyPosition;
@@ -5133,7 +5226,7 @@ extern "C" void app_main(void) {
                         using om::ui::MapAction;
                         const MapAction act = om::ui::mapKeyAction(
                             map_panel_open, map_panel_list ? om::ui::MapFocus::List : om::ui::MapFocus::Map,
-                            map_panel_fp != 0, k, ch);
+                            map_panel_fp != 0, k, ch, map_pick);
                         switch (act) {
                             case MapAction::OpenPanel:
                                 // S525: the canvas narrows 800 -> 600; shift the top-left so the visible CENTRE
@@ -5286,27 +5379,47 @@ extern "C" void app_main(void) {
                                 handled = true;
                                 dirty   = true;
                                 break;
-                            case MapAction::SetMyPosition: {
-                                // S525 r4: 'p' takes the map centre as OUR position (local only, never sent)
-                                // and marks the exact point for 2 s so the user sees what was taken.
+                            case MapAction::SetMyPosition:
+                                // S526 rB: 'p' is DOOR (b). It no longer saves the centre on the spot (the
+                                // user: "My position in settings should open up a map to select position");
+                                // it enters the SAME pick mode, from the current view. Enter saves there.
+                                enterMapPick(false);
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            case MapAction::SavePick: {
+                                // S526 rB: Enter in pick mode saves the CROSSHAIR point through the same
+                                // local-only path 'p' used (myPositionFromStored + saveMyPosition; never sent).
                                 int32_t lat = 0, lon = 0;
                                 om::map::MyPosition mp;
                                 if (mapCentreLatLon(&lat, &lon) &&
                                     om::map::myPositionFromStored(true, lat, lon, &mp) &&
                                     om::maplink::saveMyPosition(mp)) {
-                                    om::ui::noticeSet("My position saved", 2000);
+                                    om::ui::noticeSet("My position saved", 3000);
                                     map_my_centre_until_ms =
                                         (uint32_t)(esp_timer_get_time() / 1000) + 2000u;
+                                    ESP_LOGI(TAG, "map: pick saved %ld,%ld (local only)", (long)lat, (long)lon);
                                 } else {
                                     om::ui::noticeSet("My position not saved", 2500);
                                 }
+                                endMapPick();
                                 handled = true;
                                 dirty   = true;
                                 break;
                             }
+                            case MapAction::CancelPick:
+                                // S526 rB: Esc in pick mode leaves the stored position untouched.
+                                om::ui::noticeSet("Not changed", 2000);
+                                ESP_LOGI(TAG, "map: pick cancelled; My position unchanged");
+                                endMapPick();
+                                handled = true;
+                                dirty   = true;
+                                break;
                             case MapAction::None:
                             default:
-                                handled = false;
+                                // S526 rB: every other map key is IGNORED while picking, including the page
+                                // keys: handled=true keeps the core's route away from the crosshair.
+                                handled = map_pick;
                                 break;
                         }
                     }
@@ -5660,8 +5773,8 @@ extern "C" void app_main(void) {
                         // is S501's, untouched.
                         if (leave_confirm_open) {
                             // S516: the sheet owns every key while it is up (nothing behind it moves).
-                            // S525: THREE buttons now. Default is LEAVE (kConfirmPickApply); Left/Right walk
-                            // Cancel -> Power off -> Leave and wrap; Esc is Cancel exactly as before.
+                            // S525: THREE buttons now. Default is REBOOT (kConfirmPickApply); Left/Right walk
+                            // Cancel -> Power off -> Reboot and wrap; Esc is Cancel exactly as before.
                             if (k == tm::Key::Left) {
                                 leave_confirm_pick = (leave_confirm_pick == om::ui::kConfirmPickCancel)
                                                          ? (uint8_t)om::ui::kConfirmPickApply
@@ -5679,26 +5792,26 @@ extern "C" void app_main(void) {
                                     powerOffSequence(true);   // full save + unmount /int first
                                 } else if (leave_confirm_pick == om::ui::kConfirmPickApply) {
                                     leave_confirm_open = false;
-                                    ESP_LOGI(TAG, "leaving to the stock launcher (confirmed)");
+                                    ESP_LOGI(TAG, "rebooting to the stock launcher (confirmed)");
                                     leaveToLauncher();
                                 } else {
                                     leave_confirm_open = false;
                                     dirty              = true;
-                                    ESP_LOGI(TAG, "leave: cancelled, OM Lite stays");
+                                    ESP_LOGI(TAG, "reboot: cancelled, OM Lite stays");
                                 }
                             } else if (k == tm::Key::Esc) {
                                 leave_confirm_open = false;
                                 dirty              = true;
-                                ESP_LOGI(TAG, "leave: cancelled, OM Lite stays");
+                                ESP_LOGI(TAG, "reboot: cancelled, OM Lite stays");
                             }
                         } else if (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD &&
                             ev.args_keyboard.ascii == 'a') {
                             pressAdvert();   // the advert key still works on the menu
                         } else if (k == tm::Key::Esc) {
                             leave_confirm_open = true;
-                            leave_confirm_pick = om::ui::kConfirmPickApply;   // Leave focused (Filip's choice)
+                            leave_confirm_pick = om::ui::kConfirmPickApply;   // Reboot focused (Filip's choice)
                             dirty              = true;
-                            ESP_LOGI(TAG, "leave: asking first");
+                            ESP_LOGI(TAG, "reboot: asking first");
                         } else if (k == tm::Key::Left || k == tm::Key::Right || k == tm::Key::Up ||
                                    k == tm::Key::Down) {
                             // S516/EST-482: Left/Right move between the three cards (clamped, no wrap);
@@ -5781,6 +5894,13 @@ extern "C" void app_main(void) {
             // ticket: "written at most once a minute and on leaving"). It is still only written when the view
             // moved, so opening and closing the page without touching it writes nothing.
             if (page_now == tm::Page::Map && core.router().current() != tm::Page::Map) saveMapLastView(true);
+            // S526 review (Claude): pick mode belongs to the Map page. Enter/Esc end it (endMapPick); any OTHER
+            // way off the page must not leave it half-active for the next visit or a stale Settings return.
+            if (map_pick && core.router().current() != tm::Page::Map) {
+                map_pick                 = false;
+                map_pick_return_settings = false;
+                ESP_LOGW(TAG, "map: pick mode ended by leaving the Map page");
+            }
             if (leave_confirm_open && core.router().current() != tm::Page::Launcher) leave_confirm_open = false;
         }
 
@@ -6059,14 +6179,16 @@ extern "C" void app_main(void) {
                     if (leave_confirm_open) {
                         om::ui::SettingsView sv;   // 96 B: only the shared sheet's fields are read
                         sv.confirm        = true;
-                        sv.confirm_title  = "Leave OM Lite?";
-                        // S525: both choices named. Measured with the sheet's Face::Body (13 px): 732 px in all,
-                        // wrapping at the sheet's 596 px into 580 + 148 px, two of the three body lines.
-                        sv.confirm_text   = "Leave: restart into the menu. Power off: switch the Tanmatsu off. OM Lite is off the mesh until you start it again.";
-                        sv.confirm_apply  = "Leave";
+                        sv.confirm_title  = "Reboot to launcher?";
+                        // S526 rB (the user: "Leave" reads as leaving the mesh): the action is a REBOOT into
+                        // the launcher. Measured with the sheet's Face::Body (sans_body13): 799 px in all,
+                        // wrapping at the sheet's 596 px (and its 79-byte line buffer) into 521 + 278 px,
+                        // two of the three body lines.
+                        sv.confirm_text   = "Reboot: restart into the launcher menu. Power off: switch the Tanmatsu off. OM Lite is off the mesh until you start it again.";
+                        sv.confirm_apply  = "Reboot";
                         sv.confirm_danger = false;
-                        // S525: the sheet's ONLY third button. Cancel left, Power off middle, Leave right; the
-                        // sheet opens on Leave (Filip's rule for this sheet).
+                        // S525: the sheet's ONLY third button. Cancel left, Power off middle, Reboot right; the
+                        // sheet opens on Reboot (Filip's rule for this sheet).
                         sv.confirm_alt    = "Power off";
                         sv.confirm_pick   = leave_confirm_pick;
                         sv.confirm_cancel = (leave_confirm_pick == om::ui::kConfirmPickCancel);

@@ -70,6 +70,7 @@ uint32_t          s_dropped = 0;
 constexpr uint8_t kPrerenderedEvent = 0xFF;
 int16_t*          s_shutBuf = nullptr;
 int               s_shutN   = 0;
+int               s_shutPeak = 0;   // S526 rB: the pre-rendered buffer's real peak (the play log used to say 0)
 
 uint32_t nowMs() { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -155,7 +156,10 @@ void audioTask(void*) {
     const bool    pre = (req.event == kPrerenderedEvent && s_shutBuf != nullptr && s_shutN > 0);
     const int16_t* src = pre ? s_shutBuf : s_buf;
     const int n = pre ? s_shutN : om::sound::renderSound(soundId, s_buf, s_bufSamples, &info);
-    if (pre) info.samples = s_shutN;
+    if (pre) {
+      info.samples = s_shutN;
+      info.peak    = s_shutPeak;   // S526 rB: the real peak of the pre-rendered buffer, not the unused RenderInfo's 0
+    }
     const int64_t renderUs = esp_timer_get_time() - renderStart;
     if (n <= 0) {
       ESP_LOGW(TAG, "render failed for sound %u", (unsigned)soundId);
@@ -270,7 +274,14 @@ bool begin() {
         s_shutN   = 0;
       }
     }
-    ESP_LOGI(TAG, "shutdown phrase %s (%d samples)", s_shutN > 0 ? "pre-rendered" : "NOT pre-rendered", s_shutN);
+    // S526 rB: measure the buffer's real peak once, here, so the play log can report it instead of 0.
+    s_shutPeak = 0;
+    for (int i = 0; i < s_shutN; ++i) {
+      const int v = s_shutBuf[i] < 0 ? -(int)s_shutBuf[i] : (int)s_shutBuf[i];
+      if (v > s_shutPeak) s_shutPeak = v;
+    }
+    ESP_LOGI(TAG, "shutdown phrase %s (%d samples, peak %d)", s_shutN > 0 ? "pre-rendered" : "NOT pre-rendered",
+             s_shutN, s_shutPeak);
   }
   s_lastPlayMs = nowMs() - tm::soundcfg::kSoundMinGapMs;
   s_ready      = true;

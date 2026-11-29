@@ -262,53 +262,73 @@ void drawConfirmSheet(Screen& s, const SettingsView& v) {
         while (*p == ' ') ++p;
     }
 
-    if (v.confirm_alt == nullptr) {
-        // Cancel on the LEFT, Apply on the right: the L2's EST-422 rule, and the only filled plate on the
-        // screen is the applying key. S515/EST-467: the sheet OPENS on Cancel — the gold 2 px ring shows where
-        // Enter will land, so a key pressed out of habit cannot delete anything.
-        const int bw = 148, bh = 42;
-        const int by = y1 - bh - 16;
-        const int cx = x1 - 22 - 2 * bw - 12;
-        s.fillRect(cx, by, bw, bh, kPanel2);
-        s.frame(cx, by, bw, bh, 1, kLine);
-        if (v.confirm_cancel) s.frame(cx - 2, by - 2, bw + 4, bh + 4, 2, kAcc);
-        drawText(s, Face::Body, cx + 16, textBaseline(s, Face::Body, by, bh), "Cancel", kInk);
-        drawKeyCap(s, cx + bw - 46, by + 12, 34, 18, "esc", kDim);
+    // S526 rB (the user: "some are highlighted, making it seem like they are already selected when in
+    // fact they are not"): EVERY button is the SAME plate (kPanel2), the SAME 1 px kLine frame and the SAME
+    // kInk label. Only the FOCUSED one differs: a lit kSelBg2 plate plus the 2 px gold ring. The Enter cap
+    // follows the focus; the esc cap stays on Cancel. confirm_danger no longer colours anything (the field is
+    // kept because main.cpp still sets it for the repeater's Reboot sheet).
+    const int bh = 42;
+    const int by = y1 - bh - 16;
+    auto plate = [&](int x, int w, bool focused) {
+        s.fillRect(x, by, w, bh, focused ? (uint16_t)kSelBg2 : (uint16_t)kPanel2);
+        s.frame(x, by, w, bh, 1, kLine);
+        if (focused) s.frame(x - 2, by - 2, w + 4, bh + 4, 2, kAcc);
+    };
+    auto label = [&](int x, const char* text) {
+        drawText(s, Face::Body, x + 16, textBaseline(s, Face::Body, by, bh), text, kInk);
+    };
 
+    if (v.confirm_alt == nullptr) {
+        // Cancel on the LEFT, Apply on the right (the L2's EST-422 rule). S515/EST-467: the sheet OPENS on
+        // Cancel, so the ring starts there.
+        // Widths measured with sans_body13 at 13 px: "Cancel" 44, "Pick on map" 80 (the longest apply label),
+        // "Enter" cap 44, "esc" cap 34. bw 160 leaves 6 px after Cancel before BOTH caps, and 8 px after
+        // "Pick on map" before the Enter cap.
+        const int bw = 160;
+        const int cx = x1 - 22 - 2 * bw - 12;
         const int ax = x1 - 22 - bw;
-        s.fillRect(ax, by, bw, bh, v.confirm_danger ? (uint16_t)0x5a1a1a : (uint16_t)kSelBg2);
-        s.frame(ax, by, bw, bh, 1, v.confirm_danger ? (uint16_t)0xF800 : (uint16_t)kAcc);
-        if (!v.confirm_cancel) s.frame(ax - 2, by - 2, bw + 4, bh + 4, 2, kAcc);
-        drawText(s, Face::Body, ax + 16, textBaseline(s, Face::Body, by, bh),
-                 v.confirm_apply != nullptr ? v.confirm_apply : "Apply", kAccInk);
-        drawKeyCap(s, ax + bw - 56, by + 12, 44, 18, "Enter", v.confirm_danger ? (uint16_t)0xF800 : kAcc);
+
+        plate(cx, bw, v.confirm_cancel);
+        label(cx, "Cancel");
+        // The esc cap stays on Cancel. When Cancel has the focus it also carries the Enter cap, so the two
+        // caps sit side by side: esc [bw-94, bw-60], Enter [bw-56, bw-12].
+        if (v.confirm_cancel) {
+            drawKeyCap(s, cx + bw - 94, by + 12, 34, 18, "esc", kDim);
+            drawKeyCap(s, cx + bw - 56, by + 12, 44, 18, "Enter", kAcc);
+        } else {
+            drawKeyCap(s, cx + bw - 46, by + 12, 34, 18, "esc", kDim);
+        }
+
+        plate(ax, bw, !v.confirm_cancel);
+        label(ax, v.confirm_apply != nullptr ? v.confirm_apply : "Apply");
+        if (!v.confirm_cancel) drawKeyCap(s, ax + bw - 56, by + 12, 44, 18, "Enter", kAcc);
     } else {
-        // S525: the optional THREE-button row, used only by the Launcher's "Leave OM Lite?" sheet. Cancel stays
-        // on the left and Apply on the right (so the old two-button habits still land where they did); the
-        // caller's alt sits between them. Only the Apply plate is filled; the gold 2 px ring is `confirm_pick`.
-        const int bw = 120, bh = 42, gap = 12;
-        const int by = y1 - bh - 16;
+        // S525: the optional THREE-button row, used only by the Launcher's "Reboot to launcher?" sheet. Cancel
+        // stays on the left and Apply on the right; the caller's alt sits between them. S526 rB: all three are
+        // kPanel2/kLine/kInk; only `confirm_pick` is lit and ringed.
+        // Widths measured with sans_body13: "Cancel" 44, "Power off" 62, "Reboot" 46; Enter cap 44, esc 34.
+        // bw 158 leaves 4 px after Cancel before the dual caps and 40 px after "Reboot".
+        const int bw = 158, gap = 12;
         const int bx = x1 - 22 - 3 * bw - 2 * gap;
         const int mx = bx + bw + gap;
         const int ax = mx + bw + gap;
 
-        s.fillRect(bx, by, bw, bh, kPanel2);
-        s.frame(bx, by, bw, bh, 1, kLine);
-        if (v.confirm_pick == kConfirmPickCancel) s.frame(bx - 2, by - 2, bw + 4, bh + 4, 2, kAcc);
-        drawText(s, Face::Body, bx + 16, textBaseline(s, Face::Body, by, bh), "Cancel", kInk);
-        drawKeyCap(s, bx + bw - 46, by + 12, 34, 18, "esc", kDim);
+        plate(bx, bw, v.confirm_pick == kConfirmPickCancel);
+        label(bx, "Cancel");
+        if (v.confirm_pick == kConfirmPickCancel) {
+            drawKeyCap(s, bx + bw - 94, by + 12, 34, 18, "esc", kDim);
+            drawKeyCap(s, bx + bw - 56, by + 12, 44, 18, "Enter", kAcc);
+        } else {
+            drawKeyCap(s, bx + bw - 46, by + 12, 34, 18, "esc", kDim);
+        }
 
-        s.fillRect(mx, by, bw, bh, kPanel2);
-        s.frame(mx, by, bw, bh, 1, kLine);
-        if (v.confirm_pick == kConfirmPickAlt) s.frame(mx - 2, by - 2, bw + 4, bh + 4, 2, kAcc);
-        drawText(s, Face::Body, mx + 16, textBaseline(s, Face::Body, by, bh), v.confirm_alt, kInk);
+        plate(mx, bw, v.confirm_pick == kConfirmPickAlt);
+        label(mx, v.confirm_alt);
+        if (v.confirm_pick == kConfirmPickAlt) drawKeyCap(s, mx + bw - 56, by + 12, 44, 18, "Enter", kAcc);
 
-        s.fillRect(ax, by, bw, bh, (uint16_t)kSelBg2);
-        s.frame(ax, by, bw, bh, 1, (uint16_t)kAcc);
-        if (v.confirm_pick == kConfirmPickApply) s.frame(ax - 2, by - 2, bw + 4, bh + 4, 2, kAcc);
-        drawText(s, Face::Body, ax + 16, textBaseline(s, Face::Body, by, bh),
-                 v.confirm_apply != nullptr ? v.confirm_apply : "Apply", kAccInk);
-        drawKeyCap(s, ax + bw - 56, by + 12, 44, 18, "Enter", kAcc);
+        plate(ax, bw, v.confirm_pick == kConfirmPickApply);
+        label(ax, v.confirm_apply != nullptr ? v.confirm_apply : "Apply");
+        if (v.confirm_pick == kConfirmPickApply) drawKeyCap(s, ax + bw - 56, by + 12, 44, 18, "Enter", kAcc);
     }
 }
 

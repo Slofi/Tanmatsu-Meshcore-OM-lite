@@ -58,6 +58,9 @@ struct MapView {
     int32_t my_lat_e6      = 0;
     int32_t my_lon_e6      = 0;
     bool    show_my_centre = false;
+    // S526 rB: PICK MODE. The centre crosshair gets the steady (not 2 s) centre mark, the top edge says what
+    // Enter does, and the hint bar carries only move/zoom/save/cancel. The panel is closed, so it is full width.
+    bool    picking        = false;
 
     // The transmission menu and its two sheets. The rows/lines are file-scope buffers in main.cpp (no large
     // object on a task stack); this view only points at them.

@@ -755,7 +755,19 @@ void drawMap(Screen& s, const MapView& v) {
         s.frame(cx - 3, cy - 3, 6, 6, 1, kAcc);
         // S525 r4: after 'p' the centre that was just taken is marked for 2 s: a 1 px accent ring round the
         // permanent crosshair, so the user sees exactly which point became "me". Nothing is drawn after that.
-        if (v.show_my_centre) s.ring(cx, cy, 10, 1, (uint16_t)kAcc);
+        // S526 rB: in PICK MODE the same ring is drawn STEADY, because the crosshair is the thing being placed.
+        if (v.show_my_centre || v.picking) s.ring(cx, cy, 10, 1, (uint16_t)kAcc);
+        if (v.picking) {
+            // The one line that says what the cross is for. A small plate keeps it readable over tiles.
+            static const char* kPickLine = "Pick my position: move the cross, Enter saves";
+            const Font* pf  = fontFor(Face::Hint);
+            const int   ptw = (pf != nullptr && pf->ready()) ? pf->textWidth(kPickLine) : 240;
+            const int   px0 = kMapAreaX + 8;
+            const int   py0 = kMapAreaY + 6;
+            drawRoundedRect(s, px0, py0, ptw + 20, 22, 4, kPanel2);
+            s.frame(px0, py0, ptw + 20, 22, 1, kLine);
+            drawText(s, Face::Hint, px0 + 10, textBaseline(s, Face::Hint, py0, 22), kPickLine, kAcc);
+        }
         composed_us = (long)(esp_timer_get_time() - t0);
         g_trace_compose_ms = composed_us / 1000;
     }
@@ -797,9 +809,12 @@ void drawMap(Screen& s, const MapView& v) {
                  panel_count, composed_us / 1000);
     }
 
-    // S524 r8: three states, each with the keys that actually work there. The MAP focus keeps all four
-    // arrows panning; the LIST focus picks and opens the transmission menu.
-    if (v.menu_open || v.sheet != 0) {
+    // S526 rB: PICK MODE has its own four chips and nothing else (the panel is closed; the menu cannot open).
+    if (v.picking) {
+        static const HintItem hints[] = {
+            {"dpad", "move"}, {"+/-", "zoom"}, {"Enter", "save"}, {"esc", "cancel"}};
+        drawHintBar(s, tm::Page::Map, hints, 4);
+    } else if (v.menu_open || v.sheet != 0) {
         static const HintItem hints[] = {{"up/dn", "move"}, {"Enter", "choose"}, {"esc", "back"}};
         drawHintBar(s, tm::Page::Map, hints, 3);
     } else if (v.panel_open && v.list_focus) {
