@@ -309,6 +309,7 @@ void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
     if (lab_y > 0 && lab_y < pane_bot) {
         drawText(s, Face::Meta, x, lab_y, "SETTINGS", kDim);
         if (!settings_pane) drawText(s, Face::Hint, x + rw - kTmRingInset - 62, lab_y, "↓ open", kAcc);
+        else drawText(s, Face::Hint, x + rw - kTmRingInset - 62, lab_y, "↑ info", kAcc);   // S526 v105
     }
     for (int row = 0; row < (int)om::rptr::kSetRowCount; ++row) {
         const int cy = y0 + kSetRowsY + row * kSetRowH - s_status_scroll;

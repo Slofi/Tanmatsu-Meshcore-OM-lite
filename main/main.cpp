@@ -4737,7 +4737,9 @@ extern "C" void app_main(void) {
                             } else if (k == tm::Key::Up || k == tm::Key::Down) {
                                 const int step = k == tm::Key::Down ? 1 : -1;
                                 g_rptr_set_focus += step;
-                                if (g_rptr_set_focus < 0) g_rptr_set_focus = 0;
+                                // S526 v105 (Claude; Filip: "when I scroll to the top of the RPTR mng list, this
+                                // info page is seen"): Up from the first settings row goes back to -1, the stats.
+                                if (g_rptr_set_focus < -1) g_rptr_set_focus = -1;
                                 if (g_rptr_set_focus >= row_count) g_rptr_set_focus = row_count - 1;
                                 // The TX power draft starts from the repeater's OWN value; unread stays unread
                                 // (-1) until the first step, so the row cannot show a number nobody answered.
