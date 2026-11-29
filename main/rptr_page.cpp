@@ -17,7 +17,9 @@ namespace {
 
 const char* modeRight(const RptrView& v, char* buf, size_t cap) {
     if (v.mode == RptrMode::Status) {
-        snprintf(buf, cap, "status%s", v.status_pending ? " · waiting" : "");
+        // S526 (Claude): the status view is full screen without the list, so the head names the repeater.
+        snprintf(buf, cap, "%s · status%s", v.target != nullptr && v.target[0] ? v.target : "repeater",
+                 v.status_pending ? " · waiting" : "");
         return buf;
     }
     if (v.mode == RptrMode::Login) {
@@ -203,7 +205,10 @@ void drawSetRow(Screen& s, const RptrView& v, int x, int rw, int row, int y0) {
     } else {
         s.hline(x, right, y1, kRowLine);
     }
-    drawText(s, Face::Body, x, y0 + 5, om::rptr::setRowLabel(row), focused ? kAccInk : kInk);
+    // S526 (Claude): drawText takes the BASELINE, so y0 + 5 drew the label above its own band (Filip: "the
+    // selection box is miss-aligned"). Centre both texts in the row the way the text fields do.
+    drawText(s, Face::Body, x, textBaseline(s, Face::Body, y0, kSetRowH), om::rptr::setRowLabel(row),
+             focused ? kAccInk : kInk);
 
     char value[64] = "\xe2\x80\xa6";   // U+2026: "not read yet", the ticket's own glyph
     if (v.set != nullptr) {
@@ -215,7 +220,8 @@ void drawSetRow(Screen& s, const RptrView& v, int x, int rw, int row, int y0) {
             snprintf(value, sizeof(value), "\xe2\x80\xa6");
         }
     }
-    drawTextClipped(s, Face::Kv, x + 150, y0 + 6, right - (x + 150) - 6, value, focused ? kAcc : kDim);
+    drawTextClipped(s, Face::Kv, x + 150, textBaseline(s, Face::Kv, y0, kSetRowH), right - (x + 150) - 6, value,
+                    focused ? kAcc : kDim);
 }
 
 void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
@@ -367,8 +373,13 @@ void drawRptr(Screen& s, const RptrView& v) {
     const int list_x0 = kTmPad;
     const int list_x1 = kTmPad + kTmListW;
 
-    // The list stays visible in every mode: the login and status pages open BESIDE it, so Esc has somewhere
-    // to go back to and the user always sees which repeater is open.
+    // The list stays visible while choosing and logging in. S526 (Claude; Filip: "when logged-in into a RPTR,
+    // it should take the whole screen, no need to see RPTR list at that time"): the logged-in status view takes
+    // the whole width; the page head names the repeater (modeRight) and Esc still logs out back to the list.
+    if (v.mode == RptrMode::Status) {
+        const int fx = kTmPad + 8;
+        drawStatusDetail(s, v, fx, W - kTmPad - fx, work_top);
+    } else {
     drawFoundRows(s, v, list_x0, list_x1, work_top + 44);
     drawText(s, Face::Meta, list_x0, work_top + 18, "REPEATERS", kDim);
     {
@@ -396,10 +407,9 @@ void drawRptr(Screen& s, const RptrView& v) {
 
     if (v.mode == RptrMode::Login)
         drawLoginDetail(s, v, x, rw, work_top);
-    else if (v.mode == RptrMode::Status)
-        drawStatusDetail(s, v, x, rw, work_top);
     else
         drawListDetail(s, v, x, rw, work_top);
+    }
 
     HintItem hints[5];
     int n = 0;
