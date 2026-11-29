@@ -100,6 +100,11 @@ int wrapPopupLines(const Font* f, const char* text, int maxw, char out[3][96]) {
     return n;
 }
 
+// S526 (Filip): the new-message pop-up and the one notice sit in the UPPER LEFT, 8 px in from the edge and 8 px
+// under the status bar, not in the centre where they hid the map and its traces.
+constexpr int kPopupCornerX = 8;
+constexpr int kPopupCornerY = kTmStatusH + 8;
+
 void drawMessagePopup(Screen& s, const MsgPopupView& v) {
     const int W = kTmW, H = kTmH;
 
@@ -109,8 +114,12 @@ void drawMessagePopup(Screen& s, const MsgPopupView& v) {
     int         n  = wrapPopupLines(bf, v.text, pw - 48, lines);
 
     const int ph = 20 + 26 + n * 22 + (v.extra > 0 ? 22 : 0) + 16;
-    const int px = (W - pw) / 2;
-    const int py = (H - ph) / 2;
+    // S526 (Filip: "should be displayed in a upper left corner, not at the center, as it blocks the map view
+    // and I cant see the traces"): top-left, just under the status bar. Size unchanged.
+    (void)W;
+    (void)H;
+    const int px = kPopupCornerX;
+    const int py = kPopupCornerY;
 
     drawRoundedRect(s, px, py, pw, ph, 8, kPanel2);
     s.frame(px, py, pw, ph, 2, kAcc);
@@ -129,8 +138,8 @@ void drawMessagePopup(Screen& s, const MsgPopupView& v) {
 
 // ---- the volume pop-up (S516/EST-478) -------------------------------------------------------------
 // main.cpp owns the key decision and calls volumePopupPress() on every press; this slot is the display.
-// The plate sits just above the hint bar. The message pop-up is centred and at most 150 px tall, so its
-// lowest edge is ~315 px while this plate starts at 390 px: both fit, neither hides the other.
+// The plate sits just above the hint bar. The message pop-up is top-left since S526 and at most 150 px tall, so its
+// lowest edge is ~184 px while this plate starts at 390 px: both fit, neither hides the other.
 tm::volume::VolumePopup g_volume;
 bool                    g_volume_master_on = true;
 
@@ -587,8 +596,9 @@ void drawHintBar(Screen& s, tm::Page active, const HintItem* hints, int hint_cou
         int         pw = tw + 64;
         if (pw < 360) pw = 360;
         if (pw > W - 2 * kTmPad) pw = W - 2 * kTmPad;
-        const int px = (W - pw) / 2;
-        const int py = (H - ph) / 2;
+        // S526 (Filip): top-left like the message pop-up, so the map centre (and its traces) stays clear.
+        const int px = kPopupCornerX;
+        const int py = kPopupCornerY;
         drawRoundedRect(s, px, py, pw, ph, 8, kPanel2);
         s.frame(px, py, pw, ph, 2, kAcc);
         const int tx = (tw + 64 <= pw) ? px + (pw - tw) / 2 : px + 32;
