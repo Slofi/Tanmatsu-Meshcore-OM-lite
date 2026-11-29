@@ -359,6 +359,8 @@ static void leaveToLauncher() {
     g_screen.clear(kBg);
     drawTextCentred(g_screen, Face::Row, kTmW / 2, 236, "Back to the menu", kInk);
     drawTextCentred(g_screen, Face::Body, kTmW / 2, 268, "The device restarts to switch apps.", kDim);
+    // S526 (Filip: "no 'fish' on the restart screen?"): the same farewell as the power-off frame, same place.
+    drawTextCentred(g_screen, Face::Body, kTmW / 2, 300, "So long, and thanks for all the fish.", kAcc);
     const bool shown = g_screen.present();
     ESP_LOGI(TAG, "back-to-the-menu frame drawn (panel blit %s)", shown ? "ok" : "REFUSED");
     powerCycleC6();          // hand the launcher a C6 it can attach to; the message stays on screen
