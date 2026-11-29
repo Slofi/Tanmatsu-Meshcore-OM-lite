@@ -159,12 +159,10 @@ void drawSettings(Screen& s, const SettingsView& v) {
         s.fillRect(fx, fy, fw, field_h, kFieldBg);
         s.frame(fx, fy, fw, field_h, 2, kAcc);
 
-        const int bl = textBaseline(s, Face::Row, fy, field_h);
-        drawText(s, Face::Row, fx + 14, bl, v.draft != nullptr ? v.draft : "", kInk);
-        // A caret after the draft: the composer's own "there is room for more" cue.
-        const Font* rf = fontFor(Face::Row);
-        const int   tx = fx + 14 + (rf && rf->ready() ? rf->textWidth(v.draft != nullptr ? v.draft : "") : 0);
-        s.vline(tx + 2, fy + 14, fy + field_h - 14, kAcc);
+        // S526 rG (2d): the shared painter puts the 2 px caret AT THE CURSOR and scrolls the draft so it
+        // stays visible (the old code always drew the caret after the last glyph).
+        drawTextField(s, Face::Row, fx + 14, fy, field_h, fw - 28,
+                      v.draft != nullptr ? v.draft : "", v.draft_cursor, kInk, false);
 
         char count[32];
         snprintf(count, sizeof(count), "%u / %u", (unsigned)v.draft_len, (unsigned)v.sub_max);

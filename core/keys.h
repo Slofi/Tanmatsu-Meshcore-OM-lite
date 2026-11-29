@@ -30,7 +30,7 @@ namespace tm {
 
 enum class Key : uint16_t {
   None = 0,
-  Up, Down, Left, Right, Enter, Esc, Backspace, Tab,
+  Up, Down, Left, Right, Home, End, Enter, Esc, Backspace, Tab,
   SymX, SymTriangle, SymSquare, SymCircle, SymCloud, SymDiamond,
   VolUp, VolDown,
   Char,
@@ -64,6 +64,10 @@ constexpr KeyEntry kKeys[] = {
     {Key::Down, "down", 5},        // [key] nav key=5
     {Key::Left, "left", kUnlogged},
     {Key::Right, "right", kUnlogged},
+    // S526 rG: the BSP's navigation enum HAS Home (6) and End (7) (badge-bsp/bsp/input.h:162-163). They were
+    // never logged on this glass, so their codes stay kUnlogged; mapKey() wires the BSP enum values directly.
+    {Key::Home, "home", kUnlogged},
+    {Key::End, "end", kUnlogged},
     {Key::Enter, "enter", 13},      // [key] nav key=13
     {Key::Esc, "esc", kUnlogged},
     {Key::Backspace, "backspace", kUnlogged},

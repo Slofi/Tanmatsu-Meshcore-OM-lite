@@ -166,9 +166,20 @@ void drawNodes(Screen& s, const NodesView& v) {
 
     const char* query     = (v.query != nullptr) ? v.query : "";
     const bool  has_query = query[0] != 0;
-    drawTextClipped(s, Face::Body, bar_x0 + 12, textBaseline(s, Face::Body, bar_y, bar_h),
-                    bar_w - 12 - 84, has_query ? query : "search nodes",
-                    has_query ? (uint16_t)kInk : (uint16_t)kDimmer);
+    if (has_query) {
+        if (v.search_focused)
+            drawTextField(s, Face::Body, bar_x0 + 12, bar_y, bar_h, bar_w - 12 - 84, query, v.query_cursor,
+                          kInk, false);
+        else
+            drawTextClipped(s, Face::Body, bar_x0 + 12, textBaseline(s, Face::Body, bar_y, bar_h),
+                            bar_w - 12 - 84, query, kInk);
+    } else {
+        drawText(s, Face::Body, bar_x0 + 12, textBaseline(s, Face::Body, bar_y, bar_h), "search nodes",
+                 kDimmer);
+        // S526 rG (2d): the caret appears only while the bar owns the keys.
+        if (v.search_focused)
+            drawTextField(s, Face::Body, bar_x0 + 12, bar_y, bar_h, bar_w - 12 - 84, "", 0, kInk, false);
+    }
     char count[32];
     // "N of M": M is the VIEW's row count (the rows the filter holds), not the whole table — otherwise the
     // Radio view would read "10 of 412" and look like a broken search.

@@ -154,13 +154,11 @@ void drawLoginDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
     const size_t n = v.password_len < sizeof(dots) - 1 ? v.password_len : sizeof(dots) - 1;
     for (size_t i = 0; i < n; ++i) dots[i] = '.';
     dots[n] = '\0';
-    if (n == 0) {
-        drawText(s, Face::Row, x + 14, textBaseline(s, Face::Row, y, field_h), "", kInk);
+    if (n == 0)
         drawText(s, Face::Meta, x + 14, textBaseline(s, Face::Meta, y, field_h), "type the password",
                  kDimmer);
-    } else {
-        drawText(s, Face::Row, x + 14, textBaseline(s, Face::Row, y, field_h), dots, kInk);
-    }
+    // S526 rG (2d): the caret moves BETWEEN the dots; the view never carries the password itself.
+    drawTextField(s, Face::Row, x + 14, y, field_h, rw - 24, dots, v.password_cursor, kInk, false);
     y += field_h + 16;
     char line[96];
     snprintf(line, sizeof(line), "%u / %d characters · Enter logs in · Esc back", (unsigned)v.password_len,
@@ -342,20 +340,20 @@ void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
         s.frame(x - 8, fy, rw, field_h, 2, kAcc);
         snprintf(line, sizeof(line), "%s", v.set_edit_label != nullptr ? v.set_edit_label : "");
         drawText(s, Face::Hint, x - 2, fy - 16, line, kDim);
-        char shown[80];
         if (v.set_focus >= 0 && om::rptr::setRowIsPassword(v.set_focus)) {
-            // S526 rE: the Admin password field is drawn as dots, never as the typed text.
+            // S526 rE: the Admin password field is drawn as dots, never as the typed text. S526 rG: the caret
+            // moves between the dots like every other field.
             const char* typed = v.set_edit_text != nullptr ? v.set_edit_text : "";
             size_t      n     = strlen(typed);
             if (n > (size_t)om::rptr::kPasswordMax) n = (size_t)om::rptr::kPasswordMax;
-            size_t o = 0;
-            for (size_t i = 0; i < n; ++i) shown[o++] = '.';
-            shown[o++] = '_';
-            shown[o]   = '\0';
+            char dots[80];
+            for (size_t i = 0; i < n; ++i) dots[i] = '.';
+            dots[n] = '\0';
+            drawTextField(s, Face::Row, x + 6, fy, field_h, rw - 20, dots, v.set_edit_cursor, kInk, false);
         } else {
-            snprintf(shown, sizeof(shown), "%s_", v.set_edit_text != nullptr ? v.set_edit_text : "");
+            drawTextField(s, Face::Row, x + 6, fy, field_h, rw - 20,
+                          v.set_edit_text != nullptr ? v.set_edit_text : "", v.set_edit_cursor, kInk, false);
         }
-        drawTextClipped(s, Face::Row, x + 6, textBaseline(s, Face::Row, fy, field_h), rw - 20, shown, kInk);
         drawText(s, Face::Hint, x - 2, fy + field_h + 4, "Enter sends · Esc cancels",
                  kDimmer);
     }
@@ -386,16 +384,13 @@ void drawRptr(Screen& s, const RptrView& v) {
     {
         // S526 rE: the SCAN chip is gone (a box that could not be pressed; `s` scans and the hint bar says
         // so). In its place, right-aligned on the REPEATERS line: the count, plus how many rows answered the
-        // CURRENT scan while/after a scan. "Listening…" still lives in the detail pane where it always did.
-        const int count    = v.found != nullptr ? v.found->count : 0;
-        const int answered = v.found != nullptr ? v.found->answeredCount() : 0;
+        // CURRENT scan while/after a scan. S526 rG: when the contact table does not fit, it says the REAL total
+        // ("64 of 82 repeaters"), one home for the rule in core/rptr_model.cpp.
+        const int  count    = v.found != nullptr ? v.found->count : 0;
+        const int  answered = v.found != nullptr ? v.found->answeredCount() : 0;
+        const bool scanning = v.found != nullptr && (v.found->listening || v.found->scanned);
         char state[64];
-        if (v.found != nullptr && (v.found->listening || v.found->scanned)) {
-            snprintf(state, sizeof(state), "%d repeater%s \xC2\xB7 %d answered", count, count == 1 ? "" : "s",
-                     answered);
-        } else {
-            snprintf(state, sizeof(state), "%d repeater%s", count, count == 1 ? "" : "s");
-        }
+        om::rptr::headerText(state, sizeof(state), count, v.found_total, scanning, answered);
         drawTextRight(s, Face::Meta, list_x1 - kTmRingInset, work_top + 18, state, kDim);
     }
     if (v.found != nullptr && v.found->count == 0 && !v.found->listening) {

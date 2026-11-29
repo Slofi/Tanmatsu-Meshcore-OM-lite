@@ -51,6 +51,10 @@ char              s_sessionPassword[rptr::kPasswordMax + 1] = "";
 bool              s_pwTwoArg = false;   // the password line in flight is the <old> <new> form
 uint32_t          s_statusSentMs = 0;
 uint32_t          s_statusDeadlineMs = 0;
+// S526 rG (1a/1c): the number of type-2 contacts seen by the last merge (the header's total) and the last
+// summary's N, so "rptr: list full: N ..." is printed ONLY when N changes, not on every 2 s pass.
+int               s_contactRepeaters = 0;
+int               s_missingLogged = -1;
 
 // EST-470: part 2a's settings. ONE CLI line in flight, one read ladder, one last answer for the glass.
 rptr::Settings    s_settings;
@@ -254,14 +258,33 @@ void mergeContacts() {
             ++n;
         }
     }
-    if (n == 0) return;
     lock();
+    s_contactRepeaters = (int)n;
+    int listed = 0;
     for (size_t i = 0; i < n; ++i) {
         const rptr::AddOutcome out =
             s_found.upsertContact(rows[i].pub, rows[i].name, rows[i].favourite, rows[i].heard_at, nowMs());
-        if (out.at < 0) {
+        if (out.at >= 0) {
+            ++listed;
+            if (out.evicted) {
+                // S526 v106 (Claude, review of rG): a contact pushing out a lower-priority contact is logged too.
+                ESP_LOGI("rptr", "rptr: list full: %02x%02x%02x listed, evicted %02x%02x%02x (lower priority)",
+                         rows[i].pub[0], rows[i].pub[1], rows[i].pub[2], out.evictedPrefix[0],
+                         out.evictedPrefix[1], out.evictedPrefix[2]);
+            }
+        } else if (s_found.refusalShouldLog(rows[i].pub)) {
+            // S526 rG (1b): ONCE per contact per list lifetime. The ledger is in FoundList, so the 2 s merge
+            // pass cannot repeat this line, and begin() clears it for the next scan.
             ESP_LOGW("rptr", "rptr: list full: %02x%02x%02x refused (contact, no room; %d rows)",
                      rows[i].pub[0], rows[i].pub[1], rows[i].pub[2], s_found.count);
+        }
+    }
+    const int missing = (int)n - listed;
+    if (missing != s_missingLogged) {
+        s_missingLogged = missing;
+        if (missing > 0) {
+            ESP_LOGW("rptr", "rptr: list full: %d repeater contacts not listed (%d rows)", missing,
+                     s_found.count);
         }
     }
     unlock();
@@ -333,6 +356,7 @@ bool scanStart() {
     if (!mc::queueRptrFrame(frame, n)) return false;
     lock();
     s_found.begin(tag, nowMs());
+    s_missingLogged = -1;   // S526 rG: the list was rebuilt, so the summary may speak again
     unlock();
     ESP_LOGI("rptr", "scan: discover tag %08lx, listening %lu ms", (unsigned long)tag,
              (unsigned long)rptr::kScanWindowMs);
@@ -736,7 +760,11 @@ bool onCliAnswer(const meshcore::View& pkt) {
     const bool pw_line  = pending && rptr::cliLineIsPassword(s_cli.line);
     const bool pw_reply = rptr::passwordAnswerOk(reply.text);
     const bool pw_ok    = pw_line && pw_reply;
-    const bool bad      = pw_line ? !pw_ok : (rptr::cliAnswerKind(reply.text) != rptr::CliAnswer::Ok);
+    // S526 rG (3): only `clock sync` may turn this one answer into a calm note. Everything else keeps the
+    // old Error verdict, so the same text on another line is still red.
+    const bool clock_already = pending && rptr::cliClockAlreadySet(s_cli.line, reply.text);
+    const bool bad      = pw_line ? !pw_ok
+                                  : (rptr::cliAnswerKind(reply.text) != rptr::CliAnswer::Ok && !clock_already);
     char       new_pw[rptr::kPasswordMax + 1] = "";
     if (pw_line && s_cli.line[8] == ' ') {
         // The new password is the whole argument of `password <new>`, and what follows <old> in the two-arg form.
@@ -764,6 +792,9 @@ bool onCliAnswer(const meshcore::View& pkt) {
         s_settings.passwordChanged = pw_ok;
         ++s_settingsSerial;
         noteAnswer(rptr::passwordAnswerText(pw_ok, reply.text), !pw_ok);
+    } else if (!pw_reply && clock_already) {
+        // S526 rG (3): the repeater's clock is already set — a calm note, never a red error.
+        noteAnswer("clock already set", false);
     } else if (!pw_reply && (!was_read || bad)) {
         noteAnswer(reply.text, bad);
     }
@@ -834,6 +865,7 @@ bool lastAnswerBad() { return s_answerBad; }
 uint32_t answerSerial() { return s_answerSerial; }
 
 const rptr::FoundList& found() { return s_found; }
+int repeaterContactTotal() { return s_contactRepeaters; }
 const rptr::LoginMachine& login() { return s_login; }
 const rptr::Status& status() { return s_status; }
 uint32_t statusSerial() { return s_statusSerial; }

@@ -63,6 +63,7 @@ struct SettingsView {
   const char* sub_title = "Name";
   const char* draft = "";
   size_t draft_len = 0;
+  size_t draft_cursor = 0;   // S526 rG: caret byte index into draft
   // The shared text field's own rules, per page (S514/EST-446): what may be typed, and the counter's
   // maximum. Defaults keep EST-445's node-name editor exactly as it was.
   const char* sub_hint = "Allowed: letters, digits, space; no [ ] \\ : , ? *";

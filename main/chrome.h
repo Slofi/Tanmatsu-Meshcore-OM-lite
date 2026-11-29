@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 
+#include "font.h"        // S526 rG: Face for the shared text-field painter
 #include "msg_popup.h"   // S515/EST-467: the pop-up's decisions (pure, host-tested)
 #include "pages.h"
 #include "screen.h"
@@ -62,6 +63,12 @@ void drawEnterKeyCap(Screen& s, int x, int y, int w, int h, uint16_t ink);
 // Set from the task that decides; drawn only by the main task.
 void noticeSet(const char* text, uint32_t ttl_ms);
 void noticeClear();
+
+// S526 rG (2d): ONE text-field painter. Draws the text, scrolls it so the CARET (byte index into `text`) stays
+// visible, and draws a 2 px caret in the field's own ink. `dots` is the password form: one '.' per typed byte and
+// the caret still moves between them. `y0`/`h` are the field box; the baseline is this app's textBaseline().
+void drawTextField(Screen& s, Face face, int x, int y0, int h, int max_w, const char* text, size_t cursor,
+                   uint16_t colour, bool dots);
 
 // ------------------------------------------------------------------------ the new-message pop-up (S515/EST-467)
 // The SAME one-slot pattern as the notice, and the SAME reader/writer split: the RADIO task publishes a

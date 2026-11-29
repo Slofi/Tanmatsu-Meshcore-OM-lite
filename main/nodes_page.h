@@ -41,6 +41,7 @@ struct NodesView {
     // S514/EST-449: the search bar is the list's top row. `query` is the live filter text (null/empty =
     // all nodes) and `search_focused` means the BAR owns the keys, so no row is drawn as selected.
     const char* query = nullptr;
+    size_t      query_cursor = 0;   // S526 rG: caret byte index into query
     bool        search_focused = false;
 
     // S514/EST-455: the node menu of the FOCUSED row. `menu_focus` is a row index inside core/node_menu.h's

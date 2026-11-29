@@ -357,6 +357,114 @@ void testFoundListOrder() {
     }
 }
 
+// S526 rG (1a-1d): contacts compete for the 64 rows. Armed: v105 kept the first 64 contacts in table order,
+// so the three favourites at the END, the recently-heard newcomer and the single refusal line all fail there.
+void testFoundListPriority() {
+    using om::rptr::AddOutcome;
+    using om::rptr::FoundList;
+
+    // (1) 82 contacts with THREE favourites at the END: all three must be listed.
+    {
+        FoundList l;
+        l.begin(0xC0FFEEu, 1000);
+        for (int i = 0; i < 82; i++) {
+            uint8_t pub[32] = {0};
+            pub[0] = (uint8_t)(0x20 + i);
+            pub[1] = 0x7A;
+            const bool fav = i >= 79;
+            const AddOutcome c = l.upsertContact(pub, "c", fav, 1000u + (uint32_t)i, 1000);
+            if (i >= 79) CHECK(c.at >= 0);
+        }
+        CHECK_EQ(l.count, om::rptr::kMaxFound);
+        for (int i = 79; i < 82; i++) {
+            uint8_t pub[32] = {0};
+            pub[0] = (uint8_t)(0x20 + i);
+            pub[1] = 0x7A;
+            CHECK(l.indexOf(pub) >= 0);
+            CHECK(l.rows[l.indexOf(pub)].favourite);
+        }
+        CHECK_EQ(l.totalRepeaters(82), 82);
+        char text[64];
+        om::rptr::headerText(text, sizeof(text), l.count, l.totalRepeaters(82), false, 0);
+        CHECK_STR(text, "64 of 82 repeaters");
+        om::rptr::headerText(text, sizeof(text), l.count, l.totalRepeaters(82), true, 2);
+        CHECK_STR(text, "64 of 82 repeaters \xC2\xB7 2 answered");
+    }
+
+    // (2) a recently-heard contact beats an older one for the LAST row.
+    {
+        FoundList l;
+        l.begin(1, 1000);
+        uint8_t oldest[32] = {0};
+        for (int i = 0; i < om::rptr::kMaxFound; i++) {
+            uint8_t pub[32] = {0};
+            pub[0] = (uint8_t)(0x40 + i);
+            pub[1] = 0x33;
+            if (i == 0) memcpy(oldest, pub, sizeof(oldest));
+            (void)l.upsertContact(pub, "old", false, 100u + (uint32_t)i, 1000);
+        }
+        uint8_t recent[32] = {0};
+        recent[0] = 0xD1;
+        recent[1] = 0x44;
+        const AddOutcome c = l.upsertContact(recent, "recent", false, 9999, 1000);
+        CHECK(c.at >= 0);
+        CHECK(c.evicted);
+        CHECK(l.indexOf(recent) >= 0);
+        CHECK(l.indexOf(oldest) < 0);
+    }
+
+    // (3) a scan answer is NEVER evicted by a contact.
+    {
+        FoundList l;
+        l.begin(2, 1000);
+        uint8_t answers[10][32] = {};
+        for (int i = 0; i < 10; i++) {
+            answers[i][0] = (uint8_t)(0x80 + i);
+            answers[i][1] = 0x55;
+            (void)l.addAnswer(answers[i], 32, "", false, false, 0, false, 0, 0, 1100);
+        }
+        for (int i = 0; i < om::rptr::kMaxFound - 10; i++) {
+            uint8_t pub[32] = {0};
+            pub[0] = (uint8_t)(0x10 + i);
+            pub[1] = 0x66;
+            (void)l.upsertContact(pub, "contact", false, 100u + (uint32_t)i, 1000);
+        }
+        CHECK_EQ(l.count, om::rptr::kMaxFound);
+        CHECK_EQ(l.answeredCount(), 10);
+        uint8_t contact[32] = {0};
+        contact[0] = 0x01;
+        contact[1] = 0x02;
+        const AddOutcome c = l.upsertContact(contact, "late contact", true, 99999, 1200);
+        CHECK(c.at >= 0);                 // a HIGHER-priority contact takes a contact-only row...
+        CHECK_EQ(l.count, om::rptr::kMaxFound);
+        CHECK_EQ(l.answeredCount(), 10);  // ...and every answer is still there: v105 refused this contact.
+        for (int i = 0; i < 10; i++) CHECK(l.indexOf(answers[i]) >= 0);
+    }
+
+    // (4) the refusal-log helper: "log" ONCE per key, "quiet" after; begin() clears the ledger.
+    {
+        FoundList l;
+        l.begin(3, 1000);
+        uint8_t k1[6] = {1, 2, 3, 4, 5, 6};
+        uint8_t k2[6] = {9, 8, 7, 6, 5, 4};
+        CHECK(l.refusalShouldLog(k1));
+        CHECK(!l.refusalShouldLog(k1));
+        CHECK(l.refusalShouldLog(k2));
+        CHECK(!l.refusalShouldLog(k2));
+        l.begin(4, 2000);
+        CHECK(l.refusalShouldLog(k1));   // a rebuilt list may speak again
+    }
+
+    // (5) the header's unchanged form when every repeater fits.
+    {
+        char text[64];
+        om::rptr::headerText(text, sizeof(text), 20, 20, false, 0);
+        CHECK_STR(text, "20 repeaters");
+        om::rptr::headerText(text, sizeof(text), 20, 20, true, 0);
+        CHECK_STR(text, "20 repeaters \xC2\xB7 0 answered");
+    }
+}
+
 void testPassword() {
     char out[32];
     CHECK_EQ(om::rptr::passwordFilter("ab\tcd\x7f!", out, sizeof(out)), 5);
@@ -721,6 +829,12 @@ void testCliActionAnswers() {
     CHECK(answerText(kAnsErrClock, text, sizeof(text)));
     CHECK_STR(text, "ERR: clock cannot go backwards");
     CHECK(om::rptr::cliAnswerKind(text) == om::rptr::CliAnswer::Error);
+    // S526 rG (3): ONLY the `clock sync` line maps that exact answer to the calm note; another line keeps
+    // the Error verdict, which is what the page's red flag follows.
+    CHECK(om::rptr::cliClockAlreadySet("clock sync", text));
+    CHECK(!om::rptr::cliClockAlreadySet("advert", text));
+    CHECK(!om::rptr::cliClockAlreadySet("clock", text));
+    CHECK(!om::rptr::cliClockAlreadySet("clock sync", "OK - clock set: 12:00 - 1/1/2026 UTC"));
     // A plain "OK" (every `set` that has nothing to add) parses as a CLI answer at the wire level too.
     CHECK(answerText(kAnsOk, text, sizeof(text)));
     CHECK_STR(text, "OK");
@@ -1075,6 +1189,7 @@ int main() {
     testStatusReply();
     testFoundList();
     testFoundListOrder();
+    testFoundListPriority();
     testPassword();
     testPasswordCommand();
     testLoginMachine();

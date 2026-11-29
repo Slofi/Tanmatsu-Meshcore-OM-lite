@@ -43,6 +43,7 @@ bool onPathReply(const meshcore::View& pkt);       // S514: a PATH from the logi
 void lock();
 void unlock();
 const FoundList& found();          // lock() must be held
+int repeaterContactTotal();        // lock() must be held: type-2 contacts seen by the last merge
 const LoginMachine& login();       // lock() must be held
 const Status& status();            // lock() must be held
 uint32_t statusSerial();           // lock() must be held

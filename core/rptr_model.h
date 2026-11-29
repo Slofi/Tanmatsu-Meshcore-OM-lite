@@ -87,6 +87,9 @@ struct AddOutcome {
 };
 
 struct FoundList {
+  // S526 rG: one refusal line per contact per list lifetime (82 contacts fit; the array is deliberately
+  // larger than the 64 rows, because the REFUSED ones are exactly the surplus).
+  static constexpr int kMaxRefused = 128;
   Found rows[kMaxFound];
   int count = 0;
   bool listening = false;
@@ -94,6 +97,8 @@ struct FoundList {
   uint32_t startedMs = 0;
   uint32_t tag = 0;          // the random tag the request carried; answers must echo it
   uint32_t serial = 0;       // bumps on every change, so the shell knows to redraw
+  uint8_t refused[kMaxRefused][6] = {};
+  int refusedCount = 0;
 
   void begin(uint32_t tagSeed, uint32_t nowMs);
   // One SCAN answer. The row is found by prefix; a new one is appended, and when the list is full it REPLACES
@@ -102,20 +107,30 @@ struct FoundList {
   AddOutcome addAnswer(const uint8_t* key, int keyLen, const char* name, bool inContacts, bool hasIn, int8_t in4,
                        bool hasSignal, int8_t signalDbm, uint8_t hops, uint32_t nowMs);
   // One contact repeater (mergeContacts). Updates the metadata of a row that already exists (its name, favourite
-  // flag and heard_at) and never clears that row's scan-answer state; a new contact is only added while there is
-  // room (no eviction: an answer is stronger than a contact). Returns the row's index, or -1 when refused.
+  // flag and heard_at) and never clears that row's scan-answer state; when the list is full a higher-priority
+  // contact REPLACES the lowest-priority contact-only row (never a scan answer). Returns the row's index, or -1.
   AddOutcome upsertContact(const uint8_t* key, const char* name, bool favourite, uint32_t heardAt, uint32_t nowMs);
+  // S526 rG (1b): true exactly ONCE per key per list lifetime, so the shell logs a refusal once and stays quiet
+  // on the 2 s merge pass. begin() clears the ledger because it rebuilds the list for a new scan.
+  bool refusalShouldLog(const uint8_t* prefix6);
   // The scan window closes: listening becomes false and one serial bump follows.
   void tick(uint32_t nowMs);
   int indexOf(const uint8_t* prefix6) const;
   // The page's count of rows from the current scan ("N repeaters · M answered").
   int answeredCount() const;
+  // S526 rG (1c): repeater contacts + scan answers not in contacts, counted once by key.
+  int totalRepeaters(int contactRepeaters) const;
   // THE one place the order is decided: current-scan answers (strongest signal first), then favourites, then
   // the other contacts by last heard (newest first); prefix is the deterministic final tie-break.
   void sort();
   // "N found" for the header ("listening, 2 found" while the window is open).
   void stateText(char* out, size_t cap) const;
 };
+
+// S526 rG (1c): the REPEATERS line's right-aligned count. `listed` is FoundList::count, `total` is
+// FoundList::totalRepeaters(). While all repeater contacts fit the old "N repeaters" is unchanged; when some do
+// not, the real total is shown rather than the row count. `scanning` is listening || scanned.
+int headerText(char* out, size_t cap, int listed, int total, bool scanning, int answered);
 
 // A discovery answer as the wire parser hands it over (see rptr_wire.h).
 struct ScanAnswer {
@@ -339,6 +354,10 @@ constexpr uint32_t kClockRealSince = 1735689600u;
 // A `set` answers "OK...", "ok", an "Error..." or an "ERR:..." line, and `??: <cfg>` is an unknown config.
 enum class CliAnswer : uint8_t { Ok = 0, Error, Unknown };
 CliAnswer cliAnswerKind(const char* text);
+// S526 rG (3): upstream CommonCLI.cpp:210-219 answers "ERR: clock cannot go backwards" when the sender's time
+// is not newer than the repeater's own clock (the clock is ALREADY set). For the `clock sync` line only that
+// exact answer is a calm note, not an error; every other line keeps cliAnswerKind()'s verdict.
+bool cliClockAlreadySet(const char* line, const char* reply);
 bool      cliStripPrefix(const char* reply, char* out, size_t cap);   // "> value" -> "value"
 bool      cliParseOnOff(const char* reply, bool* out);                // "> on" / "on" / "off"
 bool      cliParseTx(const char* reply, uint8_t* out);                // "> 14"

@@ -110,6 +110,7 @@ void FoundList::begin(uint32_t tagSeed, uint32_t nowMs) {
   scanned = true;   // S526 rE: the header keeps saying "· N answered" after the window closes
   startedMs = nowMs;
   tag = tagSeed;
+  refusedCount = 0;   // S526 rG: a new scan rebuilds the list, so the refusal ledger starts empty
   ++serial;
 }
 
@@ -144,10 +145,53 @@ bool orderBefore(const Found& a, const Found& b) {
   return memcmp(a.prefix, b.prefix, 6) < 0;   // deterministic, and prefixes are unique
 }
 
+// S526 rG (1a): is a contact STRICTLY higher priority than another? Group first (favourite beats plain), then
+// last heard. A tie never evicts: "a higher-priority contact may replace a lower-priority row", not an equal.
+bool contactHigher(bool favA, uint32_t heardA, bool favB, uint32_t heardB) {
+  if (favA != favB) return favA;
+  return heardA > heardB;
+}
+
 }  // namespace
 
 void FoundList::sort() {
   std::sort(rows, rows + count, orderBefore);
+}
+
+bool FoundList::refusalShouldLog(const uint8_t* prefix6) {
+  if (prefix6 == nullptr) return false;
+  for (int i = 0; i < refusedCount; ++i)
+    if (memcmp(refused[i], prefix6, 6) == 0) return false;
+  if (refusedCount >= kMaxRefused) return false;   // bounded ledger: never spam, never grow .bss
+  memcpy(refused[refusedCount++], prefix6, 6);
+  return true;
+}
+
+int FoundList::totalRepeaters(int contactRepeaters) const {
+  int n = contactRepeaters;
+  for (int i = 0; i < count; ++i) {
+    // A scan answer already counted as a contact is the SAME repeater: count it once by key.
+    if (rows[i].scanAnswer && !rows[i].inContacts) ++n;
+  }
+  return n;
+}
+
+int headerText(char* out, size_t cap, int listed, int total, bool scanning, int answered) {
+  if (out == nullptr || cap == 0) return 0;
+  out[0] = '\0';
+  if (total < 0) total = 0;
+  if (listed < 0) listed = 0;
+  if (total > listed) {
+    const int n = scanning
+                      ? snprintf(out, cap, "%d of %d repeaters \xC2\xB7 %d answered", listed, total, answered)
+                      : snprintf(out, cap, "%d of %d repeaters", listed, total);
+    return n > 0 && (size_t)n < cap ? n : 0;
+  }
+  const int n = scanning
+                    ? snprintf(out, cap, "%d repeater%s \xC2\xB7 %d answered", listed, listed == 1 ? "" : "s",
+                               answered)
+                    : snprintf(out, cap, "%d repeater%s", listed, listed == 1 ? "" : "s");
+  return n > 0 && (size_t)n < cap ? n : 0;
 }
 
 int FoundList::answeredCount() const {
@@ -218,9 +262,23 @@ AddOutcome FoundList::upsertContact(const uint8_t* key, const char* name, bool f
   (void)nowMs;
   int at = indexOf(key);
   if (at < 0) {
-    // No eviction here: a contact must never push a scan answer (or another contact) out. If there is no
-    // room the caller logs the refusal; the answer path can still give this repeater a row.
-    if (count >= kMaxFound) return out;
+    if (count >= kMaxFound) {
+      // S526 rG (1a): the list is sorted, so the LAST contact-only row is the lowest-priority contact. A
+      // strictly higher-priority new contact may take its place; a scan answer is never a victim.
+      int victim = -1;
+      for (int i = count - 1; i >= 0; --i) {
+        if (!rows[i].scanAnswer) {
+          victim = i;
+          break;
+        }
+      }
+      if (victim < 0) return out;   // every row answered the scan: a contact may not push one out
+      if (!contactHigher(favourite, heardAt, rows[victim].favourite, rows[victim].heardAt)) return out;
+      memcpy(out.evictedPrefix, rows[victim].prefix, 6);
+      out.evicted = true;
+      for (int i = victim; i + 1 < count; ++i) rows[i] = rows[i + 1];
+      --count;
+    }
     at = count++;
     rows[at] = Found();
     memcpy(rows[at].prefix, key, 6);
@@ -842,6 +900,13 @@ CliAnswer cliAnswerKind(const char* text) {
   if (strncmp(text, "ERR:", 4) == 0) return CliAnswer::Error;                   // "ERR: clock cannot go backwards"
   if (strncmp(text, "??:", 3) == 0) return CliAnswer::Unknown;                  // an unknown config
   return CliAnswer::Unknown;
+}
+
+bool cliClockAlreadySet(const char* line, const char* reply) {
+  // The EXACT line and the EXACT answer, nothing looser: "clock sync" already done is a note; the same text on
+  // any other line is still an error, which is what the shell's `bad` flag keeps saying.
+  return line != nullptr && reply != nullptr && strcmp(line, kCliClockSync) == 0 &&
+         strcmp(reply, "ERR: clock cannot go backwards") == 0;
 }
 
 // ---------------------------------------------------------------------------------- the confirm sheet's words

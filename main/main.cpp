@@ -47,6 +47,7 @@ extern "C" {
 #include "chrome.h"               // status bar, page head, hint bar: one home
 #include "nodes_page.h"          // step 4: the Nodes page
 #include "nodes_search.h"        // S514/EST-449: the Nodes search (matcher, count, focus rules)
+#include "text_edit.h"           // S526 rG: ONE cursor/UTF-8 model for every text field
 #include "node_menu.h"           // S514/EST-455: the per-node actions + the favourite notice/focus rule
 #include "nodes_fresh.h"         // S515/EST-461: the NEW contact's frozen order + ack (pure, host-tested)
 #include "node_view.h"           // S515/EST-465: the Nodes page's All / Radio / Archive filter
@@ -1077,7 +1078,7 @@ enum : uint16_t {
     kChatSubKeyValue,
 };
 enum class ChatSub : uint8_t { None = 0, Channel, Scope, AddKey, KeyShown };
-enum class ChatField : uint8_t { None = 0, Tag, KeyName, KeyB64, ScopeRegion, Rename };
+enum class ChatField : uint8_t { None = 0, Tag, KeyName, KeyB64, ScopeRegion, Rename, NodeName };
 enum class ConfirmTarget : uint8_t { Name = 0, RemoveChannel, ShowKey, RemoveContact, ClearContacts, ForgetRptr,
                                      DeleteEverywhere, ClearRadio, RemoveFromRadio,
                                      RptrSetting,     // EST-470: one sheet for every safe setting
@@ -1098,6 +1099,7 @@ uint8_t      g_rptr_focus_key[6] = {};
 bool         g_rptr_focus_key_valid = false;
 char         g_rptr_pw[om::rptr::kPasswordMax + 1] = "";
 size_t       g_rptr_pw_len    = 0;
+size_t       g_rptr_pw_cursor = 0;   // S526 rG: byte index into g_rptr_pw (ASCII, so one byte per dot)
 uint32_t     g_rptr_status_ms = 0;
 char         g_rptr_note[64]  = "";
 
@@ -1107,6 +1109,7 @@ int          g_rptr_set_focus = -1;                  // -1 = not focused yet: th
 bool         g_rptr_set_edit = false;                // the shared text field is open on a text row
 char         g_rptr_set_text[128] = "";
 size_t       g_rptr_set_text_len = 0;
+size_t       g_rptr_set_cursor = 0;   // S526 rG: byte index into g_rptr_set_text (UTF-8 safe)
 int          g_rptr_set_tx = 0;                      // the +/- draft on the TX power row
 char         g_rptr_set_line[128] = "";              // the exact line the open confirm will send
 char         g_rptr_set_line2[128] = "";             // its second half ("set lon ..."); empty for most rows
@@ -1479,8 +1482,11 @@ tm::Key mapKey(const bsp_input_event_t& ev) {
         case BSP_INPUT_NAVIGATION_KEY_LEFT: return tm::Key::Left;
         case BSP_INPUT_NAVIGATION_KEY_RIGHT: return tm::Key::Right;
         case BSP_INPUT_NAVIGATION_KEY_RETURN: return tm::Key::Enter;
-        case BSP_INPUT_NAVIGATION_KEY_ESC:
-        case BSP_INPUT_NAVIGATION_KEY_HOME: return tm::Key::Esc;
+        case BSP_INPUT_NAVIGATION_KEY_ESC: return tm::Key::Esc;
+        // S526 rG (2b): the BSP DOES have Home/End (bsp/input.h:162-163). They now reach the text fields'
+        // cursor model; outside a field they are inert (the old Home -> Esc convenience is retired).
+        case BSP_INPUT_NAVIGATION_KEY_HOME: return tm::Key::Home;
+        case BSP_INPUT_NAVIGATION_KEY_END: return tm::Key::End;
         // S516 (Claude; Filip: "when I press backspace, it deletes two characters, not just one"): ONE press of
         // Backspace sends BOTH a navigation event (key 16) and a keyboard event (ASCII 8) — every press in the
         // v74/v80/v82 console logs came as that exact pair — and both were mapped to Backspace. The keyboard
@@ -1858,6 +1864,7 @@ extern "C" void app_main(void) {
     // back keeps the search. `nodes_focus` above is an index into the FILTERED list.
     char   nodes_query[om::ui::kNodeQueryBytes] = {0};
     size_t nodes_query_len = 0;
+    size_t nodes_query_cursor = 0;   // S526 rG: caret byte index (UTF-8 safe)
     static bool nodes_bar = false;   // true = the search bar has the focus; false = the list does
     // S515/EST-465: the store view (Left/Right), session-only like the search. A view change re-seats the ack
     // dwell on the new first row WITHOUT acking it (entry alone acks nothing).
@@ -1967,6 +1974,7 @@ extern "C" void app_main(void) {
     static bool     chat_info_open  = false;
     char   composer[120] = {0};
     size_t composer_len  = 0;
+    size_t composer_cursor = 0;   // S526 rG: byte index into composer (UTF-8 safe)
     // S516/EST-481: the composer's mention mode and its name picker. `static` for the same reason as the rest of
     // the chat state: the module's own-key hook (a captureless lambda) resets it when it closes the chat.
     // `chat_mention` = the draft ends in an OPEN "@[typed]"; `chat_mention_pick` = the suggestion pop-up is up
@@ -2009,6 +2017,7 @@ extern "C" void app_main(void) {
     // S514/EST-446: one shared field, so it must hold a pasted base64 key (24 chars) as well as a name.
     char               settings_draft[64] = {0};
     size_t             settings_draft_len = 0;
+    size_t             settings_draft_cursor = 0;   // S526 rG: caret byte index (UTF-8 safe)
     char               settings_pending_name[tm::kNodeNameMaxBytes + 1] = {0};
 
     static tm::SettingsTabDef settings_tabs[tm::kSettingsMaxTabs];
@@ -2068,6 +2077,7 @@ extern "C" void app_main(void) {
         sv.sub_title     = "Node name";
         sv.draft         = settings_draft;
         sv.draft_len     = settings_draft_len;
+        sv.draft_cursor  = settings_draft_cursor;
         // S514/EST-446: a chat LIST sub-page draws its own sections with the frame's own row renderer;
         // a chat TEXT page draws the shared field with that page's rules. The General Name editor keeps
         // the defaults above.
@@ -2143,6 +2153,7 @@ extern "C" void app_main(void) {
         g_chat_channel = -1;
         settings_draft[0] = '\0';
         settings_draft_len = 0;
+        settings_draft_cursor = 0;
         g_chat_sub     = ChatSub::None;
         g_chat_field   = ChatField::None;
         g_chat_channel = -1;
@@ -2189,6 +2200,7 @@ extern "C" void app_main(void) {
         snprintf(g_chat_title, sizeof(g_chat_title), "%s", title);
         snprintf(settings_draft, sizeof(settings_draft), "%s", initial != nullptr ? initial : "");
         settings_draft_len = strlen(settings_draft);
+        settings_draft_cursor = settings_draft_len;   // S526 rG: the caret starts at the end
         if (!settings_frame.subPage()) settings_frame.openSubPage();
     };
     auto fieldMax = [](ChatField f) -> size_t {
@@ -2256,6 +2268,25 @@ extern "C" void app_main(void) {
                 g_chat_field = ChatField::None;
                 openChatList(ChatSub::Channel);
                 return;
+            case ChatField::NodeName: {
+                // S526 rG: the General › Name editor was a SubPage with a draft but no field. It now uses the
+                // SAME text page (and so the ONE cursor model), then the old confirm sheet applies it.
+                if (!tm::nodeNameApply(settings_draft, settings_pending_name, sizeof(settings_pending_name))) {
+                    om::ui::noticeSet("Name not saved: 1-31 characters, no [ ] \\ : , ? *", 3500);
+                    return;
+                }
+                const int row = settings_frame.focus;
+                settings_frame.closeSubPage();
+                g_chat_field     = ChatField::None;
+                g_confirm_target = ConfirmTarget::Name;
+                snprintf(g_confirm_title, sizeof(g_confirm_title), "Change the node name?");
+                snprintf(g_confirm_text, sizeof(g_confirm_text),
+                         "Other nodes will see the new name after the next advert");
+                snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Apply");
+                g_confirm_danger = false;
+                settings_frame.beginConfirm(row);
+                return;
+            }
             default:
                 return;
         }
@@ -2478,6 +2509,7 @@ extern "C" void app_main(void) {
                 }
             }
             nv.query          = nodes_query;
+            nv.query_cursor   = nodes_query_cursor;
             nv.search_focused = nodes_bar;
             nv.menu_open      = menu_shown;
             nv.menu_focus     = node_menu_focus;
@@ -2885,6 +2917,7 @@ extern "C" void app_main(void) {
                 memmove(composer + plen, composer, composer_len + 1);
                 memcpy(composer, prefix, plen);
                 composer_len += plen;
+                composer_cursor = composer_len;   // the reply prefix moves the caret to the new end
             }
         }
         chatCloseSelection();
@@ -2897,6 +2930,7 @@ extern "C" void app_main(void) {
         const om::ui::ChatCopyResult cp =
             om::ui::chatCopyText(composer, sizeof(composer), composer_len, m.text);
         composer_len       = cp.len;
+        composer_cursor    = cp.len;
         chatCloseSelection();
         chat_mention       = false;
         chat_mention_pick  = false;
@@ -2949,6 +2983,7 @@ extern "C" void app_main(void) {
         nodes_bar = false;
         nodes_query[0] = '\0';
         nodes_query_len = 0;
+        nodes_query_cursor = 0;
         int*      shown = g_nodes_shown;
         int       pos   = om::ui::nodeMenuFocusFollow(shown, nodesShownOrder(shown), store_index);
         if (pos < 0) {
@@ -3007,6 +3042,7 @@ extern "C" void app_main(void) {
         cv.scroll[0]     = chat_card_scroll[0];
         cv.scroll[1]     = chat_card_scroll[1];
         cv.composer      = composer;
+        cv.composer_cursor = composer_cursor;
         // S516/EST-481: the mention mode + the picker rows the page draws (rows are already copies).
         cv.mention_active = chat_mention;
         cv.mention_pick   = chat_mention_pick;
@@ -3587,6 +3623,7 @@ extern "C" void app_main(void) {
                 g_rptr_mode  = 0;
                 g_rptr_pw[0] = '\0';
                 g_rptr_pw_len = 0;
+                g_rptr_pw_cursor = 0;
                 om::rptrlink::logout();
             }
             return closed;
@@ -3663,6 +3700,7 @@ extern "C" void app_main(void) {
         settings_frame.setBodyHeight(om::ui::kSetBodyH);
         settings_draft[0] = '\0';
         settings_draft_len = 0;
+        settings_draft_cursor = 0;
         // A previous visit may have ended on a list sub-page; the frame's depth is reset above, and these
         // flags must not outlive it (S514/EST-447: the NODES list has its own flag, like the CHAT pages).
         g_nodes_list = false;
@@ -3753,6 +3791,7 @@ extern "C" void app_main(void) {
                 g_rptr_focus = at;
             }
         }
+        rv.found_total = found_copy.totalRepeaters(om::rptrlink::repeaterContactTotal());
         om::rptrlink::unlock();
         (void)serial;
         rv.scanning     = found_copy.listening;
@@ -3761,6 +3800,7 @@ extern "C" void app_main(void) {
         rv.target       = target_copy;
         rv.login_state  = login_copy.state;
         rv.password_len = g_rptr_pw_len;
+        rv.password_cursor = g_rptr_pw_cursor;
         rv.password_dots = "";
         rv.remember     = om::rptrlink::rememberEnabled();
         rv.status       = &status_copy;
@@ -3784,6 +3824,7 @@ extern "C" void app_main(void) {
         rv.set_edit_label = g_rptr_set_focus >= 0 ? om::rptr::setRowLabel(g_rptr_set_focus) : "";
         rv.set_edit_text = g_rptr_set_text;
         rv.set_edit_len  = g_rptr_set_text_len;
+        rv.set_edit_cursor = g_rptr_set_cursor;
         rv.set_tx_draft  = g_rptr_set_tx;
         if (g_rptr_mode == 1) {
             if (g_rptr_note[0] != '\0')
@@ -4182,6 +4223,7 @@ extern "C" void app_main(void) {
                                     chat_mention_pick  = false;
                                     chat_mention_count = 0;
                                     chat_mention_focus = 0;
+                                    composer_cursor    = composer_len;   // S526 rG: mention edits end at the tail
                                 } else {
                                     // Refused rather than cut: a half name would mention the wrong node.
                                     chat_notice          = "no room for that name";
@@ -4196,6 +4238,7 @@ extern "C" void app_main(void) {
                             chat_mention_pick = false;
                         } else if (k == tm::Key::Backspace) {
                             om::ui::mentionBackspace(composer, &composer_len, &chat_mention);
+                            composer_cursor = composer_len;
                             if (chat_mention)
                                 mentionPickRefresh();
                             else
@@ -4204,6 +4247,7 @@ extern "C" void app_main(void) {
                             const char c = (char)ev.args_keyboard.ascii;
                             const om::ui::MentionType r =
                                 om::ui::mentionTypeChar(composer, &composer_len, sizeof(composer), &chat_mention, c);
+                            composer_cursor = composer_len;
                             if (r == om::ui::MentionType::Inserted)
                                 mentionPickRefresh();
                             else if (r == om::ui::MentionType::SteppedOver)
@@ -4246,6 +4290,7 @@ extern "C" void app_main(void) {
                                 om::audioout::playEvent(tm::soundcfg::Event::Sent);
                                 composer[0]           = '\0';
                                 composer_len          = 0;
+                                composer_cursor       = 0;
                                 chat_notice           = nullptr;   // a send that worked clears the last refusal
                                 chat_notice_until_us  = 0;
                             } else {
@@ -4262,13 +4307,25 @@ extern "C" void app_main(void) {
                         }
                         handled = true;
                     } else if (k == tm::Key::Backspace) {
-                        // delete one UTF-8 sequence, not one byte: a Slovenian letter must not become garbage
-                        while (composer_len > 0) {
-                            const unsigned char c = (unsigned char)composer[--composer_len];
-                            if ((c & 0xC0) != 0x80) break;
+                        // S526 rG: the ONE model deletes one UTF-8 code point LEFT of the caret. The old
+                        // tail-only code could not edit the middle at all.
+                        om::text::Edit ce{composer, sizeof(composer), composer_len, composer_cursor};
+                        if (om::text::backspace(ce)) {
+                            composer_len    = ce.len;
+                            composer_cursor = ce.cursor;
                         }
-                        composer[composer_len] = '\0';
-                        handled                = true;
+                        handled = true;
+                    } else if (k == tm::Key::Left || k == tm::Key::Right || k == tm::Key::Home ||
+                               k == tm::Key::End) {
+                        // S526 rG (2c): Left/Right/Home/End are the composer's cursor here. In mention mode
+                        // the branch ABOVE keeps Right for "leave the mention" — that conflict is deliberate.
+                        om::text::Edit ce{composer, sizeof(composer), composer_len, composer_cursor};
+                        if (k == tm::Key::Left) om::text::left(ce);
+                        else if (k == tm::Key::Right) om::text::right(ce);
+                        else if (k == tm::Key::Home) om::text::home(ce);
+                        else om::text::end(ce);
+                        composer_cursor = ce.cursor;
+                        handled = true;
                     } else if (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD) {
                         const char ch = (char)ev.args_keyboard.ascii;
                         if (ch == '@') {
@@ -4277,13 +4334,21 @@ extern "C" void app_main(void) {
                             // core/chat_mention_edit.h leaves a plain '@' and the mode stays off.
                             const om::ui::MentionAt at =
                                 om::ui::mentionTypeAt(composer, &composer_len, sizeof(composer), &chat_mention);
+                            composer_cursor = composer_len;
                             if (at == om::ui::MentionAt::Opened) {
                                 chat_mention_focus = 0;
                                 mentionPickRefresh();
                             }
-                        } else if (composer_len + 1 < sizeof(composer)) {
-                            composer[composer_len++] = ch;
-                            composer[composer_len]   = '\0';
+                        } else {
+                            om::text::Edit ce{composer, sizeof(composer), composer_len, composer_cursor};
+                            const char*  ins = ev.args_keyboard.utf8;
+                            const bool   ok  = (ins[0] != '\0')
+                                                   ? om::text::insert(ce, ins, strlen(ins), sizeof(composer) - 1)
+                                                   : om::text::insertChar(ce, ch, sizeof(composer) - 1);
+                            if (ok) {
+                                composer_len    = ce.len;
+                                composer_cursor = ce.cursor;
+                            }
                         }
                         handled = true;
                     } else if (k == tm::Key::Up || k == tm::Key::Down) {
@@ -4548,12 +4613,14 @@ extern "C" void app_main(void) {
                                     // page only shows its dots. passwordFor() is the one reader and it never logs.
                                     g_rptr_pw[0] = '\0';
                                     g_rptr_pw_len = 0;
+                                    g_rptr_pw_cursor = 0;
                                     if (row_ok && name[0] != '\0' && om::rptrlink::hasRemembered(name)) {
                                         char pw[om::rptr::kPasswordMax + 1];
                                         if (om::rptrlink::passwordFor(name, pw, sizeof(pw)))
                                             g_rptr_pw_len =
                                                 (size_t)om::rptr::passwordFilter(pw, g_rptr_pw, sizeof(g_rptr_pw));
                                     }
+                                    g_rptr_pw_cursor = g_rptr_pw_len;   // a remembered password opens with the caret at its end
                                     if (row_ok) {
                                         memcpy(g_rptr_focus_key, key, sizeof(g_rptr_focus_key));
                                         g_rptr_focus_key_valid = true;
@@ -4566,14 +4633,29 @@ extern "C" void app_main(void) {
                                 }
                             }
                         } else if (g_rptr_mode == 1) {
+                            // S526 rG (2): the login password uses the ONE cursor model. Its own rule stays:
+                            // printable ASCII only, at most kPasswordMax bytes.
+                            om::text::Edit pw{g_rptr_pw, sizeof(g_rptr_pw), g_rptr_pw_len, g_rptr_pw_cursor};
                             if (k == tm::Key::Esc) {
                                 g_rptr_mode = 0;
-                                g_rptr_pw[0] = '\0';
+                                pw.reset();
                                 g_rptr_pw_len = 0;
+                                g_rptr_pw_cursor = 0;
                                 om::rptrlink::logout();
                                 dirty = true;
                             } else if (k == tm::Key::Backspace) {
-                                if (g_rptr_pw_len > 0) g_rptr_pw[--g_rptr_pw_len] = '\0';
+                                if (om::text::backspace(pw)) {
+                                    g_rptr_pw_len    = pw.len;
+                                    g_rptr_pw_cursor = pw.cursor;
+                                }
+                                dirty = true;
+                            } else if (k == tm::Key::Left || k == tm::Key::Right || k == tm::Key::Home ||
+                                       k == tm::Key::End) {
+                                if (k == tm::Key::Left) om::text::left(pw);
+                                else if (k == tm::Key::Right) om::text::right(pw);
+                                else if (k == tm::Key::Home) om::text::home(pw);
+                                else om::text::end(pw);
+                                g_rptr_pw_cursor = pw.cursor;
                                 dirty = true;
                             } else if (k == tm::Key::Enter) {
                                 if (g_rptr_pw_len == 0) {
@@ -4585,9 +4667,9 @@ extern "C" void app_main(void) {
                                 }
                                 dirty = true;
                             } else if (is_char && om::rptr::passwordChar(ch) &&
-                                       g_rptr_pw_len < (size_t)om::rptr::kPasswordMax) {
-                                g_rptr_pw[g_rptr_pw_len++] = ch;
-                                g_rptr_pw[g_rptr_pw_len]   = '\0';
+                                       om::text::insertChar(pw, ch, (size_t)om::rptr::kPasswordMax)) {
+                                g_rptr_pw_len    = pw.len;
+                                g_rptr_pw_cursor = pw.cursor;
                                 dirty = true;
                             }
                         } else {
@@ -4639,12 +4721,22 @@ extern "C" void app_main(void) {
                                 handled = true;
                                 dirty   = true;
                                 const int row = g_rptr_set_focus;
+                                om::text::Edit te{g_rptr_set_text, sizeof(g_rptr_set_text), g_rptr_set_text_len,
+                                                  g_rptr_set_cursor};
                                 if (k == tm::Key::Esc) {
                                     g_rptr_set_edit = false;
                                 } else if (k == tm::Key::Backspace) {
-                                    if (g_rptr_set_text_len > 0) {
-                                        g_rptr_set_text[--g_rptr_set_text_len] = '\0';
+                                    if (om::text::backspace(te)) {
+                                        g_rptr_set_text_len = te.len;
+                                        g_rptr_set_cursor   = te.cursor;
                                     }
+                                } else if (k == tm::Key::Left || k == tm::Key::Right || k == tm::Key::Home ||
+                                           k == tm::Key::End) {
+                                    if (k == tm::Key::Left) om::text::left(te);
+                                    else if (k == tm::Key::Right) om::text::right(te);
+                                    else if (k == tm::Key::Home) om::text::home(te);
+                                    else om::text::end(te);
+                                    g_rptr_set_cursor = te.cursor;
                                 } else if (k == tm::Key::Enter) {
                                     char line[128] = "";
                                     int  n = 0;
@@ -4717,19 +4809,20 @@ extern "C" void app_main(void) {
                                     }
                                 } else if (is_char && ch >= 0x20 && ch <= 0x7E) {
                                     // S526 rE: the password field stops at kPasswordMax; the other text rows
-                                    // keep the buffer's own limit.
+                                    // keep the buffer's own limit. S526 rG: the insertion is AT THE CURSOR.
                                     const size_t max_len = row == (int)om::rptr::SetRow::AdminPassword
                                                                ? (size_t)om::rptr::kPasswordMax
                                                                : sizeof(g_rptr_set_text) - 1;
-                                    if (g_rptr_set_text_len < max_len) {
-                                        g_rptr_set_text[g_rptr_set_text_len++] = ch;
-                                        g_rptr_set_text[g_rptr_set_text_len]   = '\0';
+                                    if (om::text::insertChar(te, ch, max_len)) {
+                                        g_rptr_set_text_len = te.len;
+                                        g_rptr_set_cursor   = te.cursor;
                                     }
                                 }
                             } else if (k == tm::Key::Esc) {
                                 g_rptr_mode = 0;
                                 g_rptr_pw[0] = '\0';
                                 g_rptr_pw_len = 0;
+                                g_rptr_pw_cursor = 0;
                                 g_rptr_set_focus = -1;
                                 g_rptr_set_edit  = false;
                                 om::rptrlink::logout();
@@ -4775,6 +4868,7 @@ extern "C" void app_main(void) {
                                     // is never read back into it.
                                     g_rptr_set_text[0]  = '\0';
                                     g_rptr_set_text_len = 0;
+                                    g_rptr_set_cursor   = 0;
                                     g_rptr_set_edit     = true;
                                 } else if (om::rptr::setRowIsText(row)) {
                                     // Pre-filled with the repeater's own answer, so a change is an EDIT.
@@ -4782,6 +4876,7 @@ extern "C" void app_main(void) {
                                     rptrRowValue(row, v, sizeof(v));
                                     snprintf(g_rptr_set_text, sizeof(g_rptr_set_text), "%s", v);
                                     g_rptr_set_text_len = strlen(g_rptr_set_text);
+                                    g_rptr_set_cursor   = g_rptr_set_text_len;   // prefilled: caret at the end
                                     g_rptr_set_edit     = true;
                                 } else if (om::rptr::setRowIsToggle(row)) {
                                     char cur[16] = "";
@@ -4967,21 +5062,32 @@ extern "C" void app_main(void) {
                                     closeChatPage();
                                 dirty = true;
                             } else if (k == tm::Key::Backspace) {
-                                while (settings_draft_len > 0) {
-                                    const unsigned char c =
-                                        (unsigned char)settings_draft[--settings_draft_len];
-                                    if ((c & 0xC0) != 0x80) break;
+                                om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
+                                                  settings_draft_cursor};
+                                if (om::text::backspace(de)) {
+                                    settings_draft_len    = de.len;
+                                    settings_draft_cursor = de.cursor;
                                 }
-                                settings_draft[settings_draft_len] = '\0';
+                                dirty = true;
+                            } else if (k == tm::Key::Left || k == tm::Key::Right || k == tm::Key::Home ||
+                                       k == tm::Key::End) {
+                                om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
+                                                  settings_draft_cursor};
+                                if (k == tm::Key::Left) om::text::left(de);
+                                else if (k == tm::Key::Right) om::text::right(de);
+                                else if (k == tm::Key::Home) om::text::home(de);
+                                else om::text::end(de);
+                                settings_draft_cursor = de.cursor;
                                 dirty = true;
                             } else if (k == tm::Key::Enter) {
                                 applyChatField();
                                 dirty = true;
                             } else if (is_char && fieldAllows(g_chat_field, ch)) {
-                                if (settings_draft_len + 1 < sizeof(settings_draft) &&
-                                    settings_draft_len < fieldMax(g_chat_field)) {
-                                    settings_draft[settings_draft_len++] = ch;
-                                    settings_draft[settings_draft_len]   = '\0';
+                                om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
+                                                  settings_draft_cursor};
+                                if (om::text::insertChar(de, ch, fieldMax(g_chat_field))) {
+                                    settings_draft_len    = de.len;
+                                    settings_draft_cursor = de.cursor;
                                 }
                                 dirty = true;
                             }
@@ -5115,6 +5221,7 @@ extern "C" void app_main(void) {
                                 g_chat_channel     = -1;
                                 settings_draft[0]  = '\0';
                                 settings_draft_len = 0;
+                                settings_draft_cursor = 0;
                                 dirty              = true;
                             }
                         } else {
@@ -5160,17 +5267,10 @@ extern "C" void app_main(void) {
                                         g_chat_add_key[0]  = '\0';
                                         openChatList(ChatSub::AddKey);
                                     } else if (row != nullptr && row->id == kSetRowName) {
-                                        g_confirm_target  = ConfirmTarget::Name;
+                                        // S526 rG: the Name row opens the SAME text page as the chat fields;
+                                        // Enter there raises the confirm sheet (applyChatField NodeName).
                                         g_confirm_channel = -1;
-                                        snprintf(g_confirm_title, sizeof(g_confirm_title),
-                                                 "Change the node name?");
-                                        snprintf(g_confirm_text, sizeof(g_confirm_text),
-                                                 "Other nodes will see the new name after the next advert");
-                                        snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Apply");
-                                        g_confirm_danger  = false;
-                                        snprintf(settings_draft, sizeof(settings_draft), "%s",
-                                                 om::mc::nodeName());
-                                        settings_draft_len = strlen(settings_draft);
+                                        openChatFieldPage(ChatField::NodeName, om::mc::nodeName(), "Node name");
                                     } else if (row != nullptr &&
                                                row->id >= kSetRowSoundEventBase &&
                                                row->id <
@@ -5926,12 +6026,24 @@ extern "C" void app_main(void) {
                     } else if (nodes_bar) {
                         handled = true;
                         dirty   = true;
+                        om::text::Edit qe{nodes_query, sizeof(nodes_query), nodes_query_len, nodes_query_cursor};
                         if (k == tm::Key::Esc) {
                             // Esc clears a non-empty query first; a second Esc (empty) returns to the list.
                             om::ui::nodesFocusEsc(&nodes_bar, nodes_query, &nodes_query_len, &nodes_focus);
+                            nodes_query_cursor = nodes_query_len;
                         } else if (k == tm::Key::Backspace) {
-                            om::ui::nodeSearchBackspace(nodes_query, &nodes_query_len);
+                            if (om::text::backspace(qe)) {
+                                nodes_query_len    = qe.len;
+                                nodes_query_cursor = qe.cursor;
+                            }
                             nodes_focus = 0;   // the list just changed under the bar
+                        } else if (k == tm::Key::Left || k == tm::Key::Right || k == tm::Key::Home ||
+                                   k == tm::Key::End) {
+                            if (k == tm::Key::Left) om::text::left(qe);
+                            else if (k == tm::Key::Right) om::text::right(qe);
+                            else if (k == tm::Key::Home) om::text::home(qe);
+                            else om::text::end(qe);
+                            nodes_query_cursor = qe.cursor;
                         } else if (k == tm::Key::Down) {
                             // Out of the bar onto the first match: that is a move onto a row (S515/EST-461).
                             if (om::ui::nodesFocusDown(&nodes_bar, &nodes_focus, nodesShownCount()) && !nodes_bar)
@@ -5940,21 +6052,18 @@ extern "C" void app_main(void) {
                             // The bar IS the top row: Up there does nothing (and must never type).
                         } else if (is_char) {
                             // The BSP hands the whole UTF-8 sequence in utf8[] (Alt_R+e -> "é"); `ascii`
-                            // is only the base key, so appending it would lose a non-ASCII letter. The
-                            // buffer and Backspace stay the composer's rules (bytes in, whole sequence out).
-                            const char* ins   = ev.args_keyboard.utf8;
-                            bool        added = false;
-                            if (ins[0] != '\0') {
-                                for (int i = 0; ins[i] != '\0'; ++i) {
-                                    if (om::ui::nodeSearchAppend(nodes_query, sizeof(nodes_query),
-                                                                 &nodes_query_len, ins[i]))
-                                        added = true;
-                                }
-                            } else {
-                                added = om::ui::nodeSearchAppend(nodes_query, sizeof(nodes_query),
-                                                                 &nodes_query_len, ch);
+                            // is only the base key. S526 rG: insert the WHOLE sequence AT THE CURSOR through
+                            // the one model, so a Slovenian letter is stepped over/deleted as one code point.
+                            const char* ins = ev.args_keyboard.utf8;
+                            const bool added =
+                                (ins[0] != '\0')
+                                    ? om::text::insert(qe, ins, strlen(ins), sizeof(nodes_query) - 1)
+                                    : om::text::insertChar(qe, ch, sizeof(nodes_query) - 1);
+                            if (added) {
+                                nodes_query_len    = qe.len;
+                                nodes_query_cursor = qe.cursor;
+                                nodes_focus        = 0;   // a new query starts at its first match
                             }
-                            if (added) nodes_focus = 0;   // a new query starts at its first match
                         }
                         ESP_LOGI(TAG, "nodes search: %u byte(s), %d shown", (unsigned)nodes_query_len,
                                  nodesShownCount());

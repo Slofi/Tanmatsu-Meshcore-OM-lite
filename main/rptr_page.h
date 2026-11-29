@@ -32,11 +32,13 @@ struct RptrView {
     const rptr::FoundList* found = nullptr;
     int                    focus = 0;
     bool                   scanning = false;
+    int                    found_total = 0;   // S526 rG: repeater contacts + answers not in contacts
 
     // Login sub-page.
     const char*  target = "";          // the repeater's name (or its key prefix)
     const char*  password_dots = "";   // one '.' per typed character; NEVER the password itself
     size_t       password_len = 0;
+    size_t       password_cursor = 0;   // S526 rG: caret position between the dots
     rptr::LoginState login_state = rptr::LoginState::Idle;
     bool         remember = true;      // the Settings switch, shown as a hint only
     const char*  note = "";            // one honest line: "sending...", "no answer", "remembered"
@@ -59,6 +61,7 @@ struct RptrView {
     const char*  set_edit_label = "";
     const char*  set_edit_text = "";
     size_t       set_edit_len = 0;
+    size_t       set_edit_cursor = 0;   // S526 rG: caret position in the draft (UTF-8 safe)
     int          set_tx_draft = 0;      // the +/- draft on the TX power row
 };
 

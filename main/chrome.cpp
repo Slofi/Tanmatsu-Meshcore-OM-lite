@@ -11,6 +11,7 @@
 #include "chat_layout.h"     // S516: the UTF-8-safe wrapper the pop-up reuses (host-tested)
 #include "fkey_icons.h"      // S516: the stock launcher's F-key shapes, 16x16
 #include "chat_mentions.h"   // S516/EST-481: the pop-up shows the DRAWN "@Name" (brackets hidden)
+#include "text_edit.h"       // S526 rG: the caret painter walks UTF-8 by code point (one model, host-tested)
 #include "nodes_fresh.h"      // S515/EST-461: the dot mask's bits (GLOBAL scope: see the note below)
 #include "volume_popup.h"    // S516/EST-478: the volume pop-up's text and placement (pure, host-tested)
 #include "status_bar.h"      // S526 rC: battery text + the Wi-Fi icon's pure rules
@@ -633,6 +634,46 @@ void drawEnterKeyCap(Screen& s, int x, int y, int w, int h, uint16_t ink) {
     s.px(gx + 2, cy + 3, ink);
 
     drawText(s, Face::Hint, gx + gw + 4, textBaseline(s, Face::Hint, y, h), "Enter", ink);
+}
+
+// S526 rG (2d): the ONE caret-aware painter (declared in chrome.h). The field's own font measures the prefix
+// up to the cursor, so the 2 px bar lands exactly between glyphs; when the text is wider than the box the window
+// starts far enough left that the caret stays inside, instead of the old drawTextClipped cutting the end.
+void drawTextField(Screen& s, Face face, int x, int y0, int h, int max_w, const char* text, size_t cursor,
+                   uint16_t colour, bool dots) {
+    const Font* f = fontFor(face);
+    if (f == nullptr || !f->ready() || max_w <= 0) return;
+    const char* src = (text != nullptr) ? text : "";
+    char        disp[256];
+    size_t      n = 0;
+    while (src[n] != '\0' && n + 1 < sizeof(disp)) {
+        disp[n] = dots ? '.' : src[n];
+        ++n;
+    }
+    disp[n] = '\0';
+    if (cursor > n) cursor = n;
+    const int room = max_w - 8 > 0 ? max_w - 8 : 0;
+    size_t    start = 0;
+    while (start < cursor && f->textWidthRange(disp + start, (int)(cursor - start)) > room)
+        start = om::text::nextCodepoint(disp, start, n);
+    size_t end = cursor;
+    while (end < n &&
+           f->textWidthRange(disp + start, (int)(om::text::nextCodepoint(disp, end, n) - start)) <= max_w)
+        end = om::text::nextCodepoint(disp, end, n);
+
+    char         shown[256];
+    const size_t shown_n = end - start;
+    memcpy(shown, disp + start, shown_n);
+    shown[shown_n] = '\0';
+    drawText(s, face, x, textBaseline(s, face, y0, h), shown, colour);
+
+    const int caret_x = x + f->textWidthRange(disp + start, (int)(cursor - start));
+    // S526 v106 (Claude, review of rG): the caret is the font's own line height, never taller than the box minus
+    // 4 px (was h - 24: 32 px in a 56 px field but only 6 px in the 30 px Nodes search bar).
+    int caret_h = f->lineHeight();
+    if (caret_h > h - 4) caret_h = h - 4;
+    if (caret_h < 4) caret_h = 4;
+    s.fillRect(caret_x, y0 + (h - caret_h) / 2, 2, caret_h, colour);
 }
 
 void drawHintBar(Screen& s, tm::Page active, const HintItem* hints, int hint_count) {

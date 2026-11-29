@@ -387,15 +387,24 @@ void drawChat(Screen& s, const ChatView& v) {
             memcpy(before, v.composer, k);
             before[k] = '\0';
         }
-        drawText(s, Face::Body, kTmPad + 12, bl,
-                 empty ? (v.dm_open ? "message this contact, Enter sends" : "message the channel, Enter sends")
-                       : (split ? before : v.composer),
-                 empty ? (uint16_t)kDimmer : (uint16_t)kInk);
-        if (!empty) {
-            const int tw = (f && f->ready()) ? f->textWidth(split ? before : v.composer) : 0;
-            const int cx = kTmPad + 12 + tw + (split ? 2 : 3);
-            s.fillRect(cx, cy0 + 12, 2, kTmChatComposerH - 24, kAcc);   // caret
-            if (split) drawText(s, Face::Body, cx + 4, bl, "]", kInk);
+        if (empty) {
+            drawText(s, Face::Body, kTmPad + 12, bl,
+                     v.dm_open ? "message this contact, Enter sends" : "message the channel, Enter sends",
+                     kDimmer);
+            // S526 rG (2d): even an empty field shows where typing will land.
+            drawTextField(s, Face::Body, kTmPad + 12, cy0, kTmChatComposerH, W - 2 * kTmPad - 130, "", 0,
+                          kAcc, false);
+        } else if (split) {
+            // Mention mode keeps its own caret rule (before the auto ']'), because Right there means "leave
+            // the mention"; the shared caret painter is used everywhere else.
+            drawText(s, Face::Body, kTmPad + 12, bl, before, kInk);
+            const int tw = (f && f->ready()) ? f->textWidth(before) : 0;
+            const int cx = kTmPad + 12 + tw + 2;
+            s.fillRect(cx, cy0 + 12, 2, kTmChatComposerH - 24, kAcc);
+            drawText(s, Face::Body, cx + 4, bl, "]", kInk);
+        } else {
+            drawTextField(s, Face::Body, kTmPad + 12, cy0, kTmChatComposerH, W - 2 * kTmPad - 130,
+                          v.composer, v.composer_cursor, kInk, false);
         }
         // S516/EST-481: the suggestion pop-up sits just above the composer, so the pick and the draft are read
         // together. Drawn before the key caps so the caps stay on top of nothing important.

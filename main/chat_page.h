@@ -122,6 +122,7 @@ struct ChatView {
     int hidden_above = 0;
     int hidden_below = 0;
     const char* composer = "";
+    size_t      composer_cursor = 0;   // S526 rG: caret byte index (mention mode puts it before the auto ']')
     // S516/EST-481: the composer's mention mode and the name picker. `mention_active` = the draft's tail is
     // "@[typed]" and the caret sits before the auto ']'; `mention_pick` = the suggestion pop-up is up (Esc closes
     // it without leaving the draft). The rows are COPIES taken out of the node table under StoreLock.
