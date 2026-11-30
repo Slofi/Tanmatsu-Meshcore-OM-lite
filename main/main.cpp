@@ -396,6 +396,17 @@ static void leaveToLauncher() {
 void*        g_om_block  = nullptr;   // what start() asked for; stop() must return exactly this
 TaskHandle_t g_radio_task = nullptr;
 
+// S528 (v107 review edge, fixed): the ONE name a remembered repeater password is filed under: its name, or for a
+// NAMELESS repeater its 3-byte hex prefix. RPTR Enter and the Map's Manage both read it here, so Manage can no
+// longer open a nameless repeater without its remembered password.
+void rptrRememberName(const om::rptr::Found& f, char* out, size_t cap) {
+    if (out == nullptr || cap == 0) return;
+    if (f.name[0] != '\0')
+        snprintf(out, cap, "%s", f.name);
+    else
+        snprintf(out, cap, "%02x%02x%02x", f.prefix[0], f.prefix[1], f.prefix[2]);
+}
+
 // Listen for packets and put a beacon on the air every 10 s. Step 3a's whole purpose is to prove this path:
 // RX is proven by real mesh traffic appearing with a plausible RSSI/SNR, TX by the C6 ACKing the send.
 void radioTask(void*) {
@@ -4657,11 +4668,7 @@ extern "C" void app_main(void) {
                                         om::rptrlink::lock();
                                         if (g_rptr_focus >= 0 && g_rptr_focus < om::rptrlink::found().count) {
                                             const om::rptr::Found& f = om::rptrlink::found().rows[g_rptr_focus];
-                                            if (f.name[0] != '\0')
-                                                snprintf(name, sizeof(name), "%s", f.name);
-                                            else
-                                                snprintf(name, sizeof(name), "%02x%02x%02x", f.prefix[0],
-                                                         f.prefix[1], f.prefix[2]);
+                                            rptrRememberName(f, name, sizeof(name));
                                             row_ok = true;
                                         }
                                         om::rptrlink::unlock();
@@ -4692,11 +4699,7 @@ extern "C" void app_main(void) {
                                         om::rptrlink::lock();
                                         if (g_rptr_focus >= 0 && g_rptr_focus < om::rptrlink::found().count) {
                                             const om::rptr::Found& f = om::rptrlink::found().rows[g_rptr_focus];
-                                            if (f.name[0] != '\0')
-                                                snprintf(name, sizeof(name), "%s", f.name);
-                                            else
-                                                snprintf(name, sizeof(name), "%02x%02x%02x", f.prefix[0],
-                                                         f.prefix[1], f.prefix[2]);
+                                            rptrRememberName(f, name, sizeof(name));
                                             memcpy(key, f.prefix, sizeof(key));
                                             row_ok = true;
                                         }
@@ -5822,8 +5825,7 @@ extern "C" void app_main(void) {
                                                 if (at >= 0 && at < fl.count) {
                                                     const om::rptr::Found& f = fl.rows[at];
                                                     memcpy(key6, f.prefix, sizeof(key6));
-                                                    if (f.name[0] != '\0')
-                                                        snprintf(rname, sizeof(rname), "%s", f.name);
+                                                    rptrRememberName(f, rname, sizeof(rname));
                                                 }
                                                 om::rptrlink::unlock();
                                             }
