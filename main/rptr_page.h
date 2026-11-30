@@ -55,6 +55,7 @@ struct RptrView {
     bool         set_pending = false;   // one CLI line is waiting for its answer
     const char*  set_answer = "";       // the repeater's last words ("OK", its error text, "no answer")
     bool         set_answer_bad = false;
+    bool         set_reading_all = false;   // S527 v109: an `r` pass is running (unread 2b rows keep "…")
     // The shared text field, open on a text row. `set_edit_text` is the DRAFT: the row behind keeps the value the
     // repeater answered until Apply, exactly as EST-422 requires.
     bool         set_edit = false;

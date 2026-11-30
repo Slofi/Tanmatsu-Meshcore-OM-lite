@@ -268,6 +268,29 @@ enum class SetRow : uint8_t {
   ClockSync,
   AdminPassword,
   Reboot,
+  // ===================================================================================== part 2b (S527 rB)
+  // The user's own decisions (2026-11-29): RADIO read-only, then TIMING + ROUTING, PATH HASH MODE behind a
+  // confirm, and RADIO TUNING. The list has no headings, so these groups are kept in exactly this order (the
+  // report names it). Every command word and range is upstream's (CommonRadioPrefs.cpp and CommonCLI.cpp).
+  RadioFreq,
+  RadioBw,
+  RadioSf,
+  RadioCr,
+  RxDelay,
+  TxDelay,
+  DirectTxDelay,
+  Af,
+  FloodMax,
+  LoopDetect,
+  MultiAcks,
+  AdvertInterval,
+  FloodAdvertInterval,
+  PathHash,
+  IntThresh,
+  AgcReset,
+  Cad,
+  RxGain,
+  Dutycycle,
   Count
 };
 constexpr int kSetRowCount = (int)SetRow::Count;
@@ -278,6 +301,13 @@ bool        setRowIsToggle(int row);    // Repeat/Power save: Enter flips it (be
 bool        setRowIsStepper(int row);   // TX power: `+`/`-` move the draft, Enter opens the confirm
 bool        setRowIsPassword(int row);  // Admin password: a text field shown as dots, then the confirm
 bool        setRowIsAction(int row);    // Advert local/flood, Clock sync, Reboot
+// S527 rB: the new groups' own kinds. A READ-ONLY row never sends; Enter only says so. A CYCLE row is
+// loop.detect (upstream's four words); a CONFIRM row is path.hash.mode, whose Enter raises the shared sheet and
+// only Apply sends. `setRowRangeText` is the sentence an out-of-range value is refused with.
+bool        setRowIsReadOnly(int row);
+bool        setRowIsCycle(int row);
+bool        setRowIsConfirm(int row);
+const char* setRowRangeText(int row);
 const char* setRowReadCmd(int row);     // the first `get` line that fills this row, nullptr for an action
 const char* setRowReadCmd2(int row);    // Position's second line ("get lon"), nullptr otherwise
 const char* setRowActionCmd(int row);   // the line Enter sends for an action row, nullptr otherwise
@@ -302,6 +332,42 @@ struct Settings {
   // S526 rE: the Admin password row shows "••••" until the repeater answers "password now:", then
   // "password changed" for the rest of this session. It is a notice, never a value that was read back.
   bool    passwordChanged = false;
+  // ---- S527 rB. `get radio` fills FOUR rows from ONE answer; `radioOk` says all four are known.
+  bool    radioOk = false;
+  char    radioFreq[16] = "";   // the repeater's own text, e.g. "869.618"
+  char    radioBw[16] = "";     // e.g. "62.5"
+  uint8_t radioSf = 0;
+  uint8_t radioCr = 0;
+  bool    rxDelayOk = false;
+  double  rxDelay = 0;
+  bool    txDelayOk = false;
+  double  txDelay = 0;
+  bool    directTxDelayOk = false;
+  double  directTxDelay = 0;
+  bool    afOk = false;
+  double  af = 0;
+  bool    floodMaxOk = false;
+  uint8_t floodMax = 0;
+  bool    loopDetectOk = false;
+  uint8_t loopDetect = 0;        // upstream's LOOP_DETECT_OFF..STRICT: off, minimal, moderate, strict
+  bool    multiAcksOk = false;
+  uint8_t multiAcks = 0;         // upstream constrains this to 0..1
+  bool    advertIntervalOk = false;
+  uint16_t advertIntervalMin = 0;   // get answers minutes (stored intervals x2); set takes minutes
+  bool    floodAdvertOk = false;
+  uint16_t floodAdvertHours = 0;    // get answers hours
+  bool    pathHashOk = false;
+  uint8_t pathHash = 0;             // 0 = 1 byte, 1 = 2 bytes, 2 = 3 bytes
+  bool    intThreshOk = false;
+  uint8_t intThresh = 0;
+  bool    agcResetOk = false;
+  uint16_t agcReset = 0;            // upstream's get/set unit (0..1020)
+  bool    cadOk = false;
+  bool    cad = false;
+  bool    rxGainOk = false;
+  bool    rxGain = false;
+  bool    dutycycleOk = false;
+  double  dutycycle = 0;            // percent, 1..100
   void    reset() { *this = Settings(); }
   bool    positionOk() const { return latOk && lonOk; }
 };
@@ -312,7 +378,13 @@ bool settingsRowValue(const Settings& s, int row, char* out, size_t cap);
 
 // The read-after-login script, in order: the seven `get` lines above that a repeater really answers. A row is
 // read again after every change (and the whole script on `r`), so no row ever keeps a value the finger made up.
-constexpr int kSetReadCount = 7;
+constexpr int kSetReadCount = 23;
+// S527 v109 (Claude review of rB): a LOGIN reads only the first eight lines (part 2a's seven + `get radio`), about
+// what a login cost before 2b. The other fifteen (timing/routing/tuning) are read by `r` and after a change to
+// their own row: 23 lines x 8 s was ~3 minutes and 23 packets of airtime on a shared mesh after EVERY login.
+constexpr int kSetReadLoginCount = 8;
+// True when `row` is filled only by a read past kSetReadLoginCount (so the page can say "r reads" instead of "…").
+bool setRowReadOnDemand(int row);
 const char* setReadCmd(int i);                 // i < 0 or >= kSetReadCount -> nullptr
 int         setReadRow(const char* cmd);       // the SetRow a read fills, -1 when it is not one of ours
 
@@ -331,6 +403,31 @@ int cliPosition(char* out, size_t cap, int32_t latE6, int32_t lonE6);   // both,
 int cliRepeat(char* out, size_t cap, bool on);
 int cliPowerSaving(char* out, size_t cap, bool on);
 int cliTx(char* out, size_t cap, unsigned dbm);                         // clamped to kTxMin..kTxMax
+// S527 rB: each returns the exact line and its length, or 0 when the value is outside the range above.
+int cliAf(char* out, size_t cap, double af);
+int cliDutycycle(char* out, size_t cap, double percent);
+int cliRxDelay(char* out, size_t cap, double seconds);
+int cliTxDelay(char* out, size_t cap, double seconds);
+int cliDirectTxDelay(char* out, size_t cap, double seconds);
+int cliFloodMax(char* out, size_t cap, unsigned max);
+int cliLoopDetect(char* out, size_t cap, unsigned mode);        // 0..3 -> off/minimal/moderate/strict
+int cliMultiAcks(char* out, size_t cap, bool on);
+int cliAdvertInterval(char* out, size_t cap, unsigned minutes); // 0 or 60..240
+int cliFloodAdvertInterval(char* out, size_t cap, unsigned hours);// 0 or 3..168
+int cliPathHash(char* out, size_t cap, unsigned mode);          // 0..2
+int cliIntThresh(char* out, size_t cap, unsigned value);
+int cliAgcReset(char* out, size_t cap, unsigned value);         // 0..1020
+int cliCad(char* out, size_t cap, bool on);
+int cliRxGain(char* out, size_t cap, bool on);
+// ONE entry for a numeric text row: parses the typed draft, enforces the row's range and builds its line.
+int buildSetLine(int row, const char* typed, char* out, size_t cap);
+bool cliParseDecimal(const char* s, double* out);                // strict: digits and one '.', no exponent
+const char* loopDetectText(unsigned mode);                       // "off"/"minimal"/"moderate"/"strict"
+int loopDetectFromText(const char* text);                        // -1 when it is not one of the four
+// S527 rB: the path.hash.mode confirm sentence (the user's example), and the row's own value text.
+int confirmPathHashText(char* out, size_t cap, unsigned mode);
+int pathHashBytes(unsigned mode);                                // 0->1, 1->2, 2->3
+int pathHashRowText(char* out, size_t cap, unsigned mode);
 int degreesText(char* out, size_t cap, int32_t e6);                     // "46.25000" (five decimals)
 
 constexpr const char* kCliAdvertLocal = "advert.zerohop";
@@ -345,6 +442,36 @@ constexpr const char* kCliGetLon = "get lon";
 constexpr const char* kCliGetRepeat = "get repeat";
 constexpr const char* kCliPowerSavingRead = "powersaving";
 constexpr const char* kCliGetTx = "get tx";
+// ---- S527 rB: every line below is matched by upstream's own parser; the comment gives its get/set branch.
+constexpr const char* kCliGetRadio = "get radio";                 // CommonRadioPrefs.cpp:32-37
+constexpr const char* kCliGetRxDelay = "get rxdelay";             // CommonRadioPrefs.cpp:148-150
+constexpr const char* kCliGetTxDelay = "get txdelay";             // CommonRadioPrefs.cpp:201-203
+constexpr const char* kCliGetDirectTxDelay = "get direct.txdelay";// CommonRadioPrefs.cpp:216-218
+constexpr const char* kCliGetAf = "get af";                       // CommonRadioPrefs.cpp:65-67
+constexpr const char* kCliGetFloodMax = "get flood.max";          // CommonCLI.cpp:728-729
+constexpr const char* kCliGetLoopDetect = "get loop.detect";      // CommonCLI.cpp:740-749
+constexpr const char* kCliGetMultiAcks = "get multi.acks";        // CommonRadioPrefs.cpp:191-193
+constexpr const char* kCliGetAdvertInterval = "get advert.interval";        // CommonCLI.cpp:707-708
+constexpr const char* kCliGetFloodAdvertInterval = "get flood.advert.interval";  // CommonCLI.cpp:705-706
+constexpr const char* kCliGetPathHash = "get path.hash.mode";     // CommonRadioPrefs.cpp:175-177
+constexpr const char* kCliGetIntThresh = "get int.thresh";        // CommonRadioPrefs.cpp:102-104
+constexpr const char* kCliGetAgcReset = "get agc.reset.interval"; // CommonRadioPrefs.cpp:163-165
+constexpr const char* kCliGetCad = "get cad";                     // CommonRadioPrefs.cpp:112-114
+constexpr const char* kCliGetRxGain = "get radio.rxgain";         // CommonRadioPrefs.cpp:122-124
+constexpr const char* kCliGetDutycycle = "get dutycycle";         // CommonRadioPrefs.cpp:81-86
+
+// S527 rB ranges, upstream's own where it has one (it does NOT validate int.thresh or multi.acks: those follow
+// the stored field/upstream's load-time constrain). A builder refuses outside its range; main shows the text.
+constexpr double kRxDelayMin = 0.0, kRxDelayMax = 20.0;
+constexpr double kTxDelayMin = 0.0, kTxDelayMax = 2.0;
+constexpr double kAfMin = 0.0, kAfMax = 9.0;
+constexpr double kDutycycleMin = 1.0, kDutycycleMax = 100.0;
+constexpr unsigned kFloodMaxMax = 64;
+constexpr unsigned kIntThreshMax = 255;
+constexpr unsigned kAgcResetMax = 255 * 4;
+constexpr unsigned kAdvertIntervalMin = 60, kAdvertIntervalMax = 240;
+constexpr unsigned kFloodAdvertMin = 3, kFloodAdvertMax = 168;
+constexpr unsigned kPathHashMax = 2;
 // 2025-01-01. Anything earlier is not a real clock: 0 is an unset RTC and 2024 is MeshCore's restart clock
 // (the L2's kClockRealSince). The automatic clock sync after a login is skipped while ours is below this, because
 // `clock sync` would only answer "ERR: clock cannot go backwards" (CommonCLI.cpp:211-221).

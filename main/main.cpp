@@ -3908,6 +3908,7 @@ extern "C" void app_main(void) {
         snprintf(set_answer_copy, sizeof(set_answer_copy), "%s", om::rptrlink::lastAnswer());
         rv.set_pending   = om::rptrlink::cliBusy();
         rv.set_answer_bad = om::rptrlink::lastAnswerBad();
+        rv.set_reading_all = om::rptrlink::settingsReadingAll();
         om::rptrlink::unlock();
         rv.set           = &set_copy;
         rv.set_focus     = g_rptr_set_focus;
@@ -4863,6 +4864,16 @@ extern "C" void app_main(void) {
                                                 "Not sent: 1-15 characters, and spaces only is not a password",
                                                 3500);
                                         }
+                                    } else if (om::rptr::setRowRangeText(row) != nullptr) {
+                                        // S527 rB: ONE entry for every numeric text row; the builder parses
+                                        // the draft and enforces upstream's range BEFORE anything is queued.
+                                        n = om::rptr::buildSetLine(row, g_rptr_set_text, line, sizeof(line));
+                                        if (n == 0) {
+                                            char msg[96];
+                                            snprintf(msg, sizeof(msg), "Not sent: must be %s",
+                                                     om::rptr::setRowRangeText(row));
+                                            om::ui::noticeSet(msg, 3500);
+                                        }
                                     }
                                     if (n > 0) {
                                         g_rptr_set_edit = false;
@@ -4970,6 +4981,47 @@ extern "C" void app_main(void) {
                                     g_rptr_set_text_len = strlen(g_rptr_set_text);
                                     g_rptr_set_cursor   = g_rptr_set_text_len;   // prefilled: caret at the end
                                     g_rptr_set_edit     = true;
+                                } else if (om::rptr::setRowIsReadOnly(row)) {
+                                    // S527 rB: the user's decision. Enter on RADIO never sends: these four
+                                    // values come from `get radio` and are changed only on the repeater.
+                                    om::ui::noticeSet("Radio is read-only here", 2500);
+                                } else if (om::rptr::setRowIsCycle(row)) {
+                                    // loop.detect is UPSTREAM's four-word enum, not an on/off switch.
+                                    char cur[24] = "";
+                                    if (!rptrRowValue(row, cur, sizeof(cur))) {
+                                        om::ui::noticeSet("Not read yet; press r to read the values", 3000);
+                                    } else {
+                                        const int at = om::rptr::loopDetectFromText(cur);
+                                        const unsigned next = (unsigned)((at < 0 ? 0 : at + 1) & 3);
+                                        char line[48] = "";
+                                        if (om::rptr::cliLoopDetect(line, sizeof(line), next) > 0)
+                                            rptrConfirm(row, line, nullptr, nullptr, false);
+                                    }
+                                } else if (om::rptr::setRowIsConfirm(row)) {
+                                    // S527 rB: path.hash.mode. Enter proposes the NEXT value and opens the
+                                    // shared sheet; only Apply sends. The sentence is the user's own.
+                                    char cur[16] = "";
+                                    if (!rptrRowValue(row, cur, sizeof(cur))) {
+                                        om::ui::noticeSet("Not read yet; press r to read the values", 3000);
+                                    } else {
+                                        unsigned mode = (unsigned)atoi(cur);
+                                        if (mode > om::rptr::kPathHashMax) mode = 0;
+                                        const unsigned next = (mode + 1) % (om::rptr::kPathHashMax + 1);
+                                        char line[48] = "";
+                                        char text[192] = "";
+                                        if (om::rptr::cliPathHash(line, sizeof(line), next) > 0 &&
+                                            om::rptr::confirmPathHashText(text, sizeof(text), next) > 0) {
+                                            snprintf(g_rptr_set_line, sizeof(g_rptr_set_line), "%s", line);
+                                            g_rptr_set_line2[0] = '\0';
+                                            snprintf(g_confirm_title, sizeof(g_confirm_title), "Path hash mode");
+                                            snprintf(g_confirm_text, sizeof(g_confirm_text), "%s", text);
+                                            snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Change");
+                                            g_confirm_danger = false;
+                                            g_confirm_target = ConfirmTarget::RptrSetting;
+                                            settings_frame.beginConfirm(row);   // opens on Cancel
+                                            dirty = true;
+                                        }
+                                    }
                                 } else if (om::rptr::setRowIsToggle(row)) {
                                     char cur[16] = "";
                                     char line[48] = "";
@@ -4978,9 +5030,17 @@ extern "C" void app_main(void) {
                                         om::ui::noticeSet("Not read yet; press r to read the values", 3000);
                                     } else {
                                         on = strcmp(cur, "on") == 0;
-                                        const int n = row == (int)om::rptr::SetRow::Repeat
-                                                          ? om::rptr::cliRepeat(line, sizeof(line), !on)
-                                                          : om::rptr::cliPowerSaving(line, sizeof(line), !on);
+                                        int n = 0;
+                                        if (row == (int)om::rptr::SetRow::Repeat)
+                                            n = om::rptr::cliRepeat(line, sizeof(line), !on);
+                                        else if (row == (int)om::rptr::SetRow::PowerSave)
+                                            n = om::rptr::cliPowerSaving(line, sizeof(line), !on);
+                                        else if (row == (int)om::rptr::SetRow::MultiAcks)
+                                            n = om::rptr::cliMultiAcks(line, sizeof(line), !on);
+                                        else if (row == (int)om::rptr::SetRow::Cad)
+                                            n = om::rptr::cliCad(line, sizeof(line), !on);
+                                        else if (row == (int)om::rptr::SetRow::RxGain)
+                                            n = om::rptr::cliRxGain(line, sizeof(line), !on);
                                         if (n > 0) rptrConfirm(row, line, nullptr, nullptr, false);
                                     }
                                 } else if (om::rptr::setRowIsStepper(row)) {
@@ -6769,7 +6829,8 @@ extern "C" void app_main(void) {
                 g_rptr_status_ms = (uint32_t)(esp_timer_get_time() / 1000);
                 // EST-470 item 2: READ BEFORE WRITE. The seven `get` lines go out one at a time from here, so
                 // every settings row shows the repeater's REAL value instead of a placeholder.
-                om::rptrlink::settingsReadStart();
+                // S527 v109: the login reads part 2a + radio only; `r` reads the 2b rows (see kSetReadLoginCount).
+                om::rptrlink::settingsReadStart(false);
                 g_rptr_set_focus = -1;
                 g_rptr_set_edit  = false;
                 dirty = true;

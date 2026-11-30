@@ -275,12 +275,10 @@ int chatInfoRows(const ChatInfo& in, const om::mc::ContactStore& s, InfoRow* out
     else add("Bytes", kNotKept);
     if (in.restored) {
         add("Signal", kNotKept);
-    } else if (in.signal_dbm != 0) {
-        char sv[16];
-        snprintf(sv, sizeof(sv), "%d dBm", (int)in.signal_dbm);
-        add("Signal", sv);
     } else {
-        add("Signal", "unknown");
+        char sv[24];
+        om::mc::signalReadingText(sv, sizeof(sv), (int)in.signal_dbm);
+        add("Signal", sv);
     }
 
     // Copies: mc_store counts the EXTRA copies of an incoming frame (a frame heard once has copies == 0), while

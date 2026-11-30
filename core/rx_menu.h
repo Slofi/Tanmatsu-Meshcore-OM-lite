@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "chat_meta.h"  // S527 rB: signalReadingText, the ONE packet-signal label
 #include "mc_dm.h"     // kTypeTxtMsg / kTypeAck / kTypePath
 #include "mc_wire.h"   // the MeshCore Packet.h type numbers
 #include "rx_log.h"    // mc::rxTypeTag: the ONE short type name
@@ -250,9 +251,8 @@ inline int rxDetailSheetLines(const RxDetailInfo& d, RxSheetLine* out, int max) 
     else snprintf(hash, sizeof(hash), "unknown");
     row("Path hash", hash);
 
-    char signal[16];
-    if (d.signal_dbm != 0) snprintf(signal, sizeof(signal), "%d dBm", (int)d.signal_dbm);
-    else snprintf(signal, sizeof(signal), "unknown");
+    char signal[24];
+    mc::signalReadingText(signal, sizeof(signal), (int)d.signal_dbm);
     row("Signal", signal);
 
     char copies[8];

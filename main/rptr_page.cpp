@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "chat_meta.h"   // S527 rB: signalReadingText, the ONE packet-signal label
 #include "chrome.h"
 #include "launcher_page.h"
 #include "nodes_page.h"   // drawTextClipped: one clipping rule with Nodes/Chat
@@ -71,11 +72,11 @@ void drawFoundRows(Screen& s, const RptrView& v, int x0, int x1, int top) {
         else
             hexPrefix(name, sizeof(name), f.prefix);
         char meta[64];
-        // S525: this is OUR reading of the answer, so it is the signal in dBm, never the misread "SNR".
-        char signal[24] = "";
-        if (f.hasSignal) snprintf(signal, sizeof(signal), "%d dBm", (int)f.signalDbm);
-        snprintf(meta, sizeof(meta), "%s · %s · %u B key", f.hops == 0 ? "direct" : "path",
-                 signal[0] ? signal : "no signal", (unsigned)f.keyLen);
+        // S525/S527 rB: OUR reading of the answer, through the ONE label; 0 is "no reading".
+        char signal[24];
+        mc::signalReadingText(signal, sizeof(signal), f.hasSignal ? (int)f.signalDbm : 0);
+        snprintf(meta, sizeof(meta), "%s · %s · %u B key", f.hops == 0 ? "direct" : "path", signal,
+                 (unsigned)f.keyLen);
         drawTextClipped(s, Face::Row, x0 + 24, y0 + 22, row_right - x0 - 32, name,
                         focused ? kAccInk : kInk);
         drawTextClipped(s, Face::Meta, x0 + 24, y0 + 42, row_right - x0 - 32, meta, kDimmer);
@@ -124,9 +125,9 @@ void drawListDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
         y += 20;
         // S525: "out" is OUR reading of the answer (dBm); "in" is the SNR the repeater measured for us (a real
         // SNR reported inside its payload), so the two units are labelled separately and never mixed.
-        char snrIn[24] = "n/a", sigOut[24] = "n/a";
+        char snrIn[24] = "n/a", sigOut[24];
         if (f.hasSnrIn) rptr::snrText(snrIn, sizeof(snrIn), f.snrIn4);
-        if (f.hasSignal) snprintf(sigOut, sizeof(sigOut), "%d dBm", (int)f.signalDbm);
+        mc::signalReadingText(sigOut, sizeof(sigOut), f.hasSignal ? (int)f.signalDbm : 0);
         snprintf(line, sizeof(line), "SIGNAL  out %s · in %s", sigOut, snrIn);
         drawText(s, Face::Kv, x, y, line, kDim);
         y += 20;
@@ -189,6 +190,7 @@ constexpr int kSetAnswerY = kSetRowsY + (int)om::rptr::kSetRowCount * kSetRowH +
 constexpr int kSetFootY   = kSetAnswerY + 22;
 
 int s_status_scroll = 0;   // page-local, main task only, like s_rptr_first
+int s_set_first     = 0;   // S527 rB: the SETTINGS viewport's first row (30 rows no longer fit at once)
 
 // One settings row: label left, the repeater's OWN value right, the gold focus band when it is the focus. A value
 // that has not been read yet is "…" - never a placeholder and never the L2's default.
@@ -215,7 +217,11 @@ void drawSetRow(Screen& s, const RptrView& v, int x, int rw, int row, int y0) {
         } else if (om::rptr::setRowIsAction(row)) {
             snprintf(value, sizeof(value), "%s", row == (int)om::rptr::SetRow::Reboot ? "reboot" : "send");
         } else if (!om::rptr::settingsRowValue(*v.set, row, value, sizeof(value))) {
-            snprintf(value, sizeof(value), "\xe2\x80\xa6");
+            // S527 v109: a 2b row the login does not read says how to read it, unless an `r` pass is filling it.
+            if (om::rptr::setRowReadOnDemand(row) && !v.set_reading_all)
+                snprintf(value, sizeof(value), "r reads");
+            else
+                snprintf(value, sizeof(value), "\xe2\x80\xa6");
         }
     }
     drawTextClipped(s, Face::Kv, x + 150, textBaseline(s, Face::Kv, y0, kSetRowH), right - (x + 150) - 6, value,
@@ -251,8 +257,8 @@ void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
         else
             snprintf(batt2, sizeof(batt2), "%s", batt);
         rptr::snrText(snr, sizeof(snr), st.lastSnr4);
-        snprintf(noise, sizeof(noise), "%d dBm", (int)st.noiseFloor);
-        snprintf(rssi, sizeof(rssi), "%d dBm", (int)st.lastRssi);
+        snprintf(noise, sizeof(noise), "%d dBm", (int)st.noiseFloor);   // the receiver's floor, not a packet
+        mc::signalReadingText(rssi, sizeof(rssi), (int)st.lastRssi);     // S527 rB: 0 = "no reading"
         struct Cell {
             const char* label;
             const char* value;
@@ -302,34 +308,45 @@ void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
         drawText(s, Face::Body, x, y0 + 64 - s_status_scroll, "No status yet. Press r to ask.", kDim);
     }
 
-    // ---- EST-470: the SETTINGS section. Enter edits, and every change goes through the shared confirm sheet.
+    // ---- EST-470 / S527 rB: the SETTINGS section. Enter edits, and every change goes through the shared
+    // confirm sheet. The list now has 30 rows, so when it has the focus it is a SCROLLING viewport: the gold
+    // band follows the focus, and the repeater's answer and the foot line stay fixed under it.
     const int lab_y = y0 + kSetLabelY - s_status_scroll;
     if (lab_y > 0 && lab_y < pane_bot) {
         drawText(s, Face::Meta, x, lab_y, "SETTINGS", kDim);
         if (!settings_pane) drawText(s, Face::Hint, x + rw - kTmRingInset - 62, lab_y, "↓ open", kAcc);
         else drawText(s, Face::Hint, x + rw - kTmRingInset - 62, lab_y, "↑ info", kAcc);   // S526 v105
     }
-    for (int row = 0; row < (int)om::rptr::kSetRowCount; ++row) {
-        const int cy = y0 + kSetRowsY + row * kSetRowH - s_status_scroll;
-        if (cy + kSetRowH <= y0 || cy >= pane_bot) continue;
-        drawSetRow(s, v, x, rw, row, cy);
-    }
-    // The repeater's last words: OK, its own error text, or "no answer". A change is never shown as done here
-    // without an answer, and the ROW's value always comes from a read.
-    const int ans_y = y0 + kSetAnswerY - s_status_scroll;
-    if (ans_y > 0 && ans_y + 16 < pane_bot) {
+    if (settings_pane) {
+        const int rows_top = y0 + kSetRowsY - s_status_scroll;
+        const int rows_bot = pane_bot - 46;
+        int       visible  = (rows_bot - rows_top) / kSetRowH;
+        if (visible < 1) visible = 1;
+        if (v.set_focus >= 0) {
+            if (v.set_focus < s_set_first) s_set_first = v.set_focus;
+            if (v.set_focus >= s_set_first + visible) s_set_first = v.set_focus - visible + 1;
+        }
+        const int count = (int)om::rptr::kSetRowCount;
+        if (s_set_first > count - visible) s_set_first = count - visible;
+        if (s_set_first < 0) s_set_first = 0;
+        for (int row = s_set_first; row < count && row < s_set_first + visible; ++row) {
+            const int cy = rows_top + (row - s_set_first) * kSetRowH;
+            if (cy + kSetRowH <= y0 || cy >= pane_bot) continue;
+            drawSetRow(s, v, x, rw, row, cy);
+        }
+        // The repeater's last words: OK, its own error text, or "no answer". A change is never shown as done
+        // here without an answer, and the ROW's value always comes from a read.
+        const int ans_y = pane_bot - 38;
         if (v.set_pending) {
             drawText(s, Face::Hint, x, ans_y, "waiting for the repeater…", kAcc);
         } else if (v.set_answer != nullptr && v.set_answer[0] != '\0') {
             drawTextClipped(s, Face::Hint, x, ans_y, rw - kTmRingInset, v.set_answer,
                             v.set_answer_bad ? (uint16_t)kWarn : (uint16_t)kAcc);
         }
-    }
-    const int foot_y = y0 + kSetFootY - s_status_scroll;
-    if (foot_y > 0 && foot_y + 16 < pane_bot) {
+        const int foot_y = pane_bot - 18;
         snprintf(line, sizeof(line), "%lu s ago · r reads the values again · Esc logs out",
                  (unsigned long)v.status_age_s);
-        drawText(s, Face::Hint, x, foot_y, line, kDimmer);
+        drawTextClipped(s, Face::Hint, x, foot_y, rw - kTmRingInset, line, kDimmer);
     }
 
     // The shared text field, drawn OVER the pane's bottom when it is open (the row behind keeps the old value).
@@ -429,6 +446,9 @@ void drawRptr(Screen& s, const RptrView& v) {
         } else if (v.set_focus == (int)om::rptr::SetRow::TxPower) {
             hints[n++] = {"l/r", "dBm"};
             hints[n++] = {"Enter", "send"};
+        } else if (v.set_focus >= 0 && om::rptr::setRowIsReadOnly(v.set_focus)) {
+            hints[n++] = {"Enter", "read-only"};
+            hints[n++] = {"r", "re-read"};
         } else {
             hints[n++] = {"Enter", "change"};
             hints[n++] = {"r", "re-read"};

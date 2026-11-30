@@ -238,18 +238,18 @@ void drawNodes(Screen& s, const NodesView& v) {
                  c.session_only ? (uint16_t)kDimmer : (uint16_t)kDim);
         // right edge: age, then OUR signal in dBm (S525). The old "%.1f dB" printed the misread SNR; when there
         // is no honest number, nothing is drawn at all.
-        char age[8], snr[16], snr_raw[14];
+        char age[8], snr[32], snr_raw[24];
         mc::formatAge(v.now, c.heard_at, age, sizeof(age));
         const int signal = c.signal_dbm != 0 ? (int)c.signal_dbm : mc::signalDbmFromSnrX10(c.snr_x10);
-        mc::signalText(snr_raw, sizeof(snr_raw), signal);
+        // S527 rB: 0 is the vendor C6's unreadable RSSI, so every display site says "no reading".
+        mc::signalReadingText(snr_raw, sizeof(snr_raw), signal);
         // Claude, S525 review: the stored field is the misread raw / 4 cut to a whole number, so a value restored
         // after a restart can be up to 3 dB off: it is shown as approximate ("~-36 dBm"), a live one is exact.
-        snprintf(snr, sizeof(snr), "%s%s", (c.signal_dbm == 0 && snr_raw[0] != '\0') ? "~" : "", snr_raw);
+        snprintf(snr, sizeof(snr), "%s%s", (c.signal_dbm == 0 && signal != 0) ? "~" : "", snr_raw);
         drawTextRight(s, Face::Hint, list_x1 - kTmRingInset - 6, textBaseline(s, Face::Hint, y + 4, 20), age,
                       kDim);
-        if (snr[0] != '\0')
-            drawTextRight(s, Face::Hint, list_x1 - kTmRingInset - 6, textBaseline(s, Face::Hint, y + 24, 20), snr,
-                          kDim);
+        drawTextRight(s, Face::Hint, list_x1 - kTmRingInset - 6, textBaseline(s, Face::Hint, y + 24, 20), snr,
+                      kDim);
         if (i + 1 < v.order_count) s.hline(list_x0, list_x1 - kTmRingInset, y + kNodesRowH - 1, kRowLine);
         y += kNodesRowH;
     }
@@ -288,16 +288,16 @@ void drawNodes(Screen& s, const NodesView& v) {
         snprintf(meta, sizeof(meta), "%s \xc2\xb7 key %s%s", typeName(c.type), key, c.favourite ? " \xc2\xb7 favourite" : "");
         drawText(s, Face::Meta, rx, textBaseline(s, Face::Meta, work_top + 36, 24), meta, kDim);
 
-        char age[8], hops[24], sig[40], heard[40], path_s[32];
+        char age[8], hops[24], sig[64], heard[40], path_s[32];
         mc::formatAge(v.now, c.heard_at, age, sizeof(age));
         if (c.path_len == 0) snprintf(hops, sizeof(hops), "direct \xc2\xb7 0 hops");
         else snprintf(hops, sizeof(hops), "%u byte%s of path", (unsigned)c.path_len, c.path_len == 1 ? "" : "s");
         // S525: OUR receive level, in dBm — the old line printed the misread SNR and the never-filled RSSI.
-        char signal_txt[16];
-        mc::signalText(signal_txt, sizeof(signal_txt),
-                       c.signal_dbm != 0 ? (int)c.signal_dbm : mc::signalDbmFromSnrX10(c.snr_x10));
-        // Claude, S525 review: approximate after a restart (see the list row above).
-        if (signal_txt[0] == '\0') snprintf(sig, sizeof(sig), "unknown");
+        char signal_txt[24];
+        const int signal_now = c.signal_dbm != 0 ? (int)c.signal_dbm : mc::signalDbmFromSnrX10(c.snr_x10);
+        mc::signalReadingText(signal_txt, sizeof(signal_txt), signal_now);
+        // Claude, S525 review: approximate after a restart (see the list row above). S527 rB: 0 is "no reading".
+        if (signal_now == 0) snprintf(sig, sizeof(sig), "%s", signal_txt);
         else if (c.signal_dbm == 0) snprintf(sig, sizeof(sig), "~%s (after a restart)", signal_txt);
         else snprintf(sig, sizeof(sig), "%s", signal_txt);
         snprintf(heard, sizeof(heard), "%s ago", age);
@@ -410,8 +410,8 @@ void drawNodeMenu(Screen& s, const mc::Contact& c, int focus, uint32_t now, bool
             } else if (i == trace->count) {
                 snprintf(label, sizeof(label), "at this node");
                 // S525: this one is OUR receive reading, so it is dBm (the driver's "SNR" byte is a misread).
-                mc::signalText(value, sizeof(value), trace->finalSignalDbm);
-                if (value[0] == '\0') snprintf(value, sizeof(value), "unknown");
+                // S527 rB: the shared label makes a zero "no reading", never "0 dBm".
+                mc::signalReadingText(value, sizeof(value), trace->finalSignalDbm);
             } else {
                 snprintf(label, sizeof(label), "%s", total);
             }

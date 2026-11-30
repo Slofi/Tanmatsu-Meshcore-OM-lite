@@ -34,6 +34,10 @@ int signalDbmFromRaw(uint8_t rssi_raw, int8_t snr_raw, uint8_t signal_raw);
 // no honest number writes nothing rather than a guess.
 void signalText(char* out, size_t cap, int signal_dbm);
 
+// S527 rB (to-do 7): the vendor C6 firmware writes a negative RSSI into a uint8, so every packet reads 0 dBm.
+// This is the ONE label every DISPLAY site uses: exactly 0 is "no reading"; any other value is "<n> dBm".
+void signalReadingText(char* out, size_t cap, int signal_dbm);
+
 // S525: a Contact's stored `snr_x10` is the OLD misread (see docs/DEVICE.md § 5b): it was written as
 // (snr_pkt_raw / 4) * 10, where snr_pkt_raw is this device's packet SIGNAL RSSI in whole dBm. The contact blob
 // and the node files keep that field's meaning, so a row restored from NVS/SD recovers the signal as

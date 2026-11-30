@@ -135,7 +135,7 @@ void test_formatter_direct_without_signal() {
     m.hops       = 0;
     char out[om::mc::kChatMetaCap];
     om::mc::chatMetaText(m, out, sizeof(out));
-    CHECK_STR(out, "direct");
+    CHECK_STR(out, "direct \xC2\xB7 no reading");
 }
 
 void test_formatter_n_hops_with_via_and_copies() {
@@ -157,7 +157,7 @@ void test_formatter_one_hop_singular() {
     snprintf(m.via, sizeof(m.via), "%s", "86a8");
     char out[om::mc::kChatMetaCap];
     om::mc::chatMetaText(m, out, sizeof(out));
-    CHECK_STR(out, "1 hop via 86a8");
+    CHECK_STR(out, "1 hop via 86a8 \xC2\xB7 no reading");
 }
 
 void test_formatter_n_hops_without_via() {
@@ -187,7 +187,7 @@ void test_formatter_restored_new_record_keeps_hops_not_signal() {
     m.copies     = 0;
     char out[om::mc::kChatMetaCap];
     om::mc::chatMetaText(m, out, sizeof(out));
-    CHECK_STR(out, "2 hops via TEST-RPT-B");
+    CHECK_STR(out, "2 hops via TEST-RPT-B \xC2\xB7 no reading");
 }
 
 void test_formatter_one_copy_is_not_shown() {
@@ -257,6 +257,11 @@ void test_own_signal_label() {
     CHECK_STR(out, "-112 dBm");
     om::mc::signalText(out, sizeof(out), 0);
     CHECK_STR(out, "");                       // unknown: a UI writes nothing
+    // S527 rB: the DISPLAY label makes the vendor C6's zero honest, and leaves every other value alone.
+    om::mc::signalReadingText(out, sizeof(out), 0);
+    CHECK_STR(out, "no reading");
+    om::mc::signalReadingText(out, sizeof(out), -87);
+    CHECK_STR(out, "-87 dBm");
 
     // The stored Contact field on this device: snr_x10 = (raw/4)*10, so -37 dBm was stored as -90 and recovers
     // as -36 dBm (within 0..3 dB, never the old "-9.0 dB").

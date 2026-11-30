@@ -390,7 +390,7 @@ PYORACLE
 # run under AddressSanitizer with a 4000-round junk pass (every length there came off the air).
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core -I ../../core/ed25519 \
     test_rptr.cpp \
-    ../../core/rptr_model.cpp ../../core/rptr_wire.cpp \
+    ../../core/rptr_model.cpp ../../core/rptr_wire.cpp ../../core/chat_meta.cpp ../../core/mc_store.cpp \
     ../../core/mc_wire.cpp ../../core/mc_crypto_psa.cpp ../../core/mc_identity.cpp ../../core/mc_dm.cpp \
     "$ED"/*.o \
     -lmbedcrypto \
@@ -406,7 +406,7 @@ done
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
     -I ../../core -I ../../core/ed25519 \
     test_rptr.cpp \
-    ../../core/rptr_model.cpp ../../core/rptr_wire.cpp \
+    ../../core/rptr_model.cpp ../../core/rptr_wire.cpp ../../core/chat_meta.cpp ../../core/mc_store.cpp \
     ../../core/mc_wire.cpp ../../core/mc_crypto_psa.cpp ../../core/mc_identity.cpp ../../core/mc_dm.cpp \
     "$RPTRED"/*.o \
     -lmbedcrypto \
@@ -600,7 +600,7 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
 # menu / hop list / Details sheet wording. Pure header logic; rx_log.cpp provides the ONE type tag.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
     test_map_focus.cpp \
-    ../../core/rx_log.cpp \
+    ../../core/rx_log.cpp ../../core/chat_meta.cpp ../../core/mc_store.cpp \
     -o "$MAPFOCUS"
 "$MAPFOCUS"
 

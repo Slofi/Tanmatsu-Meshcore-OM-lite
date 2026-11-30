@@ -109,7 +109,8 @@ const char*              lastAnswer();      // lock() must be held: "" until the
 bool                     lastAnswerBad();   // lock() must be held: the answer was an Error/ERR:/??: line
 uint32_t                 answerSerial();    // lock() must be held: bumps on every answer and every "no answer"
 
-bool settingsReadStart();                              // run the read ladder from the top
+bool settingsReadStart(bool all = true);   // S527 v109: false = the login's first kSetReadLoginCount lines only
+bool settingsReadingAll();                 // lock() must be held: an `r` pass over the whole ladder is still running                              // run the read ladder from the top
 // Queue ONE line; false when one is already in flight. `second` is the follow-up line a Position change needs
 // (`set lat` and `set lon` are two commands): it goes out only if the first one answers OK, so a refused half
 // never leaves the repeater with a half-applied position.

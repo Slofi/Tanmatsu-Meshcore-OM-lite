@@ -39,6 +39,15 @@ void signalText(char* out, size_t cap, int signal_dbm) {
     snprintf(out, cap, "%d dBm", signal_dbm);
 }
 
+void signalReadingText(char* out, size_t cap, int signal_dbm) {
+    if (out == nullptr || cap == 0) return;
+    if (signal_dbm == 0) {
+        snprintf(out, cap, "no reading");
+        return;
+    }
+    snprintf(out, cap, "%d dBm", signal_dbm);
+}
+
 int signalDbmFromSnrX10(int snr_x10) {
     // 0 = unknown (never heard with stats, or a row from before this build); -90 is the stored form of -36 dBm.
     if (snr_x10 == 0) return 0;
@@ -102,11 +111,13 @@ void chatMetaText(const MsgMeta& m, char* out, size_t cap) {
                 }
             }
         }
-        // S524: the signal replaces the frame size. 0 = unknown and contributes nothing.
-        if (m.signal_dbm != 0) {
+        // S524/S527 rB: the signal replaces the frame size. A live line whose hops are known always names
+        // its reading; the vendor's 0 says "no reading", never "0 dBm". A record from before this build
+        // (hops_known false, no live signal) stays empty rather than inventing a reading.
+        if (m.signal_dbm != 0 || m.hops_known) {
             appendSep(out, cap, &n);
             char s[24];
-            snprintf(s, sizeof(s), "%d dBm", (int)m.signal_dbm);
+            signalReadingText(s, sizeof(s), (int)m.signal_dbm);
             appendStr(out, cap, &n, s);
         }
         // `copies` counts the EXTRA copies (the seen ring's drops), so the times heard is copies + 1. Shown from

@@ -491,9 +491,14 @@ int snrText(char* out, size_t cap, int8_t snr4) {
 // ====================================================================================== part 2a: settings
 namespace {
 
-const char* const kLabels[kSetRowCount] = {"Name",      "Owner info", "Position",   "Repeat",       "Power save",
-                                           "TX power",  "Advert local", "Advert flood", "Clock sync",
-                                           "Admin password", "Reboot"};
+const char* const kLabels[kSetRowCount] = {
+    "Name",      "Owner info", "Position",   "Repeat",       "Power save",
+    "TX power",  "Advert local", "Advert flood", "Clock sync", "Admin password", "Reboot",
+    // S527 rB: no headings in this list; the groups stay in the user's order.
+    "Radio freq", "Radio BW", "Radio SF", "Radio CR",
+    "RX delay", "TX delay", "Direct TX delay", "Airtime factor", "Flood max", "Loop detect",
+    "Multi acks", "Advert interval", "Flood advert interval", "Path hash mode",
+    "Int threshold", "AGC reset interval", "CAD", "RX gain", "Duty cycle"};
 
 // A tiny strict parser: digits, one optional '.', digits. No signs, no exponents. Used by the coordinate and the
 // TX-power readers, so a stray answer ("OK", "Error...") is refused rather than read as a number.
@@ -525,9 +530,27 @@ bool parseUnsigned(const char* s, unsigned long* whole, unsigned long* frac, int
   return true;
 }
 
-// The seven reads, in the order the link sends them: one value per row, Position taking two.
-const char* const kReads[kSetReadCount] = {kCliGetName, kCliGetOwner,  kCliGetLat, kCliGetLon,
-                                           kCliGetRepeat, kCliPowerSavingRead, kCliGetTx};
+// The reads, in the order the link sends them: one value per row, Position taking two. S527 rB adds the new
+// rows after the first seven, in list order; `get radio` is ONE line that fills the four RADIO rows.
+const char* const kReads[kSetReadCount] = {
+    kCliGetName, kCliGetOwner, kCliGetLat, kCliGetLon, kCliGetRepeat, kCliPowerSavingRead, kCliGetTx,
+    kCliGetRadio,
+    kCliGetRxDelay, kCliGetTxDelay, kCliGetDirectTxDelay, kCliGetAf, kCliGetFloodMax, kCliGetLoopDetect,
+    kCliGetMultiAcks, kCliGetAdvertInterval, kCliGetFloodAdvertInterval,
+    kCliGetPathHash,
+    kCliGetIntThresh, kCliGetAgcReset, kCliGetCad, kCliGetRxGain, kCliGetDutycycle};
+
+// S527 rB: numeric rows' refused-value sentence, one home. nullptr = not a numeric text row.
+const char* const kRanges[kSetRowCount] = {
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr,                                  // RadioFreq..RadioCr (read-only)
+    "0-20 seconds", "0-2 seconds", "0-2 seconds", "0-9", "0-64",
+    "off, minimal, moderate or strict", "on or off", "0 or 60-240 minutes", "0 or 3-168 hours",
+    "0, 1 or 2", "0-255", "0-1020", "on or off", "on or off", "1-100"};
+
+const char* const kLoopText[4] = {"off", "minimal", "moderate", "strict"};
+const char* const kLoopCmd[4] = {"set loop.detect off", "set loop.detect minimal",
+                                 "set loop.detect moderate", "set loop.detect strict"};
 
 }  // namespace
 
@@ -536,11 +559,23 @@ const char* setRowLabel(int row) {
   return kLabels[row];
 }
 
+bool setRowIsReadOnly(int row) {
+  return row == (int)SetRow::RadioFreq || row == (int)SetRow::RadioBw || row == (int)SetRow::RadioSf ||
+         row == (int)SetRow::RadioCr;
+}
+bool setRowIsCycle(int row) { return row == (int)SetRow::LoopDetect; }
+bool setRowIsConfirm(int row) { return row == (int)SetRow::PathHash; }
+const char* setRowRangeText(int row) {
+  if (row < 0 || row >= kSetRowCount) return nullptr;
+  return kRanges[row];
+}
 bool setRowIsText(int row) {
-  return row == (int)SetRow::Name || row == (int)SetRow::Owner || row == (int)SetRow::Position;
+  if (row == (int)SetRow::Name || row == (int)SetRow::Owner || row == (int)SetRow::Position) return true;
+  return setRowRangeText(row) != nullptr && !setRowIsCycle(row);
 }
 bool setRowIsToggle(int row) {
-  return row == (int)SetRow::Repeat || row == (int)SetRow::PowerSave;
+  return row == (int)SetRow::Repeat || row == (int)SetRow::PowerSave || row == (int)SetRow::MultiAcks ||
+         row == (int)SetRow::Cad || row == (int)SetRow::RxGain;
 }
 bool setRowIsStepper(int row) { return row == (int)SetRow::TxPower; }
 bool setRowIsPassword(int row) { return row == (int)SetRow::AdminPassword; }
@@ -557,6 +592,23 @@ const char* setRowReadCmd(int row) {
     case SetRow::Repeat: return kCliGetRepeat;
     case SetRow::PowerSave: return kCliPowerSavingRead;
     case SetRow::TxPower: return kCliGetTx;
+    // S527 rB: one `get radio` fills all four RADIO rows; the other three are filled by it, not read again.
+    case SetRow::RadioFreq: return kCliGetRadio;
+    case SetRow::RxDelay: return kCliGetRxDelay;
+    case SetRow::TxDelay: return kCliGetTxDelay;
+    case SetRow::DirectTxDelay: return kCliGetDirectTxDelay;
+    case SetRow::Af: return kCliGetAf;
+    case SetRow::FloodMax: return kCliGetFloodMax;
+    case SetRow::LoopDetect: return kCliGetLoopDetect;
+    case SetRow::MultiAcks: return kCliGetMultiAcks;
+    case SetRow::AdvertInterval: return kCliGetAdvertInterval;
+    case SetRow::FloodAdvertInterval: return kCliGetFloodAdvertInterval;
+    case SetRow::PathHash: return kCliGetPathHash;
+    case SetRow::IntThresh: return kCliGetIntThresh;
+    case SetRow::AgcReset: return kCliGetAgcReset;
+    case SetRow::Cad: return kCliGetCad;
+    case SetRow::RxGain: return kCliGetRxGain;
+    case SetRow::Dutycycle: return kCliGetDutycycle;
     default: return nullptr;   // the actions have nothing to read
   }
 }
@@ -573,6 +625,13 @@ const char* setRowActionCmd(int row) {
   }
 }
 
+bool setRowReadOnDemand(int row) {
+  for (int i = kSetReadLoginCount; i < kSetReadCount; ++i) {
+    if (setReadRow(kReads[i]) == row) return true;
+  }
+  return false;
+}
+
 const char* setReadCmd(int i) {
   if (i < 0 || i >= kSetReadCount) return nullptr;
   return kReads[i];
@@ -586,6 +645,22 @@ int setReadRow(const char* cmd) {
   if (strcmp(cmd, kCliGetRepeat) == 0) return (int)SetRow::Repeat;
   if (strcmp(cmd, kCliPowerSavingRead) == 0) return (int)SetRow::PowerSave;
   if (strcmp(cmd, kCliGetTx) == 0) return (int)SetRow::TxPower;
+  if (strcmp(cmd, kCliGetRadio) == 0) return (int)SetRow::RadioFreq;
+  if (strcmp(cmd, kCliGetRxDelay) == 0) return (int)SetRow::RxDelay;
+  if (strcmp(cmd, kCliGetTxDelay) == 0) return (int)SetRow::TxDelay;
+  if (strcmp(cmd, kCliGetDirectTxDelay) == 0) return (int)SetRow::DirectTxDelay;
+  if (strcmp(cmd, kCliGetAf) == 0) return (int)SetRow::Af;
+  if (strcmp(cmd, kCliGetFloodMax) == 0) return (int)SetRow::FloodMax;
+  if (strcmp(cmd, kCliGetLoopDetect) == 0) return (int)SetRow::LoopDetect;
+  if (strcmp(cmd, kCliGetMultiAcks) == 0) return (int)SetRow::MultiAcks;
+  if (strcmp(cmd, kCliGetAdvertInterval) == 0) return (int)SetRow::AdvertInterval;
+  if (strcmp(cmd, kCliGetFloodAdvertInterval) == 0) return (int)SetRow::FloodAdvertInterval;
+  if (strcmp(cmd, kCliGetPathHash) == 0) return (int)SetRow::PathHash;
+  if (strcmp(cmd, kCliGetIntThresh) == 0) return (int)SetRow::IntThresh;
+  if (strcmp(cmd, kCliGetAgcReset) == 0) return (int)SetRow::AgcReset;
+  if (strcmp(cmd, kCliGetCad) == 0) return (int)SetRow::Cad;
+  if (strcmp(cmd, kCliGetRxGain) == 0) return (int)SetRow::RxGain;
+  if (strcmp(cmd, kCliGetDutycycle) == 0) return (int)SetRow::Dutycycle;
   return -1;
 }
 
@@ -597,6 +672,91 @@ int degreesText(char* out, size_t cap, int32_t e6) {
   const int n = snprintf(out, cap, "%s%lld.%05lld", neg ? "-" : "", (long long)(hundred_thousandths / 100000),
                          (long long)(hundred_thousandths % 100000));
   return n > 0 ? n : 0;
+}
+
+// S527 rB: a value as the field shows it: no trailing zeros, no invented precision.
+int formatDecimal(char* out, size_t cap, double v) {
+  if (out == nullptr || cap == 0) return 0;
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%.3f", v);
+  size_t n = strlen(buf);
+  while (n > 0 && buf[n - 1] == '0') buf[--n] = '\0';
+  if (n > 0 && buf[n - 1] == '.') buf[--n] = '\0';
+  if (strcmp(buf, "-0") == 0) snprintf(buf, sizeof(buf), "0");
+  const int w = snprintf(out, cap, "%s", buf);
+  return w > 0 ? w : 0;
+}
+
+// Parse one reply's numeric body: cliStripPrefix, then strict unsigned or decimal.
+bool parseGetUInt(const char* reply, unsigned long max, unsigned long* out) {
+  char buf[24];
+  if (!cliStripPrefix(reply, buf, sizeof(buf))) return false;
+  unsigned long w = 0, f = 0;
+  int           fd = 0;
+  if (!parseUnsigned(buf, &w, &f, &fd) || fd != 0 || w > max) return false;
+  *out = w;
+  return true;
+}
+
+bool parseGetDecimal(const char* reply, double min, double max, double* out) {
+  char buf[24];
+  if (!cliStripPrefix(reply, buf, sizeof(buf))) return false;
+  double v = 0;
+  if (!cliParseDecimal(buf, &v) || v < min || v > max) return false;
+  *out = v;
+  return true;
+}
+
+// dutycycle's `get` answers "> 12.5%" (CommonRadioPrefs.cpp:81-86).
+bool parseGetPercent(const char* reply, double min, double max, double* out) {
+  char buf[24];
+  if (!cliStripPrefix(reply, buf, sizeof(buf))) return false;
+  size_t n = strlen(buf);
+  while (n > 0 && (buf[n - 1] == '%' || buf[n - 1] == ' ')) buf[--n] = '\0';
+  double v = 0;
+  if (!cliParseDecimal(buf, &v) || v < min || v > max) return false;
+  *out = v;
+  return true;
+}
+
+// "freq,bw,sf,cr" exactly as CommonRadioPrefs.cpp:32-37 answers it.
+bool parseGetRadio(const char* reply, Settings* s) {
+  char buf[64];
+  if (!cliStripPrefix(reply, buf, sizeof(buf))) return false;
+  char* parts[4] = {nullptr, nullptr, nullptr, nullptr};
+  int   n       = 0;
+  char* p       = buf;
+  parts[n++]    = p;
+  while (*p != '\0' && n < 4) {
+    if (*p == ',') {
+      *p++          = '\0';
+      parts[n++]    = p;
+    } else {
+      ++p;
+    }
+  }
+  if (n != 4 || strchr(parts[3], ',') != nullptr) return false;
+  for (int i = 0; i < 4; ++i) {
+    char* q = parts[i];
+    while (*q == ' ') ++q;
+    char* e = q + strlen(q);
+    while (e > q && e[-1] == ' ') *--e = '\0';
+    parts[i] = q;
+  }
+  double freq = 0, bw = 0;
+  unsigned long sf = 0, cr = 0;
+  if (!cliParseDecimal(parts[0], &freq) || freq < 150 || freq > 2500) return false;
+  if (!cliParseDecimal(parts[1], &bw) || bw < 7 || bw > 500) return false;
+  unsigned long f0 = 0, f1 = 0;
+  int           d0 = 0, d1 = 0;
+  if (!parseUnsigned(parts[2], &sf, &f0, &d0) || d0 != 0 || sf < 5 || sf > 12) return false;
+  if (!parseUnsigned(parts[3], &cr, &f1, &d1) || d1 != 0 || cr < 5 || cr > 8) return false;
+  snprintf(s->radioFreq, sizeof(s->radioFreq), "%s", parts[0]);
+  snprintf(s->radioBw, sizeof(s->radioBw), "%s", parts[1]);
+  s->radioSf = (uint8_t)sf;
+  s->radioCr = (uint8_t)cr;
+  s->radioOk = true;
+  return true;
 }
 
 bool settingsRowValue(const Settings& s, int row, char* out, size_t cap) {
@@ -630,6 +790,83 @@ bool settingsRowValue(const Settings& s, int row, char* out, size_t cap) {
     case SetRow::TxPower:
       if (!s.txOk) return false;
       snprintf(out, cap, "%u dBm", (unsigned)s.tx);
+      return true;
+    // ---- S527 rB
+    case SetRow::RadioFreq:
+      if (!s.radioOk) return false;
+      snprintf(out, cap, "%s MHz", s.radioFreq);
+      return true;
+    case SetRow::RadioBw:
+      if (!s.radioOk) return false;
+      snprintf(out, cap, "%s kHz", s.radioBw);
+      return true;
+    case SetRow::RadioSf:
+      if (!s.radioOk) return false;
+      snprintf(out, cap, "SF %u", (unsigned)s.radioSf);
+      return true;
+    case SetRow::RadioCr:
+      if (!s.radioOk) return false;
+      snprintf(out, cap, "CR 4/%u", (unsigned)s.radioCr);
+      return true;
+    case SetRow::RxDelay:
+      if (!s.rxDelayOk) return false;
+      formatDecimal(out, cap, s.rxDelay);
+      return true;
+    case SetRow::TxDelay:
+      if (!s.txDelayOk) return false;
+      formatDecimal(out, cap, s.txDelay);
+      return true;
+    case SetRow::DirectTxDelay:
+      if (!s.directTxDelayOk) return false;
+      formatDecimal(out, cap, s.directTxDelay);
+      return true;
+    case SetRow::Af:
+      if (!s.afOk) return false;
+      formatDecimal(out, cap, s.af);
+      return true;
+    case SetRow::FloodMax:
+      if (!s.floodMaxOk) return false;
+      snprintf(out, cap, "%u", (unsigned)s.floodMax);
+      return true;
+    case SetRow::LoopDetect:
+      if (!s.loopDetectOk) return false;
+      snprintf(out, cap, "%s", loopDetectText(s.loopDetect));
+      return true;
+    case SetRow::MultiAcks:
+      if (!s.multiAcksOk) return false;
+      snprintf(out, cap, "%s", s.multiAcks ? "on" : "off");
+      return true;
+    case SetRow::AdvertInterval:
+      if (!s.advertIntervalOk) return false;
+      snprintf(out, cap, "%u min", (unsigned)s.advertIntervalMin);
+      return true;
+    case SetRow::FloodAdvertInterval:
+      if (!s.floodAdvertOk) return false;
+      snprintf(out, cap, "%u h", (unsigned)s.floodAdvertHours);
+      return true;
+    case SetRow::PathHash:
+      if (!s.pathHashOk) return false;
+      pathHashRowText(out, cap, s.pathHash);
+      return true;
+    case SetRow::IntThresh:
+      if (!s.intThreshOk) return false;
+      snprintf(out, cap, "%u", (unsigned)s.intThresh);
+      return true;
+    case SetRow::AgcReset:
+      if (!s.agcResetOk) return false;
+      snprintf(out, cap, "%u", (unsigned)s.agcReset);
+      return true;
+    case SetRow::Cad:
+      if (!s.cadOk) return false;
+      snprintf(out, cap, "%s", s.cad ? "on" : "off");
+      return true;
+    case SetRow::RxGain:
+      if (!s.rxGainOk) return false;
+      snprintf(out, cap, "%s", s.rxGain ? "on" : "off");
+      return true;
+    case SetRow::Dutycycle:
+      if (!s.dutycycleOk) return false;
+      formatDecimal(out, cap, s.dutycycle);
       return true;
     case SetRow::AdminPassword:
       // NEVER a password: four bullets until the repeater answers "password now:", then the notice.
@@ -689,6 +926,117 @@ bool settingsApplyRead(Settings* s, const char* read_cmd, const char* reply) {
     if (!cliParseTx(reply, &dbm)) return false;
     s->tx = dbm;
     s->txOk = true;
+    return true;
+  }
+  // ---- S527 rB ------------------------------------------------------------------------------------------
+  if (strcmp(read_cmd, kCliGetRadio) == 0) return parseGetRadio(reply, s);
+  if (strcmp(read_cmd, kCliGetRxDelay) == 0) {
+    double v = 0;
+    if (!parseGetDecimal(reply, kRxDelayMin, kRxDelayMax, &v)) return false;
+    s->rxDelay = v;
+    s->rxDelayOk = true;
+    return true;
+  }
+  if (strcmp(read_cmd, kCliGetTxDelay) == 0) {
+    double v = 0;
+    if (!parseGetDecimal(reply, kTxDelayMin, kTxDelayMax, &v)) return false;
+    s->txDelay = v;
+    s->txDelayOk = true;
+    return true;
+  }
+  if (strcmp(read_cmd, kCliGetDirectTxDelay) == 0) {
+    double v = 0;
+    if (!parseGetDecimal(reply, kTxDelayMin, kTxDelayMax, &v)) return false;
+    s->directTxDelay = v;
+    s->directTxDelayOk = true;
+    return true;
+  }
+  if (strcmp(read_cmd, kCliGetAf) == 0) {
+    double v = 0;
+    if (!parseGetDecimal(reply, kAfMin, kAfMax, &v)) return false;
+    s->af = v;
+    s->afOk = true;
+    return true;
+  }
+  if (strcmp(read_cmd, kCliGetFloodMax) == 0) {
+    unsigned long v = 0;
+    if (!parseGetUInt(reply, kFloodMaxMax, &v)) return false;
+    s->floodMax = (uint8_t)v;
+    s->floodMaxOk = true;
+    return true;
+  }
+  if (strcmp(read_cmd, kCliGetLoopDetect) == 0) {
+    char v[24];
+    if (!cliStripPrefix(reply, v, sizeof(v))) return false;
+    const int mode = loopDetectFromText(v);
+    if (mode < 0) return false;
+    s->loopDetect = (uint8_t)mode;
+    s->loopDetectOk = true;
+    return true;
+  }
+  if (strcmp(read_cmd, kCliGetMultiAcks) == 0) {
+    unsigned long v = 0;
+    if (!parseGetUInt(reply, 1, &v)) return false;
+    s->multiAcks = (uint8_t)v;
+    s->multiAcksOk = true;
+    return true;
+  }
+  if (strcmp(read_cmd, kCliGetAdvertInterval) == 0) {
+    unsigned long v = 0;
+    if (!parseGetUInt(reply, kAdvertIntervalMax, &v)) return false;
+    if (v != 0 && v < kAdvertIntervalMin) return false;
+    s->advertIntervalMin = (uint16_t)v;
+    s->advertIntervalOk = true;
+    return true;
+  }
+  if (strcmp(read_cmd, kCliGetFloodAdvertInterval) == 0) {
+    unsigned long v = 0;
+    if (!parseGetUInt(reply, kFloodAdvertMax, &v)) return false;
+    if (v != 0 && v < kFloodAdvertMin) return false;
+    s->floodAdvertHours = (uint16_t)v;
+    s->floodAdvertOk = true;
+    return true;
+  }
+  if (strcmp(read_cmd, kCliGetPathHash) == 0) {
+    unsigned long v = 0;
+    if (!parseGetUInt(reply, kPathHashMax, &v)) return false;
+    s->pathHash = (uint8_t)v;
+    s->pathHashOk = true;
+    return true;
+  }
+  if (strcmp(read_cmd, kCliGetIntThresh) == 0) {
+    unsigned long v = 0;
+    if (!parseGetUInt(reply, kIntThreshMax, &v)) return false;
+    s->intThresh = (uint8_t)v;
+    s->intThreshOk = true;
+    return true;
+  }
+  if (strcmp(read_cmd, kCliGetAgcReset) == 0) {
+    unsigned long v = 0;
+    if (!parseGetUInt(reply, kAgcResetMax, &v)) return false;
+    s->agcReset = (uint16_t)v;
+    s->agcResetOk = true;
+    return true;
+  }
+  if (strcmp(read_cmd, kCliGetCad) == 0) {
+    bool on = false;
+    if (!cliParseOnOff(reply, &on)) return false;
+    s->cad = on;
+    s->cadOk = true;
+    return true;
+  }
+  if (strcmp(read_cmd, kCliGetRxGain) == 0) {
+    bool on = false;
+    if (!cliParseOnOff(reply, &on)) return false;
+    s->rxGain = on;
+    s->rxGainOk = true;
+    return true;
+  }
+  if (strcmp(read_cmd, kCliGetDutycycle) == 0) {
+    double v = 0;
+    if (!parseGetPercent(reply, kDutycycleMin, kDutycycleMax, &v)) return false;
+    s->dutycycle = v;
+    s->dutycycleOk = true;
     return true;
   }
   return false;
@@ -785,6 +1133,196 @@ int cliTx(char* out, size_t cap, unsigned dbm) {
   if (v < (unsigned)kTxMin) v = kTxMin;
   if (v > (unsigned)kTxMax) v = kTxMax;
   const int n = snprintf(out, cap, "set tx %u", v);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+
+// ------------------------------------------------------------------------------- S527 rB: the new CLI lines
+bool cliParseDecimal(const char* s, double* out) {
+  if (s == nullptr || out == nullptr) return false;
+  while (*s == ' ') ++s;
+  bool neg = false;
+  if (*s == '-' || *s == '+') {
+    neg = (*s == '-');
+    ++s;
+  }
+  unsigned long w = 0, f = 0;
+  int           digits = 0, fd = 0;
+  bool          dot = false;
+  while (*s != '\0') {
+    if (*s == '.' && !dot) {
+      dot = true;
+      ++s;
+      continue;
+    }
+    if (*s < '0' || *s > '9') break;
+    if (!dot) {
+      if (++digits > 9) return false;
+      w = w * 10 + (unsigned long)(*s - '0');
+    } else {
+      if (++fd > 6) return false;
+      f = f * 10 + (unsigned long)(*s - '0');
+    }
+    ++s;
+  }
+  while (*s == ' ') ++s;
+  if (*s != '\0' || (digits == 0 && fd == 0)) return false;
+  double scale = 1.0;
+  for (int i = 0; i < fd; ++i) scale *= 10.0;
+  double v = (double)w + (double)f / scale;
+  *out = neg ? -v : v;
+  return true;
+}
+
+namespace {
+// One `set <key> <formatted decimal>` line, range-checked.
+int cliDecimalLine(char* out, size_t cap, const char* key, double v, double min, double max) {
+  if (out == nullptr || cap == 0 || key == nullptr) return 0;
+  out[0] = '\0';
+  if (v < min || v > max) return 0;
+  char num[32];
+  formatDecimal(num, sizeof(num), v);
+  const int n = snprintf(out, cap, "set %s %s", key, num);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+}  // namespace
+
+int cliAf(char* out, size_t cap, double af) {
+  return cliDecimalLine(out, cap, "af", af, kAfMin, kAfMax);
+}
+int cliDutycycle(char* out, size_t cap, double percent) {
+  return cliDecimalLine(out, cap, "dutycycle", percent, kDutycycleMin, kDutycycleMax);
+}
+int cliRxDelay(char* out, size_t cap, double seconds) {
+  return cliDecimalLine(out, cap, "rxdelay", seconds, kRxDelayMin, kRxDelayMax);
+}
+int cliTxDelay(char* out, size_t cap, double seconds) {
+  return cliDecimalLine(out, cap, "txdelay", seconds, kTxDelayMin, kTxDelayMax);
+}
+int cliDirectTxDelay(char* out, size_t cap, double seconds) {
+  return cliDecimalLine(out, cap, "direct.txdelay", seconds, kTxDelayMin, kTxDelayMax);
+}
+int cliFloodMax(char* out, size_t cap, unsigned max) {
+  if (out == nullptr || cap == 0 || max > kFloodMaxMax) return 0;
+  const int n = snprintf(out, cap, "set flood.max %u", max);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+int cliLoopDetect(char* out, size_t cap, unsigned mode) {
+  if (out == nullptr || cap == 0 || mode > 3) return 0;
+  const int n = snprintf(out, cap, "%s", kLoopCmd[mode]);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+int cliMultiAcks(char* out, size_t cap, bool on) {
+  if (out == nullptr || cap == 0) return 0;
+  const int n = snprintf(out, cap, "set multi.acks %u", on ? 1u : 0u);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+int cliAdvertInterval(char* out, size_t cap, unsigned minutes) {
+  if (out == nullptr || cap == 0) return 0;
+  if (minutes != 0 && (minutes < kAdvertIntervalMin || minutes > kAdvertIntervalMax)) return 0;
+  const int n = snprintf(out, cap, "set advert.interval %u", minutes);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+int cliFloodAdvertInterval(char* out, size_t cap, unsigned hours) {
+  if (out == nullptr || cap == 0) return 0;
+  if (hours != 0 && (hours < kFloodAdvertMin || hours > kFloodAdvertMax)) return 0;
+  const int n = snprintf(out, cap, "set flood.advert.interval %u", hours);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+int cliPathHash(char* out, size_t cap, unsigned mode) {
+  if (out == nullptr || cap == 0 || mode > kPathHashMax) return 0;
+  const int n = snprintf(out, cap, "set path.hash.mode %u", mode);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+int cliIntThresh(char* out, size_t cap, unsigned value) {
+  if (out == nullptr || cap == 0 || value > kIntThreshMax) return 0;
+  const int n = snprintf(out, cap, "set int.thresh %u", value);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+int cliAgcReset(char* out, size_t cap, unsigned value) {
+  if (out == nullptr || cap == 0 || value > kAgcResetMax) return 0;
+  const int n = snprintf(out, cap, "set agc.reset.interval %u", value);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+int cliCad(char* out, size_t cap, bool on) {
+  if (out == nullptr || cap == 0) return 0;
+  const int n = snprintf(out, cap, "set cad %s", on ? "on" : "off");
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+int cliRxGain(char* out, size_t cap, bool on) {
+  if (out == nullptr || cap == 0) return 0;
+  const int n = snprintf(out, cap, "set radio.rxgain %s", on ? "on" : "off");
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+
+int buildSetLine(int row, const char* typed, char* out, size_t cap) {
+  if (out == nullptr || cap == 0) return 0;
+  out[0] = '\0';
+  if (typed == nullptr) return 0;
+  switch ((SetRow)row) {
+    case SetRow::RxDelay:
+    case SetRow::TxDelay:
+    case SetRow::DirectTxDelay:
+    case SetRow::Af:
+    case SetRow::Dutycycle: {
+      double v = 0;
+      if (!cliParseDecimal(typed, &v)) return 0;
+      switch ((SetRow)row) {
+        case SetRow::RxDelay: return cliRxDelay(out, cap, v);
+        case SetRow::TxDelay: return cliTxDelay(out, cap, v);
+        case SetRow::DirectTxDelay: return cliDirectTxDelay(out, cap, v);
+        case SetRow::Af: return cliAf(out, cap, v);
+        default: return cliDutycycle(out, cap, v);
+      }
+    }
+    case SetRow::FloodMax:
+    case SetRow::AdvertInterval:
+    case SetRow::FloodAdvertInterval:
+    case SetRow::IntThresh:
+    case SetRow::AgcReset: {
+      unsigned long w = 0, f = 0;
+      int           fd = 0;
+      if (!parseUnsigned(typed, &w, &f, &fd) || fd != 0) return 0;
+      switch ((SetRow)row) {
+        case SetRow::FloodMax: return cliFloodMax(out, cap, (unsigned)w);
+        case SetRow::AdvertInterval: return cliAdvertInterval(out, cap, (unsigned)w);
+        case SetRow::FloodAdvertInterval: return cliFloodAdvertInterval(out, cap, (unsigned)w);
+        case SetRow::IntThresh: return cliIntThresh(out, cap, (unsigned)w);
+        default: return cliAgcReset(out, cap, (unsigned)w);
+      }
+    }
+    default: return 0;
+  }
+}
+
+const char* loopDetectText(unsigned mode) { return mode <= 3 ? kLoopText[mode] : ""; }
+
+int loopDetectFromText(const char* text) {
+  if (text == nullptr) return -1;
+  for (int i = 0; i < 4; ++i)
+    if (strcmp(text, kLoopText[i]) == 0) return i;
+  return -1;
+}
+
+int pathHashBytes(unsigned mode) { return mode <= 2 ? (int)mode + 1 : 0; }
+
+int pathHashRowText(char* out, size_t cap, unsigned mode) {
+  if (out == nullptr || cap == 0) return 0;
+  const int bytes = pathHashBytes(mode);
+  if (bytes == 0) return 0;
+  const int n = snprintf(out, cap, "%u (%d byte%s)", mode, bytes, bytes == 1 ? "" : "s");
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+
+int confirmPathHashText(char* out, size_t cap, unsigned mode) {
+  if (out == nullptr || cap == 0) return 0;
+  const int bytes = pathHashBytes(mode);
+  if (bytes == 0) return 0;
+  // The second sentence is the project's own warning (pocket-mesh.md:1265, :1270): <=1.13 repeaters drop
+  // multi-byte paths. The user's example says "before 1.14"; that is the same boundary in MeshCore terms.
+  const int n = snprintf(out, cap,
+                         "Change path hash mode to %d byte%s? Older repeaters (before 1.14) cannot route "
+                         "2- and 3-byte paths.",
+                         bytes, bytes == 1 ? "" : "s");
   return n > 0 && (size_t)n < cap ? n : 0;
 }
 

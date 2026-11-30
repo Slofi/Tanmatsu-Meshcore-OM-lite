@@ -897,7 +897,7 @@ bool onPathReply(const meshcore::View& pkt, int signal_dbm) {
     return true;   // it was ours either way: the route alone is worth keeping
 }
 
-bool settingsReadStart() {
+bool settingsReadStart(bool all) {
     lock();
     if (!s_haveTarget || !s_login.loggedIn()) {
         unlock();
@@ -912,10 +912,11 @@ bool settingsReadStart() {
     // re-read then starts at step 0. Cost: after 'r' the first line can wait up to one deadline (8 s) or one
     // late window (16 s) — the page already says it is waiting.
     s_readStep = 0;
-    s_readStop = rptr::kSetReadCount;
+    s_readStop = all ? rptr::kSetReadCount : rptr::kSetReadLoginCount;
+    const int  lines = s_readStop;
     const bool held = s_cli.used;   // read under the lock; the log line below says whether the re-read waits
     unlock();
-    ESP_LOGI("rptr", "settings: reading the repeater's %d value(s)%s", rptr::kSetReadCount,
+    ESP_LOGI("rptr", "settings: reading %d of the repeater's %d value line(s)%s", lines, rptr::kSetReadCount,
              held ? " (after the line in flight)" : "");
     return true;
 }
@@ -1078,7 +1079,10 @@ bool onCliAnswer(const meshcore::View& pkt) {
         // THE masked line: the command and its echo never print.
         ESP_LOGI("rptr", "cli: password <hidden> -> %s", (pw_line ? pw_ok : pw_reply) ? "ok" : "error");
     } else {
-        ESP_LOGI("rptr", "cli answer: \"%s\"%s", reply.text, bad ? " (not OK)" : "");
+        // S527 rB: a read that returned a value is labelled "(read)", not "(not OK)". The page's own
+        // classification still comes from cliAnswerKind()/bad above; only this log word changes.
+        const char* verdict = bad ? " (not OK)" : (was_read ? " (read)" : "");
+        ESP_LOGI("rptr", "cli answer: \"%s\"%s", reply.text, verdict);
     }
     return true;
 }
@@ -1087,6 +1091,7 @@ const rptr::Settings& settings() { return s_settings; }
 uint32_t settingsSerial() { return s_settingsSerial; }
 const rptr::CliPending& cli() { return s_cli; }
 bool cliBusy() { return s_cli.used; }
+bool settingsReadingAll() { return s_readStop == rptr::kSetReadCount && s_readStep < s_readStop; }
 const char* lastAnswer() { return s_answer; }
 bool lastAnswerBad() { return s_answerBad; }
 uint32_t answerSerial() { return s_answerSerial; }

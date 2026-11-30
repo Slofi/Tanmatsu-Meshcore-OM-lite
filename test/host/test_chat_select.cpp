@@ -405,7 +405,7 @@ void test_info_route_words() {
     CHECK(n >= 4);
     CHECK_STR(rows[2].value, "direct");
     CHECK_STR(rows[n - 2].label, "Signal");
-    CHECK_STR(rows[n - 2].value, "unknown");   // S524: no signal in this test message
+    CHECK_STR(rows[n - 2].value, "no reading");   // S527 rB: 0 is the vendor C6's no reading
     CHECK_STR(rows[n - 1].label, "Repeated");
     CHECK_STR(rows[n - 1].value, "0\xC3\x97");
 }

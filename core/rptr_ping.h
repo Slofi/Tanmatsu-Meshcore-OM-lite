@@ -68,8 +68,8 @@ inline int pingSheetLines(const PingSheet& p, om::ui::RxSheetLine* out, int max)
         int n = 0;
         n = add(n, "Uptime", uptime);
         n = add(n, "Battery", battery);
-        char signal[20] = "unknown";
-        if (p.haveSignal) snprintf(signal, sizeof(signal), "%d dBm", (int)p.signalDbm);
+        char signal[24];
+        om::mc::signalReadingText(signal, sizeof(signal), p.haveSignal ? (int)p.signalDbm : 0);
         n = add(n, "Signal", signal);
         char rtt[20] = "unknown";
         if (p.haveRtt) snprintf(rtt, sizeof(rtt), "%lu ms", (unsigned long)p.rttMs);

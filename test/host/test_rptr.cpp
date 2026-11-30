@@ -793,9 +793,36 @@ void testCliAnswersPerCommand() {
     CHECK_STR(om::rptr::setReadCmd(4), om::rptr::kCliGetRepeat);
     CHECK_STR(om::rptr::setReadCmd(5), om::rptr::kCliPowerSavingRead);
     CHECK_STR(om::rptr::setReadCmd(6), om::rptr::kCliGetTx);
-    CHECK(om::rptr::setReadCmd(7) == nullptr);
+    // S527 rB: the new reads follow the first seven, in list order.
+    CHECK_STR(om::rptr::setReadCmd(7), om::rptr::kCliGetRadio);
+    CHECK_STR(om::rptr::setReadCmd(8), om::rptr::kCliGetRxDelay);
+    CHECK_STR(om::rptr::setReadCmd(9), om::rptr::kCliGetTxDelay);
+    CHECK_STR(om::rptr::setReadCmd(10), om::rptr::kCliGetDirectTxDelay);
+    CHECK_STR(om::rptr::setReadCmd(11), om::rptr::kCliGetAf);
+    CHECK_STR(om::rptr::setReadCmd(12), om::rptr::kCliGetFloodMax);
+    CHECK_STR(om::rptr::setReadCmd(13), om::rptr::kCliGetLoopDetect);
+    CHECK_STR(om::rptr::setReadCmd(14), om::rptr::kCliGetMultiAcks);
+    CHECK_STR(om::rptr::setReadCmd(15), om::rptr::kCliGetAdvertInterval);
+    CHECK_STR(om::rptr::setReadCmd(16), om::rptr::kCliGetFloodAdvertInterval);
+    CHECK_STR(om::rptr::setReadCmd(17), om::rptr::kCliGetPathHash);
+    CHECK_STR(om::rptr::setReadCmd(18), om::rptr::kCliGetIntThresh);
+    CHECK_STR(om::rptr::setReadCmd(19), om::rptr::kCliGetAgcReset);
+    CHECK_STR(om::rptr::setReadCmd(20), om::rptr::kCliGetCad);
+    CHECK_STR(om::rptr::setReadCmd(21), om::rptr::kCliGetRxGain);
+    CHECK_STR(om::rptr::setReadCmd(22), om::rptr::kCliGetDutycycle);
+    CHECK(om::rptr::setReadCmd(23) == nullptr);
+    CHECK_EQ(om::rptr::kSetReadCount, 23);
+    CHECK_EQ(om::rptr::setReadRow(om::rptr::kCliGetRadio), (int)om::rptr::SetRow::RadioFreq);
+    CHECK_EQ(om::rptr::setReadRow(om::rptr::kCliGetDutycycle), (int)om::rptr::SetRow::Dutycycle);
     CHECK_EQ(om::rptr::setReadRow(om::rptr::kCliGetLon), (int)om::rptr::SetRow::Position);
     CHECK_EQ(om::rptr::setReadRow("how are you"), -1);
+    // S527 v109 (Claude): a login reads 2a's seven + `get radio` only; the 2b rows are read on demand (`r`).
+    CHECK_EQ(om::rptr::kSetReadLoginCount, 8);
+    CHECK_STR(om::rptr::setReadCmd(om::rptr::kSetReadLoginCount - 1), om::rptr::kCliGetRadio);
+    CHECK(!om::rptr::setRowReadOnDemand((int)om::rptr::SetRow::Name));
+    CHECK(!om::rptr::setRowReadOnDemand((int)om::rptr::SetRow::RadioFreq));
+    CHECK(om::rptr::setRowReadOnDemand((int)om::rptr::SetRow::RxDelay));
+    CHECK(om::rptr::setRowReadOnDemand((int)om::rptr::SetRow::Dutycycle));
 
     // Nothing read yet: every row says so instead of guessing.
     char v[64];
@@ -1218,6 +1245,148 @@ void testJunk() {
     CHECK(true);   // reaching here without a sanitizer report is the test
 }
 
+// S527 rB: every new row's command words, the range check, the two "never sends" rules and the read ladder.
+void testRptr2bRows() {
+    using om::rptr::SetRow;
+    char line[192];
+
+    // --- the ladder, in order, then one null ------------------------------------------------
+    const char* const want[23] = {
+        om::rptr::kCliGetName, om::rptr::kCliGetOwner, om::rptr::kCliGetLat, om::rptr::kCliGetLon,
+        om::rptr::kCliGetRepeat, om::rptr::kCliPowerSavingRead, om::rptr::kCliGetTx, om::rptr::kCliGetRadio,
+        om::rptr::kCliGetRxDelay, om::rptr::kCliGetTxDelay, om::rptr::kCliGetDirectTxDelay, om::rptr::kCliGetAf,
+        om::rptr::kCliGetFloodMax, om::rptr::kCliGetLoopDetect, om::rptr::kCliGetMultiAcks,
+        om::rptr::kCliGetAdvertInterval, om::rptr::kCliGetFloodAdvertInterval, om::rptr::kCliGetPathHash,
+        om::rptr::kCliGetIntThresh, om::rptr::kCliGetAgcReset, om::rptr::kCliGetCad, om::rptr::kCliGetRxGain,
+        om::rptr::kCliGetDutycycle};
+    for (int i = 0; i < 23; ++i) CHECK_STR(om::rptr::setReadCmd(i), want[i]);
+    CHECK(om::rptr::setReadCmd(23) == nullptr);
+
+    // --- every new get word ----------------------------------------------------------------
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::RadioFreq), "get radio");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::RxDelay), "get rxdelay");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::TxDelay), "get txdelay");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::DirectTxDelay), "get direct.txdelay");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::Af), "get af");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::FloodMax), "get flood.max");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::LoopDetect), "get loop.detect");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::MultiAcks), "get multi.acks");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::AdvertInterval), "get advert.interval");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::FloodAdvertInterval), "get flood.advert.interval");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::PathHash), "get path.hash.mode");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::IntThresh), "get int.thresh");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::AgcReset), "get agc.reset.interval");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::Cad), "get cad");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::RxGain), "get radio.rxgain");
+    CHECK_STR(om::rptr::setRowReadCmd((int)SetRow::Dutycycle), "get dutycycle");
+
+    // --- every new set word, built exactly -------------------------------------------------
+    CHECK_STR((om::rptr::cliRxDelay(line, sizeof(line), 1.5), line), "set rxdelay 1.5");
+    CHECK_STR((om::rptr::cliTxDelay(line, sizeof(line), 2), line), "set txdelay 2");
+    CHECK_STR((om::rptr::cliDirectTxDelay(line, sizeof(line), 0), line), "set direct.txdelay 0");
+    CHECK_STR((om::rptr::cliAf(line, sizeof(line), 9), line), "set af 9");
+    CHECK_STR((om::rptr::cliFloodMax(line, sizeof(line), 64), line), "set flood.max 64");
+    CHECK_STR((om::rptr::cliLoopDetect(line, sizeof(line), 3), line), "set loop.detect strict");
+    CHECK_STR((om::rptr::cliMultiAcks(line, sizeof(line), true), line), "set multi.acks 1");
+    CHECK_STR((om::rptr::cliAdvertInterval(line, sizeof(line), 60), line), "set advert.interval 60");
+    CHECK_STR((om::rptr::cliFloodAdvertInterval(line, sizeof(line), 3), line),
+              "set flood.advert.interval 3");
+    CHECK_STR((om::rptr::cliPathHash(line, sizeof(line), 2), line), "set path.hash.mode 2");
+    CHECK_STR((om::rptr::cliIntThresh(line, sizeof(line), 255), line), "set int.thresh 255");
+    CHECK_STR((om::rptr::cliAgcReset(line, sizeof(line), 1020), line), "set agc.reset.interval 1020");
+    CHECK_STR((om::rptr::cliCad(line, sizeof(line), true), line), "set cad on");
+    CHECK_STR((om::rptr::cliRxGain(line, sizeof(line), false), line), "set radio.rxgain off");
+    CHECK_STR((om::rptr::cliDutycycle(line, sizeof(line), 100), line), "set dutycycle 100");
+
+    // --- ranges: below-min and above-max refused, both ends accepted, on FOUR rows ---------
+    CHECK_EQ(om::rptr::cliRxDelay(line, sizeof(line), -0.1), 0);
+    CHECK_EQ(om::rptr::cliRxDelay(line, sizeof(line), 20.1), 0);
+    CHECK(om::rptr::cliRxDelay(line, sizeof(line), 0) > 0);
+    CHECK(om::rptr::cliRxDelay(line, sizeof(line), 20) > 0);
+    CHECK_EQ(om::rptr::cliFloodMax(line, sizeof(line), 65), 0);
+    CHECK(om::rptr::cliFloodMax(line, sizeof(line), 0) > 0);
+    CHECK(om::rptr::cliFloodMax(line, sizeof(line), 64) > 0);
+    CHECK_EQ(om::rptr::cliAdvertInterval(line, sizeof(line), 59), 0);
+    CHECK_EQ(om::rptr::cliAdvertInterval(line, sizeof(line), 241), 0);
+    CHECK(om::rptr::cliAdvertInterval(line, sizeof(line), 0) > 0);
+    CHECK(om::rptr::cliAdvertInterval(line, sizeof(line), 60) > 0);
+    CHECK(om::rptr::cliAdvertInterval(line, sizeof(line), 240) > 0);
+    CHECK_EQ(om::rptr::cliFloodAdvertInterval(line, sizeof(line), 2), 0);
+    CHECK_EQ(om::rptr::cliFloodAdvertInterval(line, sizeof(line), 169), 0);
+    CHECK(om::rptr::cliFloodAdvertInterval(line, sizeof(line), 3) > 0);
+    CHECK(om::rptr::cliFloodAdvertInterval(line, sizeof(line), 168) > 0);
+    CHECK_EQ(om::rptr::cliDutycycle(line, sizeof(line), 0.9), 0);
+    CHECK_EQ(om::rptr::cliDutycycle(line, sizeof(line), 100.1), 0);
+    CHECK(om::rptr::cliDutycycle(line, sizeof(line), 1) > 0);
+    CHECK(om::rptr::cliDutycycle(line, sizeof(line), 100) > 0);
+    // The typed draft goes through the same gate: "21" for rxdelay is refused, "20" is sent.
+    CHECK_EQ(om::rptr::buildSetLine((int)SetRow::RxDelay, "21", line, sizeof(line)), 0);
+    CHECK(om::rptr::buildSetLine((int)SetRow::RxDelay, "1.5", line, sizeof(line)) > 0);
+    CHECK_STR(line, "set rxdelay 1.5");
+
+    // --- path.hash.mode: a CONFIRM, never a bare send -------------------------------------
+    CHECK(om::rptr::setRowIsConfirm((int)SetRow::PathHash));
+    CHECK(om::rptr::setRowActionCmd((int)SetRow::PathHash) == nullptr);
+    CHECK(!om::rptr::setRowIsAction((int)SetRow::PathHash));
+    CHECK(om::rptr::confirmPathHashText(line, sizeof(line), 0) > 0);
+    CHECK_STR(line, "Change path hash mode to 1 byte? Older repeaters (before 1.14) cannot route 2- and 3-byte paths.");
+    CHECK(om::rptr::confirmPathHashText(line, sizeof(line), 2) > 0);
+    CHECK_STR(line, "Change path hash mode to 3 bytes? Older repeaters (before 1.14) cannot route 2- and 3-byte paths.");
+
+    // --- a RADIO row never sends -----------------------------------------------------------
+    CHECK(om::rptr::setRowIsReadOnly((int)SetRow::RadioFreq));
+    CHECK(om::rptr::setRowIsReadOnly((int)SetRow::RadioCr));
+    CHECK(!om::rptr::setRowIsText((int)SetRow::RadioFreq));   // Enter cannot open an edit
+    CHECK(om::rptr::setRowActionCmd((int)SetRow::RadioFreq) == nullptr);
+    CHECK(om::rptr::setRowRangeText((int)SetRow::RadioFreq) == nullptr);
+
+    // --- reads -> values -> the glass ------------------------------------------------------
+    om::rptr::Settings st;
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetRadio, "> 869.618,62.5,8,8"));
+    CHECK(st.radioOk);
+    CHECK_STR(st.radioFreq, "869.618");
+    CHECK_STR(st.radioBw, "62.5");
+    CHECK_EQ(st.radioSf, 8);
+    CHECK_EQ(st.radioCr, 8);
+    CHECK(om::rptr::settingsRowValue(st, (int)SetRow::RadioSf, line, sizeof(line)));
+    CHECK_STR(line, "SF 8");
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetRxDelay, "> 1.5"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetTxDelay, "> 2"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetDirectTxDelay, "> 0"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetAf, "> 9"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetFloodMax, "> 64"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetLoopDetect, "> strict"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetMultiAcks, "> 1"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetAdvertInterval, "> 60"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetFloodAdvertInterval, "> 3"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetPathHash, "> 2"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetIntThresh, "> 255"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetAgcReset, "> 1020"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetCad, "> on"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetRxGain, "> off"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliGetDutycycle, "> 12.5%"));
+    CHECK(om::rptr::settingsRowValue(st, (int)SetRow::RxDelay, line, sizeof(line)));
+    CHECK_STR(line, "1.5");
+    CHECK(om::rptr::settingsRowValue(st, (int)SetRow::LoopDetect, line, sizeof(line)));
+    CHECK_STR(line, "strict");
+    CHECK(om::rptr::settingsRowValue(st, (int)SetRow::MultiAcks, line, sizeof(line)));
+    CHECK_STR(line, "on");
+    CHECK(om::rptr::settingsRowValue(st, (int)SetRow::AdvertInterval, line, sizeof(line)));
+    CHECK_STR(line, "60 min");
+    CHECK(om::rptr::settingsRowValue(st, (int)SetRow::FloodAdvertInterval, line, sizeof(line)));
+    CHECK_STR(line, "3 h");
+    CHECK(om::rptr::settingsRowValue(st, (int)SetRow::PathHash, line, sizeof(line)));
+    CHECK_STR(line, "2 (3 bytes)");
+    CHECK(om::rptr::settingsRowValue(st, (int)SetRow::Dutycycle, line, sizeof(line)));
+    CHECK_STR(line, "12.5");
+    // A wrong answer never becomes a value.
+    CHECK(!om::rptr::settingsApplyRead(&st, om::rptr::kCliGetRadio, "> 1,2,3,4"));
+    CHECK(!om::rptr::settingsApplyRead(&st, om::rptr::kCliGetAdvertInterval, "> 59"));
+    CHECK(!om::rptr::settingsApplyRead(&st, om::rptr::kCliGetPathHash, "> 3"));
+    CHECK_STR(om::rptr::setRowLabel((int)SetRow::Dutycycle), "Duty cycle");
+    CHECK_STR(om::rptr::setRowLabel((int)SetRow::Count), "");
+}
+
 }  // namespace
 
 int main() {
@@ -1256,6 +1425,7 @@ int main() {
     testCliLines();
     testCliTypedPosition();
     testConfirmWords();
+    testRptr2bRows();
     testCliPending();
     testLateAnswerWindow();
     testJunk();
