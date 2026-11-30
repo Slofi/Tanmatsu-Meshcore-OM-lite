@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"   // taskENTER_CRITICAL: the radio task publishes, the main task draws
 
 #include "launcher_page.h"   // textBaseline / drawText* — the one place the baseline math lives
+#include "nodes_page.h"      // S527 v108: drawTextClipped, so a long pop-up head or notice never runs past its plate
 #include "chat_layout.h"     // S516: the UTF-8-safe wrapper the pop-up reuses (host-tested)
 #include "fkey_icons.h"      // S516: the stock launcher's F-key shapes, 16x16
 #include "chat_mentions.h"   // S516/EST-481: the pop-up shows the DRAWN "@Name" (brackets hidden)
@@ -113,10 +114,13 @@ void drawMessagePopup(Screen& s, const MsgPopupView& v) {
 
     static char lines[3][96];
     const Font* bf = fontFor(Face::Body);
-    const int   pw = 560;
-    int         n  = wrapPopupLines(bf, v.text, pw - 48, lines);
+    // S527 v108 (Filip: "make the MSG and 'new node', etc pop-ups smaller, now they take up a lot of the screen"):
+    // 560 -> 400 px wide, the head in the Row face (17 px) instead of Title (22), body lines 22 -> 18 px, tighter
+    // padding. A one-line message is now 400x58 (was 560x84), about half the area.
+    const int   pw = 400;
+    int         n  = wrapPopupLines(bf, v.text, pw - 28, lines);
 
-    const int ph = 20 + 26 + n * 22 + (v.extra > 0 ? 22 : 0) + 16;
+    const int ph = 8 + 22 + n * 18 + (v.extra > 0 ? 18 : 0) + 8;
     // S526 (Filip: "should be displayed in a upper left corner, not at the center, as it blocks the map view
     // and I cant see the traces"): top-left, just under the status bar. Size unchanged.
     (void)W;
@@ -126,16 +130,16 @@ void drawMessagePopup(Screen& s, const MsgPopupView& v) {
 
     drawRoundedRect(s, px, py, pw, ph, 8, kPanel2);
     s.frame(px, py, pw, ph, 2, kAcc);
-    drawText(s, Face::Title, px + 24, textBaseline(s, Face::Title, py + 10, 26), v.head, kAccInk);
-    int ly = py + 40;
+    drawTextClipped(s, Face::Row, px + 14, textBaseline(s, Face::Row, py + 8, 22), pw - 28, v.head, kAccInk);
+    int ly = py + 30;
     for (int i = 0; i < n; ++i) {
-        drawText(s, Face::Body, px + 24, textBaseline(s, Face::Body, ly, 22), lines[i], kInk);
-        ly += 22;
+        drawText(s, Face::Body, px + 14, textBaseline(s, Face::Body, ly, 18), lines[i], kInk);
+        ly += 18;
     }
     if (v.extra > 0) {
         char more[40];
         snprintf(more, sizeof(more), "+%u more", (unsigned)v.extra);
-        drawText(s, Face::Body, px + 24, textBaseline(s, Face::Body, ly, 22), more, kDim);
+        drawText(s, Face::Body, px + 14, textBaseline(s, Face::Body, ly, 18), more, kDim);
     }
 }
 
@@ -688,19 +692,21 @@ void drawHintBar(Screen& s, tm::Page active, const HintItem* hints, int hint_cou
         // S514 (Claude, Filip: "those pop-ups are too small, make them bigger and centered"): a panel in the middle
         // of the screen in the Title face, gold outline, sized to the text (at least 360 px, never wider than the
         // screen). It is drawn last, over the page, and goes with the next repaint after its 3 s.
-        const Font* f  = fontFor(Face::Title);
-        const int   tw = (f != nullptr && f->ready()) ? f->textWidth(notice) : 300;
-        const int   ph = 72;
-        int         pw = tw + 64;
-        if (pw < 360) pw = 360;
+        // S527 v108 (Filip: smaller pop-ups): Row face (17 px) instead of Title (22), 72 -> 36 px tall, sized to the
+        // text with 16 px each side (no 360 px minimum any more).
+        const Font* f  = fontFor(Face::Row);
+        const int   tw = (f != nullptr && f->ready()) ? f->textWidth(notice) : 240;
+        const int   ph = 36;
+        int         pw = tw + 32;
+        if (pw < 120) pw = 120;
         if (pw > W - 2 * kTmPad) pw = W - 2 * kTmPad;
         // S526 (Filip): top-left like the message pop-up, so the map centre (and its traces) stays clear.
         const int px = kPopupCornerX;
         const int py = kPopupCornerY;
         drawRoundedRect(s, px, py, pw, ph, 8, kPanel2);
         s.frame(px, py, pw, ph, 2, kAcc);
-        const int tx = (tw + 64 <= pw) ? px + (pw - tw) / 2 : px + 32;
-        drawText(s, Face::Title, tx, textBaseline(s, Face::Title, py, ph), notice, kAccInk);
+        const int tx = (tw + 32 <= pw) ? px + (pw - tw) / 2 : px + 16;
+        drawTextClipped(s, Face::Row, tx, textBaseline(s, Face::Row, py, ph), pw - 32, notice, kAccInk);
     }
 
     // S516/EST-478: the volume plate is chrome, so every page shows it. It sits just above the hint bar and

@@ -146,11 +146,53 @@ void testMenuRows() {
 
 }  // namespace
 
+// 5. S527 v108 (Claude): the two extra "heard this boot" sources mark ONLY a unique match.
+void testHeardByNameAndHash() {
+    om::mc::ContactStore s;
+    s.count = 4;
+    s.c[0] = make(0x11, 0, true);  snprintf(s.c[0].name, sizeof(s.c[0].name), "ERA-3");
+    s.c[1] = make(0x22, 0, true);  snprintf(s.c[1].name, sizeof(s.c[1].name), "Twin");
+    s.c[2] = make(0x33, 0, true);  snprintf(s.c[2].name, sizeof(s.c[2].name), "Twin");
+    s.c[3] = make(0x44, 0, true);  snprintf(s.c[3].name, sizeof(s.c[3].name), "RPT");
+    // Channel sender by name: one exact match is marked; a shared name marks neither; an unknown name nothing.
+    CHECK(om::mc::contactsNoteBootHeardByName(s, "ERA-3", 7000));
+    CHECK_EQ(s.c[0].boot_heard_ms, 7000);
+    CHECK(!om::mc::contactsNoteBootHeardByName(s, "Twin", 7000));
+    CHECK_EQ(s.c[1].boot_heard_ms, 0);
+    CHECK_EQ(s.c[2].boot_heard_ms, 0);
+    CHECK(!om::mc::contactsNoteBootHeardByName(s, "ERA", 7000));   // a prefix is not the name
+    CHECK(!om::mc::contactsNoteBootHeardByName(s, "", 7000));
+
+    // Path hop by hash: repeaters (type 2) only, unique only.
+    s.c[3].type = 2;                       // RPT, key 0x44..
+    s.c[1].type = 2; s.c[1].pub[1] = 0xAA; // Twin #1, key 0x22 AA
+    s.c[2].type = 2; s.c[2].pub[0] = 0x22; s.c[2].pub[1] = 0xBB;   // key 0x22 BB: shares the first byte
+    const uint8_t h44[1] = {0x44};
+    CHECK(om::mc::contactsNoteBootHeardRepeaterHash(s, h44, 1, 8000));
+    CHECK_EQ(s.c[3].boot_heard_ms, 8000);
+    const uint8_t h22[1] = {0x22};
+    CHECK(!om::mc::contactsNoteBootHeardRepeaterHash(s, h22, 1, 8000));   // two repeaters start 0x22
+    CHECK_EQ(s.c[1].boot_heard_ms, 0);
+    CHECK_EQ(s.c[2].boot_heard_ms, 0);
+    const uint8_t h22bb[2] = {0x22, 0xBB};
+    CHECK(om::mc::contactsNoteBootHeardRepeaterHash(s, h22bb, 2, 8100));  // two bytes tell them apart
+    CHECK_EQ(s.c[2].boot_heard_ms, 8100);
+    CHECK_EQ(s.c[1].boot_heard_ms, 0);
+    const uint8_t h11[1] = {0x11};
+    CHECK(!om::mc::contactsNoteBootHeardRepeaterHash(s, h11, 1, 8000));   // ERA-3 is a client, never a hop
+    CHECK_EQ(s.c[0].boot_heard_ms, 7000);
+    // A just-heard node at millis 0 must not look unheard.
+    s.c[3].boot_heard_ms = 0;
+    CHECK(om::mc::contactsNoteBootHeardRepeaterHash(s, h44, 1, 0));
+    CHECK_EQ(s.c[3].boot_heard_ms, 1);
+}
+
 int main() {
     testOrder();
     testSelectionFollowsKey();
     testAgeText();
     testMenuRows();
+    testHeardByNameAndHash();
     if (g_failures == 0) {
         printf("test_map_panel: %d checks, 0 failures\n", g_checks);
         return 0;

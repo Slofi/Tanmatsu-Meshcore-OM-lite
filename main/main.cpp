@@ -1942,7 +1942,7 @@ extern "C" void app_main(void) {
     int      map_nodes_scroll = 0;
     bool     map_nodes_sel_valid = false;
     uint8_t  map_nodes_sel_pub[32] = {0};
-    bool     map_traces       = false;
+    bool     map_traces       = true;    // S527 v108 (Filip): traces ON at every start; T still toggles
     bool     map_show_all     = false;
     // S526 rB: PICK MODE. A fixed crosshair at the centre; arrows pan, +/- zoom, Enter saves, Esc cancels.
     // `map_pick_return_settings` remembers door (a) (Settings > MAP > My position): after Enter/Esc the app

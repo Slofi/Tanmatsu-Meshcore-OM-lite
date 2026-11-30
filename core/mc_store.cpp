@@ -232,6 +232,35 @@ bool contactsNoteBootHeard(ContactStore& s, const uint8_t pub[32], uint32_t now_
     return true;
 }
 
+bool contactsNoteBootHeardByName(ContactStore& s, const char* name, uint32_t now_ms) {
+    if (s.c == nullptr || name == nullptr || name[0] == '\0') return false;
+    const size_t live  = s.count < s.cap ? s.count : s.cap;
+    int          found = -1;
+    for (size_t i = 0; i < live; i++) {
+        if (strncmp(s.c[i].name, name, sizeof(s.c[i].name)) != 0) continue;
+        if (found >= 0) return false;   // two rows with this name: not unique, mark neither
+        found = (int)i;
+    }
+    if (found < 0) return false;
+    s.c[found].boot_heard_ms = now_ms == 0 ? 1u : now_ms;
+    return true;
+}
+
+bool contactsNoteBootHeardRepeaterHash(ContactStore& s, const uint8_t* hash, uint8_t hash_size, uint32_t now_ms) {
+    if (s.c == nullptr || hash == nullptr || hash_size < 1 || hash_size > 3) return false;
+    const size_t live  = s.count < s.cap ? s.count : s.cap;
+    int          found = -1;
+    for (size_t i = 0; i < live; i++) {
+        if (s.c[i].type != 2) continue;   // repeaters only: a client never appears in a path
+        if (memcmp(s.c[i].pub, hash, hash_size) != 0) continue;
+        if (found >= 0) return false;     // ambiguous hash: mark neither
+        found = (int)i;
+    }
+    if (found < 0) return false;
+    s.c[found].boot_heard_ms = now_ms == 0 ? 1u : now_ms;
+    return true;
+}
+
 size_t contactsBootHeardCount(const ContactStore& s) {
     if (s.c == nullptr) return 0;
     const size_t live = s.count < s.cap ? s.count : s.cap;

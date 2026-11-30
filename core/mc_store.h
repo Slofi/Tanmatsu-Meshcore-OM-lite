@@ -170,6 +170,15 @@ size_t contactsBootHeardOrder(const ContactStore& s, int* out, size_t max_out);
 // The same rule's count, without sorting: the title line shows "NODES N" on BOTH tabs.
 size_t contactsBootHeardCount(const ContactStore& s);
 
+// S527 v108 (Claude, Filip: "it shows no nodes, although I have sent a MSG from L2 and ERA-3 responded"): two more
+// "heard this boot" sources, both only when the match is UNIQUE, so the list never shows a guess.
+//   * a channel text names its sender by NAME only (no key): the row whose name equals it exactly, if exactly one;
+//   * a hop in a received packet's path is the first `hash_size` bytes of a repeater's key: the type-2 (repeater)
+//     row whose key starts with those bytes, if exactly one. Two repeaters sharing the bytes: neither is marked.
+// Both return true when a row was marked.
+bool contactsNoteBootHeardByName(ContactStore& s, const char* name, uint32_t now_ms);
+bool contactsNoteBootHeardRepeaterHash(ContactStore& s, const uint8_t* hash, uint8_t hash_size, uint32_t now_ms);
+
 // ---- S513/EST-441: a contact is born ONLY from a verified advert --------------------------------------------------
 // A DM log's name is `dm-<pubkey[0..3] 8 hex>.log`, so a thread restored from the card knows four bytes of its
 // peer and nothing else. v41 turned those four bytes into a contact, and that invented row was then used for the

@@ -1675,6 +1675,20 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
     {
         StoreLock l;
         pushRxRow(v, snr_db, signal_dbm);
+        // S527 v108 (Claude): every hop in the path is a repeater that TRANSMITTED this frame. Mark it heard this
+        // boot when its hash names exactly one repeater (core/mc_store.h). Done before the duplicate drop on
+        // purpose: a second copy of a flood, or our own frame heard back, came through real repeaters too.
+        // FLOOD only: a direct packet's path is the route still AHEAD (each forwarder removes itself, upstream
+        // Mesh.cpp:334 removeSelfFromPath), so those repeaters have not transmitted it.
+        const bool flood = v.route() == meshcore::kRouteFlood || v.route() == meshcore::kRouteTransportFlood;
+        if (flood && v.path != nullptr && v.hash_size >= 1 && v.hash_size <= 3) {
+            const uint32_t now = monotonicMs();
+            for (uint8_t h = 0; h < v.hash_count; ++h) {
+                const size_t off = (size_t)h * v.hash_size;
+                if (off + v.hash_size > v.path_bytes) break;
+                contactsNoteBootHeardRepeaterHash(g_contacts, v.path + off, v.hash_size, now);
+            }
+        }
     }
     // S513/EST-441: ONE check for every type, before any of them is acted on. A frame whose payload we have
     // already seen is either our OWN transmission heard back (registered by markOwnFrame before it went out) or a
@@ -2142,6 +2156,12 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
         snprintf(m.text, sizeof(m.text), "%.*s", (int)(sizeof(m.text) - 1), text);
         const uint32_t seq = pushAndLog((size_t)idx, m);
         (void)seq;
+    }
+    // S527 v108 (Claude): a channel text names its sender by NAME only. Heard this boot when that name is exactly
+    // one contact (core/mc_store.h); two contacts with the same name: neither.
+    {
+        StoreLock l;
+        contactsNoteBootHeardByName(g_contacts, sender, monotonicMs());
     }
     // S514/EST-450: a live channel text from someone else. Our own echo and a duplicate flood copy
     // were dropped by the seen ring before this point, so they can never reach the speaker.
