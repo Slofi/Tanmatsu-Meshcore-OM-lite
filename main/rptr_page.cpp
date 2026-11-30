@@ -258,7 +258,9 @@ void drawRegionPicker(Screen& s, const RptrView& v, int x, int rw, int top) {
     const int box_x = x - 10;
     const int box_y = top + 10;
     const int box_w = rw + 10;
-    const int box_h = 38 + total * row_h + 8;
+    // Claude S528 review: the hint's baseline sits 10 px above the box bottom, so with +8 its top (~14 px font)
+    // ran ~6 px into the last row. +22 puts the hint's top below the last row (rows end at 30 + total*30).
+    const int box_h = 38 + total * row_h + 22;
     s.fillRect(box_x, box_y, box_w, box_h, kFieldBg);
     s.frame(box_x, box_y, box_w, box_h, 2, kAcc);
     drawText(s, Face::Title, box_x + 12, box_y + 24, "Default region", kInk);
