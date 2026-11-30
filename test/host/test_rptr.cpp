@@ -220,6 +220,31 @@ void testStatusReply() {
 // That packet must be taken by the ping slot even when the session would also accept it. A packet sealed for
 // the SESSION's target (a different source byte) is not a ping packet and goes to the session. A LOGIN answer
 // sealed for the ping target is not a status answer, so it must still reach the session.
+// S528 (Filip: "just leave it empty when no data"): an answered ping with no signal reading has NO Signal row;
+// with a reading, the row is there and says "<n> dBm".
+void testPingSheetSignalRow() {
+    om::rptr::PingSheet p;
+    p.answered  = true;
+    p.uptimeSec = 3600;
+    p.battMv    = 4100;
+    p.haveRtt   = true;
+    p.rttMs     = 900;
+    om::ui::RxSheetLine out[om::ui::kRxSheetMaxRows];
+    p.haveSignal = true;
+    p.signalDbm  = 0;   // the vendor C6's unreadable RSSI
+    int n = om::rptr::pingSheetLines(p, out, om::ui::kRxSheetMaxRows);
+    bool has_signal = false;
+    for (int i = 0; i < n; ++i) has_signal = has_signal || strcmp(out[i].label, "Signal") == 0;
+    CHECK(!has_signal);
+    p.signalDbm = -71;
+    const int n2 = om::rptr::pingSheetLines(p, out, om::ui::kRxSheetMaxRows);
+    CHECK(n2 == n + 1);
+    has_signal = false;
+    for (int i = 0; i < n2; ++i)
+        if (strcmp(out[i].label, "Signal") == 0) has_signal = strcmp(out[i].value, "-71 dBm") == 0;
+    CHECK(has_signal);
+}
+
 void testPingReplyRouting() {
     using om::rptr::PingReplyOwner;
     using om::rptr::routePingReply;
@@ -1410,6 +1435,7 @@ int main() {
     testLoginReply();
     testStatusReply();
     testPingReplyRouting();
+    testPingSheetSignalRow();
     testFoundList();
     testFoundListOrder();
     testFoundListPriority();

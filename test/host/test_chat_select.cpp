@@ -404,8 +404,9 @@ void test_info_route_words() {
     n           = om::ui::chatInfoRows(in, s, rows, om::ui::kMaxInfoRows);
     CHECK(n >= 4);
     CHECK_STR(rows[2].value, "direct");
-    CHECK_STR(rows[n - 2].label, "Signal");
-    CHECK_STR(rows[n - 2].value, "no reading");   // S527 rB: 0 is the vendor C6's no reading
+    // S528 (Filip: "just empty"): a 0 signal is no reading, so the sheet has NO Signal row at all.
+    for (int i = 0; i < n; ++i) CHECK(strcmp(rows[i].label, "Signal") != 0);
+    CHECK_STR(rows[n - 2].label, "Bytes");
     CHECK_STR(rows[n - 1].label, "Repeated");
     CHECK_STR(rows[n - 1].value, "0\xC3\x97");
 }

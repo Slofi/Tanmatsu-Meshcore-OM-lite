@@ -279,6 +279,15 @@ void testDetails() {
     d.placed = 4;
     CHECK_EQ(om::ui::rxDetailSheetLines(d, out, om::ui::kRxSheetMaxRows), 8);
     CHECK_EQ(strcmp(out[3].value, "4 hops"), 0);
+    // S528 (Filip: "just leave it empty"): a 0 signal is no reading, so the sheet has no Signal row at all.
+    d.signal_dbm = 0;
+    {
+        const int n0 = om::ui::rxDetailSheetLines(d, out, om::ui::kRxSheetMaxRows);
+        CHECK_EQ(n0, 7);
+        for (int i = 0; i < n0; ++i) CHECK(strcmp(out[i].label, "Signal") != 0);
+        CHECK_EQ(strcmp(out[5].label, "Copies heard"), 0);
+    }
+    d.signal_dbm = -98;
 
     // S526 v100: the HEARD row's marks (Filip: capital H, "DIR" for 0 hops, clear copies).
     char b[16];

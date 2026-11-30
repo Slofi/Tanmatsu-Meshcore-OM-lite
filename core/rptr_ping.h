@@ -70,7 +70,7 @@ inline int pingSheetLines(const PingSheet& p, om::ui::RxSheetLine* out, int max)
         n = add(n, "Battery", battery);
         char signal[24];
         om::mc::signalReadingText(signal, sizeof(signal), p.haveSignal ? (int)p.signalDbm : 0);
-        n = add(n, "Signal", signal);
+        if (signal[0] != '\0') n = add(n, "Signal", signal);   // S528: no reading = no row
         char rtt[20] = "unknown";
         if (p.haveRtt) snprintf(rtt, sizeof(rtt), "%lu ms", (unsigned long)p.rttMs);
         n = add(n, "RTT", rtt);

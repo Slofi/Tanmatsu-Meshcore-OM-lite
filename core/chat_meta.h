@@ -35,7 +35,8 @@ int signalDbmFromRaw(uint8_t rssi_raw, int8_t snr_raw, uint8_t signal_raw);
 void signalText(char* out, size_t cap, int signal_dbm);
 
 // S527 rB (to-do 7): the vendor C6 firmware writes a negative RSSI into a uint8, so every packet reads 0 dBm.
-// This is the ONE label every DISPLAY site uses: exactly 0 is "no reading"; any other value is "<n> dBm".
+// This is the ONE label every DISPLAY site uses: any non-zero value is "<n> dBm"; exactly 0 is an EMPTY string
+// (S528, Filip: "just empty"), and each site drops its row, label or separator when the text is empty.
 void signalReadingText(char* out, size_t cap, int signal_dbm);
 
 // S525: a Contact's stored `snr_x10` is the OLD misread (see docs/DEVICE.md § 5b): it was written as

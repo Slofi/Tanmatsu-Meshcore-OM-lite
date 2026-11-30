@@ -72,11 +72,14 @@ void drawFoundRows(Screen& s, const RptrView& v, int x0, int x1, int top) {
         else
             hexPrefix(name, sizeof(name), f.prefix);
         char meta[64];
-        // S525/S527 rB: OUR reading of the answer, through the ONE label; 0 is "no reading".
+        // S525: OUR reading of the answer, through the ONE label. S528: an empty reading drops its segment.
         char signal[24];
         mc::signalReadingText(signal, sizeof(signal), f.hasSignal ? (int)f.signalDbm : 0);
-        snprintf(meta, sizeof(meta), "%s · %s · %u B key", f.hops == 0 ? "direct" : "path", signal,
-                 (unsigned)f.keyLen);
+        if (signal[0] != '\0')
+            snprintf(meta, sizeof(meta), "%s · %s · %u B key", f.hops == 0 ? "direct" : "path", signal,
+                     (unsigned)f.keyLen);
+        else
+            snprintf(meta, sizeof(meta), "%s · %u B key", f.hops == 0 ? "direct" : "path", (unsigned)f.keyLen);
         drawTextClipped(s, Face::Row, x0 + 24, y0 + 22, row_right - x0 - 32, name,
                         focused ? kAccInk : kInk);
         drawTextClipped(s, Face::Meta, x0 + 24, y0 + 42, row_right - x0 - 32, meta, kDimmer);
@@ -128,7 +131,9 @@ void drawListDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
         char snrIn[24] = "n/a", sigOut[24];
         if (f.hasSnrIn) rptr::snrText(snrIn, sizeof(snrIn), f.snrIn4);
         mc::signalReadingText(sigOut, sizeof(sigOut), f.hasSignal ? (int)f.signalDbm : 0);
-        snprintf(line, sizeof(line), "SIGNAL  out %s · in %s", sigOut, snrIn);
+        // S528: an empty "out" (no reading) is left out, the repeater's own "in" stays.
+        if (sigOut[0] != '\0') snprintf(line, sizeof(line), "SIGNAL  out %s · in %s", sigOut, snrIn);
+        else snprintf(line, sizeof(line), "SIGNAL  in %s", snrIn);
         drawText(s, Face::Kv, x, y, line, kDim);
         y += 20;
         snprintf(line, sizeof(line), "Hops    %u · %s", (unsigned)f.hops,
@@ -258,7 +263,7 @@ void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
             snprintf(batt2, sizeof(batt2), "%s", batt);
         rptr::snrText(snr, sizeof(snr), st.lastSnr4);
         snprintf(noise, sizeof(noise), "%d dBm", (int)st.noiseFloor);   // the receiver's floor, not a packet
-        mc::signalReadingText(rssi, sizeof(rssi), (int)st.lastRssi);     // S527 rB: 0 = "no reading"
+        mc::signalReadingText(rssi, sizeof(rssi), (int)st.lastRssi);     // S528: 0 = an empty cell
         struct Cell {
             const char* label;
             const char* value;

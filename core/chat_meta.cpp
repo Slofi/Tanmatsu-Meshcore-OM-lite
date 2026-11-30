@@ -41,10 +41,8 @@ void signalText(char* out, size_t cap, int signal_dbm) {
 
 void signalReadingText(char* out, size_t cap, int signal_dbm) {
     if (out == nullptr || cap == 0) return;
-    if (signal_dbm == 0) {
-        snprintf(out, cap, "no reading");
-        return;
-    }
+    // S528 (Filip: "just leave it empty when no data, no dBm, just empty"): 0 is the C6's unreadable RSSI.
+    if (signal_dbm == 0) { out[0] = '\0'; return; }
     snprintf(out, cap, "%d dBm", signal_dbm);
 }
 
@@ -111,10 +109,9 @@ void chatMetaText(const MsgMeta& m, char* out, size_t cap) {
                 }
             }
         }
-        // S524/S527 rB: the signal replaces the frame size. A live line whose hops are known always names
-        // its reading; the vendor's 0 says "no reading", never "0 dBm". A record from before this build
-        // (hops_known false, no live signal) stays empty rather than inventing a reading.
-        if (m.signal_dbm != 0 || m.hops_known) {
+        // S524: the signal replaces the frame size. S528: a 0 (the vendor C6's unreadable RSSI, or a record
+        // from before this build) adds nothing at all: no "0 dBm", no words, no separator.
+        if (m.signal_dbm != 0) {
             appendSep(out, cap, &n);
             char s[24];
             signalReadingText(s, sizeof(s), (int)m.signal_dbm);

@@ -241,7 +241,7 @@ void drawNodes(Screen& s, const NodesView& v) {
         char age[8], snr[32], snr_raw[24];
         mc::formatAge(v.now, c.heard_at, age, sizeof(age));
         const int signal = c.signal_dbm != 0 ? (int)c.signal_dbm : mc::signalDbmFromSnrX10(c.snr_x10);
-        // S527 rB: 0 is the vendor C6's unreadable RSSI, so every display site says "no reading".
+        // S528: 0 is the vendor C6's unreadable RSSI; the shared label is then empty and nothing is drawn.
         mc::signalReadingText(snr_raw, sizeof(snr_raw), signal);
         // Claude, S525 review: the stored field is the misread raw / 4 cut to a whole number, so a value restored
         // after a restart can be up to 3 dB off: it is shown as approximate ("~-36 dBm"), a live one is exact.
@@ -296,7 +296,7 @@ void drawNodes(Screen& s, const NodesView& v) {
         char signal_txt[24];
         const int signal_now = c.signal_dbm != 0 ? (int)c.signal_dbm : mc::signalDbmFromSnrX10(c.snr_x10);
         mc::signalReadingText(signal_txt, sizeof(signal_txt), signal_now);
-        // Claude, S525 review: approximate after a restart (see the list row above). S527 rB: 0 is "no reading".
+        // Claude, S525 review: approximate after a restart (see the list row above). S528: 0 leaves the value empty.
         if (signal_now == 0) snprintf(sig, sizeof(sig), "%s", signal_txt);
         else if (c.signal_dbm == 0) snprintf(sig, sizeof(sig), "~%s (after a restart)", signal_txt);
         else snprintf(sig, sizeof(sig), "%s", signal_txt);
@@ -410,7 +410,7 @@ void drawNodeMenu(Screen& s, const mc::Contact& c, int focus, uint32_t now, bool
             } else if (i == trace->count) {
                 snprintf(label, sizeof(label), "at this node");
                 // S525: this one is OUR receive reading, so it is dBm (the driver's "SNR" byte is a misread).
-                // S527 rB: the shared label makes a zero "no reading", never "0 dBm".
+                // S528: the shared label makes a zero empty; the row below draws no value then.
                 mc::signalReadingText(value, sizeof(value), trace->finalSignalDbm);
             } else {
                 snprintf(label, sizeof(label), "%s", total);

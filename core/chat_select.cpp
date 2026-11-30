@@ -278,7 +278,7 @@ int chatInfoRows(const ChatInfo& in, const om::mc::ContactStore& s, InfoRow* out
     } else {
         char sv[24];
         om::mc::signalReadingText(sv, sizeof(sv), (int)in.signal_dbm);
-        add("Signal", sv);
+        if (sv[0] != '\0') add("Signal", sv);   // S528: no reading = no row
     }
 
     // Copies: mc_store counts the EXTRA copies of an incoming frame (a frame heard once has copies == 0), while

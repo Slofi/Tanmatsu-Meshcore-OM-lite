@@ -253,7 +253,7 @@ inline int rxDetailSheetLines(const RxDetailInfo& d, RxSheetLine* out, int max) 
 
     char signal[24];
     mc::signalReadingText(signal, sizeof(signal), (int)d.signal_dbm);
-    row("Signal", signal);
+    if (signal[0] != '\0') row("Signal", signal);   // S528: no reading = no row
 
     char copies[8];
     snprintf(copies, sizeof(copies), "%u", (unsigned)d.copies);

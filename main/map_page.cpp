@@ -825,9 +825,13 @@ void drawMap(Screen& s, const MapView& v) {
                 if (!mc::rxLogFind(*v.rx, fp, &live)) return;
                 const mc::RxRow* r = mc::rxLogAt(*v.rx, live);
                 if (r == nullptr) return;
+                // S528 (Filip: "not all MSGs have drawn lines, even when sender has a known position"): a DIRECT
+                // row (0 hops) has no path to resolve, and resolveRxPath refuses hops == 0, so the selection used
+                // to return here and drawPath's own "sender -> me" leg (p.count == 0) was never reached. A direct
+                // row now goes to drawPath with the empty result; a hop row still needs the resolver.
                 mc::RxPathResult p;
-                if (!mc::resolveRxPath(*v.store, r->path, r->hops, r->hash_size, &p, v.my_set, v.my_lat_e6,
-                                       v.my_lon_e6))
+                if (r->hops > 0 && !mc::resolveRxPath(*v.store, r->path, r->hops, r->hash_size, &p, v.my_set,
+                                                      v.my_lat_e6, v.my_lon_e6))
                     return;
                 const int sender = mc::rxPathSenderNode(*v.store, r->label);
                 (void)drawPath(s, v, p, sender, drawW, true, true, v.show_names, typeColour(r->type));
