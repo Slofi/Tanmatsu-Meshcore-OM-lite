@@ -68,6 +68,18 @@ struct RptrView {
     // `set->regions` (the names the repeater answered) plus one "<null> (no default)" row; never free text.
     bool         region_pick = false;
     int          region_pick_focus = 0;
+    // S528 v116: round E's action sheet and the two new sheets. All were built from the parsed tree;
+    // `region_parent_exclude` is the moved region (its subtree is skipped, F3).
+    bool         region_menu = false;
+    int          region_menu_focus = 0;
+    const char*  region_menu_name = "";
+    bool         region_parent_pick = false;
+    int          region_parent_pick_focus = 0;
+    bool         region_parent_move = false;      // title: "Move under…" (true) or "Add under…"
+    const char*  region_parent_exclude = "";
+    bool         region_name_edit = false;
+    const char*  region_name_text = "";
+    size_t       region_name_cursor = 0;
 };
 
 void drawRptr(Screen& s, const RptrView& v);

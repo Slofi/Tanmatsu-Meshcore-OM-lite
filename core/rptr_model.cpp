@@ -500,10 +500,10 @@ const char* const kLabels[kSetRowCount] = {
     "Multi acks", "Advert interval", "Flood advert interval", "Path hash mode",
     "Int threshold", "AGC reset interval", "CAD", "RX gain", "Duty cycle",
     // S528 v113: the REGIONS section. A region slot's label is dynamic (regionRowLabel), so its entry here is
-    // empty; an empty slot is never drawn or focused.
-    "REGIONS", "Default region",
+    // empty; an empty slot is never drawn or focused. v116 adds the read-only Home line and the Add row.
+    "REGIONS", "Default region", "Home region",
     "", "", "", "", "", "", "", "",
-    "Save regions"};
+    "Add region", "Save regions"};
 
 // A tiny strict parser: digits, one optional '.', digits. No signs, no exponents. Used by the coordinate and the
 // TX-power readers, so a stray answer ("OK", "Error...") is refused rather than read as a number.
@@ -553,9 +553,9 @@ const char* const kRanges[kSetRowCount] = {
     "off, minimal, moderate or strict", "on or off", "0 or 60-240 minutes", "0 or 3-168 hours",
     "0, 1 or 2", "0-255", "0-1020", "on or off", "on or off", "1-100",
     // S528 v113: no numeric range for the REGIONS rows (the default picker and the confirm own them).
-    nullptr, nullptr,
+    nullptr, nullptr, nullptr,
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    nullptr};
+    nullptr, nullptr};
 
 const char* const kLoopText[4] = {"off", "minimal", "moderate", "strict"};
 const char* const kLoopCmd[4] = {"set loop.detect off", "set loop.detect minimal",
@@ -758,6 +758,165 @@ bool regionListHasName(const char* list, const char* want, bool* wildcard) {
   return false;
 }
 
+const RegionNode* regionTreeFind(const Regions& r, const char* name) {
+  if (name == nullptr || name[0] == '\0') return nullptr;
+  const char* n = name[0] == '#' ? name + 1 : name;
+  for (int i = 0; i < r.treeCount; ++i) {
+    if (strcmp(r.tree[i].name, n) == 0) return &r.tree[i];
+  }
+  return nullptr;
+}
+
+// The tree writer (RegionMap.cpp:288-305 printChildRegions) prints one node per line:
+//   <depth spaces><name without '#'>[^][ F]\n
+// It cannot print a cycle (F3), so a name that `region list` reports but the tree never reaches is a
+// DISAGREEMENT and takes the round C note path (the raw tree, no guessed row).
+bool regionTreeParse(Regions* r) {
+  r->treeCount      = 0;
+  r->treeBad        = false;
+  r->treeIncomplete = false;
+  r->homeKnown      = false;
+  r->hasHome        = false;
+  r->homeName[0]    = '\0';
+  if (r->treeRaw[0] == '\0') {
+    r->treeBad = true;
+    return false;
+  }
+  const size_t len = strlen(r->treeRaw);
+  // A cut reply either stops inside a line or ends within one maximum line of the 160-byte buffer.
+  r->treeIncomplete = (r->treeRaw[len - 1] != '\n') ||
+                      len + (size_t)kRegionTreeLineMax >= (size_t)kRegionReplyBytes;
+
+  const char* p         = r->treeRaw;
+  int         prevDepth = -1;
+  int         homes     = 0;
+  while (*p != '\0') {
+    const char* eol = strchr(p, '\n');
+    if (eol == nullptr) {   // the BufStream cut the last line (F1)
+      r->treeBad = true;
+      return false;
+    }
+    int depth = 0;
+    while (p + depth < eol && p[depth] == ' ') ++depth;
+    if (depth >= kMaxRegionNames) {
+      r->treeBad = true;
+      return false;
+    }
+    const char* q       = p + depth;
+    const char* nameEnd = q;
+    while (nameEnd < eol && *nameEnd != '^' && *nameEnd != ' ') ++nameEnd;
+    const size_t nlen = (size_t)(nameEnd - q);
+    if (nlen == 0 || nlen > (size_t)kRegionNameMax) {
+      r->treeBad = true;
+      return false;
+    }
+    const bool is_wild = (r->treeCount == 0 && nlen == 1 && q[0] == '*');
+    if (!is_wild) {
+      for (size_t i = 0; i < nlen; ++i) {
+        if (!regionNameChar(q[i])) {
+          r->treeBad = true;
+          return false;
+        }
+      }
+    }
+    bool home = false;
+    if (nameEnd < eol && *nameEnd == '^') {
+      home = true;
+      ++nameEnd;
+    }
+    bool flood = false;
+    if (nameEnd < eol) {
+      if (nameEnd + 2 == eol && nameEnd[0] == ' ' && nameEnd[1] == 'F') {
+        flood = true;
+        nameEnd += 2;
+      } else {
+        r->treeBad = true;
+        return false;
+      }
+    }
+    if (nameEnd != eol) {
+      r->treeBad = true;
+      return false;
+    }
+    if (r->treeCount == 0) {
+      if (depth != 0 || nlen != 1 || q[0] != '*') {   // the wildcard is first at depth 0 (F1)
+        r->treeBad = true;
+        return false;
+      }
+    } else if (depth == 0 || depth > prevDepth + 1) {
+      r->treeBad = true;
+      return false;
+    }
+
+    RegionNode& nd = r->tree[r->treeCount];
+    nd             = RegionNode();
+    memcpy(nd.name, q, nlen);
+    nd.name[nlen] = '\0';
+    nd.depth      = depth;
+    nd.wildcard   = (r->treeCount == 0);
+    nd.home       = home;
+    nd.floodOn    = flood;
+    if (depth == 0) {
+      snprintf(nd.parent, sizeof(nd.parent), "*");
+    } else {
+      int parent = r->treeCount - 1;
+      while (parent >= 0 && r->tree[parent].depth != depth - 1) --parent;
+      if (parent < 0) {
+        r->treeBad = true;
+        return false;
+      }
+      char parent_name[kRegionNameMax + 1] = "";
+      snprintf(parent_name, sizeof(parent_name), "%s", r->tree[parent].name);
+      snprintf(nd.parent, sizeof(nd.parent), "%s", parent_name);
+    }
+    for (int i = 0; i < r->treeCount; ++i) {
+      if (strcmp(r->tree[i].name, nd.name) == 0) {   // duplicate names cannot happen upstream
+        r->treeBad = true;
+        return false;
+      }
+    }
+    if (home) {
+      if (++homes > 1) {
+        r->treeBad = true;
+        return false;
+      }
+      r->hasHome = true;
+      snprintf(r->homeName, sizeof(r->homeName), "%s", nd.name);
+    }
+    ++r->treeCount;
+    prevDepth = depth;
+    p         = eol + 1;
+  }
+  if (r->treeCount == 0) {
+    r->treeBad = true;
+    return false;
+  }
+  r->homeKnown = true;
+  return true;
+}
+
+// F2/F3: the tree and the lists must name the same set, or a row would be invented. The wildcard is in
+// the tree always; the lists put it in exactly one of the two.
+bool regionTreeMatchesLists(const Regions& r) {
+  bool aw = false, dw = false;
+  if (!regionListScanOk(r.allowed, &aw) || !regionListScanOk(r.denied, &dw)) return false;
+  if (aw == dw) return false;   // the wildcard must appear in exactly one list
+  for (int i = 1; i < r.treeCount; ++i) {
+    if (!regionListHasName(r.allowed, r.tree[i].name, nullptr) &&
+        !regionListHasName(r.denied, r.tree[i].name, nullptr))
+      return false;
+  }
+  RegionIter a{r.allowed};
+  while (regionIterNext(&a)) {
+    if (a.valid && !a.wildcard && regionTreeFind(r, a.name) == nullptr) return false;
+  }
+  RegionIter d{r.denied};
+  while (regionIterNext(&d)) {
+    if (d.valid && !d.wildcard && regionTreeFind(r, d.name) == nullptr) return false;
+  }
+  return true;
+}
+
 void regionAddRow(Regions* r, const char* name, bool wildcard, bool on) {
   for (int i = 0; i < r->count; ++i) {
     if (r->rows[i].wildcard == wildcard &&
@@ -773,9 +932,20 @@ void regionAddRow(Regions* r, const char* name, bool wildcard, bool on) {
   if (!wildcard) snprintf(row.name, sizeof(row.name), "%s", name);
   row.wildcard = wildcard;
   row.floodOn  = on;
+  const RegionNode* nd = nullptr;
+  if (r->haveTree && !r->treeBad) {
+    nd = wildcard ? (r->treeCount > 0 ? &r->tree[0] : nullptr) : regionTreeFind(*r, name);
+  }
+  if (nd != nullptr) {
+    row.depth = nd->depth;
+    row.home  = nd->home;
+    snprintf(row.parent, sizeof(row.parent), "%s", nd->parent);
+  } else if (wildcard) {
+    snprintf(row.parent, sizeof(row.parent), "*");
+  }
 }
 
-// Rebuild the page's rows from the two raw list answers. False = a list (or the pair) is not usable; the
+// Rebuild the page's rows from the raw answers. False = a list, the pair or the tree is not usable; the
 // caller's note then carries the raw answer and NO row is guessed.
 bool regionRebuild(Regions* r) {
   r->incomplete = false;
@@ -783,6 +953,7 @@ bool regionRebuild(Regions* r) {
   r->noteBad    = false;
   r->count      = 0;
   r->more       = 0;
+  r->treeBad    = false;
   if (!r->haveAllowed || !r->haveDenied) return true;
 
   // RegionMap.cpp:337 appends only when (used + name_len + 2) < 160. The longest name is 30 bytes, so a
@@ -825,9 +996,20 @@ bool regionRebuild(Regions* r) {
       }
     }
   }
+  if (r->haveTree) {
+    if (!regionTreeParse(r) || !regionTreeMatchesLists(*r)) {
+      r->treeBad = true;
+      snprintf(r->note, sizeof(r->note), "%s", r->treeRaw);
+      r->noteBad = true;
+      return false;
+    }
+    // The tree has its own "may have been cut" test (one maximum line from 160); it shares the heading's
+    // one incomplete sentence with the lists (round C's exact text).
+    if (r->treeIncomplete) r->incomplete = true;
+  }
 
   // The wildcard row first (RegionMap.cpp:321-325 writes it first), then the allowed names, then the
-  // denied-only names, each in the repeater's own order.
+  // denied-only names, each in the repeater's own order. The tree supplies depth/home/parent only.
   if (aw || dw) regionAddRow(r, "", true, aw);
   {
     RegionIter a{r->allowed};
@@ -860,17 +1042,58 @@ bool regionParseDefault(const char* reply, bool* has, char* name, size_t cap) {
   return true;
 }
 
+// THE one guard every region line passes through (round E item 7). `region load` starts the multi-line
+// bulk mode (MyMesh.cpp:1199-1228) and `region def` rewrites the whole map (CommonCLI.cpp:892-905); neither
+// may ever be built by this page, whatever name or parent was typed. We inspect the SECOND word of the
+// finished line, so both the bare and the with-argument forms are refused.
+int finishRegionLine(char* out, size_t cap, int n) {
+  if (out == nullptr || cap == 0 || n <= 0 || (size_t)n >= cap) {
+    if (out != nullptr && cap > 0) out[0] = '\0';
+    return 0;
+  }
+  static const char kPrefix[] = "region ";
+  const size_t      pl        = sizeof(kPrefix) - 1;
+  if (strncmp(out, kPrefix, pl) == 0) {
+    const char* w   = out + pl;
+    const char* e   = w;
+    while (*e != '\0' && *e != ' ') ++e;
+    const size_t wl = (size_t)(e - w);
+    if ((wl == 4 && memcmp(w, "load", 4) == 0) || (wl == 3 && memcmp(w, "def", 3) == 0)) {
+      memset(out, 0, cap);   // never a forbidden line, not even half of one
+      return 0;
+    }
+  }
+  return n;
+}
+
 int buildRegionNameCmd(char* out, size_t cap, const char* verb, const char* name) {
   if (out == nullptr || cap == 0 || !regionNameValid(name)) {
     if (out != nullptr && cap > 0) out[0] = '\0';
     return 0;
   }
   const int n = snprintf(out, cap, "region %s %s", verb, name);
-  if (n <= 0 || (size_t)n >= cap) {
-    out[0] = '\0';
+  return finishRegionLine(out, cap, n);
+}
+
+int buildRegionPutCmd(char* out, size_t cap, const char* name, const char* parent) {
+  if (out == nullptr || cap == 0 || !regionNameValid(name)) {
+    if (out != nullptr && cap > 0) out[0] = '\0';
     return 0;
   }
-  return n;
+  const char* n = name[0] == '#' ? name + 1 : name;   // always one leading '#', never two
+  const bool  top = parent == nullptr || parent[0] == '\0' || strcmp(parent, "*") == 0;
+  int         len = 0;
+  if (top) {
+    len = snprintf(out, cap, "region put #%s", n);   // no parent argument = top level (CommonCLI.cpp:982)
+  } else {
+    if (!regionNameValid(parent)) {
+      out[0] = '\0';
+      return 0;
+    }
+    const char* pn = parent[0] == '#' ? parent + 1 : parent;
+    len = snprintf(out, cap, "region put #%s #%s", n, pn);
+  }
+  return finishRegionLine(out, cap, len);
 }
 
 }  // namespace
@@ -880,16 +1103,23 @@ RegionCmd regionCmdKind(const char* line) {
   if (strcmp(line, kCliRegionListAllowed) == 0) return RegionCmd::ListAllowed;
   if (strcmp(line, kCliRegionListDenied) == 0) return RegionCmd::ListDenied;
   if (strcmp(line, kCliRegionDefaultRead) == 0) return RegionCmd::DefaultRead;
+  if (strcmp(line, kCliRegionTree) == 0) return RegionCmd::TreeRead;
   if (strcmp(line, kCliRegionSave) == 0) return RegionCmd::Save;
   if (strncmp(line, "region allowf ", 14) == 0 && line[14] != '\0') return RegionCmd::AllowFlood;
   if (strncmp(line, "region denyf ", 13) == 0 && line[13] != '\0') return RegionCmd::DenyFlood;
   if (strncmp(line, "region default ", 15) == 0 && line[15] != '\0')
     return strcmp(line + 15, "<null>") == 0 ? RegionCmd::DefaultClear : RegionCmd::DefaultSet;
+  if (strncmp(line, "region put ", 11) == 0 && line[11] != '\0') return RegionCmd::Put;
+  if (strncmp(line, "region remove ", 14) == 0 && line[14] != '\0') return RegionCmd::Remove;
+  if (strncmp(line, "region home ", 12) == 0 && line[12] != '\0') return RegionCmd::HomeSet;
+  if (strncmp(line, "region load", 11) == 0 || strncmp(line, "region def", 10) == 0)
+    return RegionCmd::None;   // the page never builds these; if one arrives it is not ours
   return RegionCmd::None;
 }
 
 bool regionCmdIsRead(RegionCmd c) {
-  return c == RegionCmd::ListAllowed || c == RegionCmd::ListDenied || c == RegionCmd::DefaultRead;
+  return c == RegionCmd::ListAllowed || c == RegionCmd::ListDenied || c == RegionCmd::DefaultRead ||
+         c == RegionCmd::TreeRead;
 }
 
 bool regionCmdIsFlood(RegionCmd c) { return c == RegionCmd::AllowFlood || c == RegionCmd::DenyFlood; }
@@ -902,8 +1132,17 @@ bool regionChangeAnswerOk(RegionCmd c, const char* reply) {
     const size_t      pl     = sizeof(kNow) - 1;
     return strncmp(reply, kNow, pl) == 0 && reply[pl] != '\0';
   }
-  if (c == RegionCmd::AllowFlood || c == RegionCmd::DenyFlood || c == RegionCmd::Save)
-    return strcmp(reply, "OK") == 0;   // CommonCLI.cpp:917/922/930 — exactly "OK"
+  if (c == RegionCmd::HomeSet) {
+    // CommonCLI.cpp:950: " home is now %s" (RAM only until `region save`, F7).
+    static const char kHome[] = " home is now ";
+    const size_t      pl      = sizeof(kHome) - 1;
+    return strncmp(reply, kHome, pl) == 0 && reply[pl] != '\0';
+  }
+  if (c == RegionCmd::Put)
+    return strcmp(reply, "OK - (flood allowed)") == 0;   // CommonCLI.cpp:991
+  if (c == RegionCmd::AllowFlood || c == RegionCmd::DenyFlood || c == RegionCmd::Remove ||
+      c == RegionCmd::Save)
+    return strcmp(reply, "OK") == 0;   // CommonCLI.cpp:917/922/930/998 — exactly "OK"
   return false;
 }
 
@@ -912,6 +1151,7 @@ const char* regionReadCmd(int i) {
     case 0: return kCliRegionListAllowed;
     case 1: return kCliRegionListDenied;
     case 2: return kCliRegionDefaultRead;
+    case 3: return kCliRegionTree;
     default: return nullptr;
   }
 }
@@ -959,6 +1199,11 @@ bool regionApplyAnswer(Settings* s, const char* read_cmd, const char* reply) {
     snprintf(r.defaultName, sizeof(r.defaultName), "%s", name);
     return true;
   }
+  if (c == RegionCmd::TreeRead) {
+    r.haveTree = true;
+    snprintf(r.treeRaw, sizeof(r.treeRaw), "%s", reply);
+    return regionRebuild(&r);
+  }
   return false;
 }
 
@@ -973,20 +1218,172 @@ int cliRegionDefault(char* out, size_t cap, bool has_default, const char* name) 
   out[0] = '\0';
   if (!has_default) {
     const int n = snprintf(out, cap, "region default <null>");
-    return n > 0 && (size_t)n < cap ? n : 0;
+    return finishRegionLine(out, cap, n);
   }
   if (!regionNameValid(name)) return 0;
   const int n = snprintf(out, cap, "region default %s", name);
-  if (n <= 0 || (size_t)n >= cap) {
-    out[0] = '\0';
-    return 0;
-  }
-  return n;
+  return finishRegionLine(out, cap, n);
 }
+int cliRegionPut(char* out, size_t cap, const char* name, const char* parent) {
+  return buildRegionPutCmd(out, cap, name, parent);
+}
+int cliRegionRemove(char* out, size_t cap, const char* name) {
+  return buildRegionNameCmd(out, cap, "remove", name);
+}
+int cliRegionHome(char* out, size_t cap, const char* name) {
+  return buildRegionNameCmd(out, cap, "home", name);
+}
+int cliRegionDenyLine(char* out, size_t cap, const char* name) {
+  return buildRegionNameCmd(out, cap, "denyf", name);
+}
+int cliRegionMoveSecond(char* out, size_t cap, const char* name, bool was_flood_on) {
+  if (out != nullptr && cap > 0) out[0] = '\0';
+  if (was_flood_on) return 0;   // a move of an allowed region needs no repair line
+  return buildRegionNameCmd(out, cap, "denyf", name);
+}
+int regionLineGuard(char* out, size_t cap, int n) { return finishRegionLine(out, cap, n); }
 int cliRegionToggle(char* out, size_t cap, const RegionRow& row) {
   if (out != nullptr && cap > 0) out[0] = '\0';
   if (row.wildcard) return 0;   // NEVER a command: denying '*' would stop every unscoped flood
   return row.floodOn ? cliRegionDeny(out, cap, row.name) : cliRegionAllow(out, cap, row.name);
+}
+
+int regionTreeNameCount(const Regions& r) {
+  int n = 0;
+  for (int i = 0; i < r.treeCount; ++i) {
+    if (!r.tree[i].wildcard) ++n;
+  }
+  return n;
+}
+
+bool regionNameExists(const Regions& r, const char* name) {
+  return regionTreeFind(r, name) != nullptr;
+}
+
+bool regionHasChildren(const Regions& r, const char* name) {
+  if (name == nullptr || name[0] == '\0') return false;
+  const char* n = name[0] == '#' ? name + 1 : name;
+  int         base = -1;
+  for (int i = 0; i < r.treeCount; ++i) {
+    if (strcmp(r.tree[i].name, n) == 0) {
+      base = r.tree[i].depth;
+      ++i;
+      for (; i < r.treeCount; ++i) {
+        if (r.tree[i].depth <= base) return false;   // the subtree ended
+        return true;                                  // the very next node is deeper: a child exists
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+RegionAddCheck regionAddCheck(const Regions& r, const char* typed, char* why, size_t cap) {
+  if (why != nullptr && cap > 0) why[0] = '\0';
+  const char* name = typed != nullptr ? typed : "";
+  if (name[0] == '#') ++name;   // the CLI name is what follows the implicit '#'
+  if (name[0] == '\0') {
+    if (why != nullptr && cap > 0) snprintf(why, cap, "Type a name first");
+    return RegionAddCheck::Empty;
+  }
+  if (name[0] == '$') {
+    if (why != nullptr && cap > 0)
+      snprintf(why, cap, "Private regions need keys on the repeater; not supported here");
+    return RegionAddCheck::Private;
+  }
+  size_t n = 0;
+  for (const char* p = name; *p != '\0'; ++p) {
+    ++n;
+    if (!regionNameChar(*p)) {
+      if (why != nullptr && cap > 0)
+        snprintf(why, cap, "Use only letters, digits, '-', '$' or '#' (a space is not allowed)");
+      return RegionAddCheck::BadChar;
+    }
+  }
+  if (n > (size_t)kRegionNameMax - 1) {   // "#name" must fit RegionEntry::name[31] (F4)
+    if (why != nullptr && cap > 0)
+      snprintf(why, cap, "The name must be at most 29 bytes; the sent name adds '#'");
+    return RegionAddCheck::TooLong;
+  }
+  if (!r.haveTree || r.treeBad) {
+    if (why != nullptr && cap > 0) snprintf(why, cap, "Read the regions first: Enter on REGIONS");
+    return RegionAddCheck::NotRead;
+  }
+  if (regionNameExists(r, name)) {
+    if (why != nullptr && cap > 0) snprintf(why, cap, "#%s already exists: use Move under…", name);
+    return RegionAddCheck::Exists;
+  }
+  if (regionTreeNameCount(r) >= kMaxRegionNames) {
+    if (why != nullptr && cap > 0)
+      snprintf(why, cap, "The repeater's 32-region table is full");
+    return RegionAddCheck::Full;
+  }
+  if (r.incomplete) {   // Claude S528 review: a hidden name would be MOVED, not added (F2)
+    if (why != nullptr && cap > 0)
+      snprintf(why, cap, "The region list is cut off (too many regions): Add is off here");
+    return RegionAddCheck::Cut;
+  }
+  return RegionAddCheck::Ok;
+}
+
+bool regionTreeComplete(const Regions& r) { return r.haveTree && !r.treeBad && !r.incomplete; }
+
+bool regionParentPickName(const Regions& r, const char* exclude, int pick, const char** name, bool* top) {
+  if (name != nullptr) *name = nullptr;
+  if (top != nullptr) *top = false;
+  if (pick < 0 || !r.haveTree || r.treeBad) return false;
+  if (exclude != nullptr && r.incomplete) return false;   // Claude S528 review: no Move on a cut tree (F3)
+  if (pick == 0) {
+    if (top != nullptr) *top = true;
+    return true;
+  }
+  const char* ex = exclude;
+  if (ex != nullptr && ex[0] == '#') ++ex;
+  int ex_index = -1;
+  if (ex != nullptr && ex[0] != '\0') {
+    for (int i = 0; i < r.treeCount; ++i) {
+      if (strcmp(r.tree[i].name, ex) == 0) {
+        ex_index = i;
+        break;
+      }
+    }
+  }
+  int ex_depth = ex_index >= 0 ? r.tree[ex_index].depth : -1;
+  int n        = 1;
+  for (int i = 1; i < r.treeCount; ++i) {
+    // F3: moving a region under itself or under its own descendant detaches a loop. Skip the whole
+    // subtree (the tree is depth-first, so it is contiguous).
+    if (ex_index >= 0 && (i == ex_index || (i > ex_index && r.tree[i].depth > ex_depth))) continue;
+    if (n == pick) {
+      if (name != nullptr) *name = r.tree[i].name;
+      return true;
+    }
+    ++n;
+  }
+  return false;
+}
+
+int regionParentPickCount(const Regions& r, const char* exclude) {
+  if (!r.haveTree || r.treeBad) return 0;
+  if (exclude != nullptr && r.incomplete) return 0;   // Claude S528 review: no Move on a cut tree (F3)
+  int n = 1;   // "* top level"
+  const char* ex = exclude;
+  if (ex != nullptr && ex[0] == '#') ++ex;
+  int ex_index = -1;
+  if (ex != nullptr && ex[0] != '\0') {
+    for (int i = 0; i < r.treeCount; ++i) {
+      if (strcmp(r.tree[i].name, ex) == 0) {
+        ex_index = i;
+        break;
+      }
+    }
+  }
+  const int ex_depth = ex_index >= 0 ? r.tree[ex_index].depth : -1;
+  for (int i = 1; i < r.treeCount; ++i) {
+    if (ex_index >= 0 && (i == ex_index || (i > ex_index && r.tree[i].depth > ex_depth))) continue;
+    ++n;
+  }
+  return n;
 }
 
 int regionSelectableCount(const Regions& r) {
@@ -1026,7 +1423,7 @@ int settingsRowCount(const Settings& s) {
   int n = s.regions.count;
   if (n < 0) n = 0;
   if (n > kMaxRegionRows) n = kMaxRegionRows;
-  return (int)SetRow::RegionFirst + n + 1;   // the empty slots are hidden; Save follows the count
+  return (int)SetRow::RegionFirst + n + 2;   // empty slots hidden; Add then Save follow the count
 }
 
 int settingsListIndex(const Settings& s, int row) {
@@ -1036,7 +1433,8 @@ int settingsListIndex(const Settings& s, int row) {
     const int slot = row - (int)SetRow::RegionFirst;
     return slot < s.regions.count ? row : -1;
   }
-  if (row == (int)SetRow::SaveRegions) return (int)SetRow::RegionFirst + s.regions.count;
+  if (row == (int)SetRow::AddRegion) return (int)SetRow::RegionFirst + s.regions.count;
+  if (row == (int)SetRow::SaveRegions) return (int)SetRow::RegionFirst + s.regions.count + 1;
   return -1;
 }
 
@@ -1047,7 +1445,8 @@ int settingsRowAtIndex(const Settings& s, int index) {
   if (n > kMaxRegionRows) n = kMaxRegionRows;
   if (index < (int)SetRow::RegionFirst) return index < kSetRowCount ? index : -1;
   if (index < (int)SetRow::RegionFirst + n) return index;
-  if (index == (int)SetRow::RegionFirst + n) return (int)SetRow::SaveRegions;
+  if (index == (int)SetRow::RegionFirst + n) return (int)SetRow::AddRegion;
+  if (index == (int)SetRow::RegionFirst + n + 1) return (int)SetRow::SaveRegions;
   return -1;
 }
 
@@ -1056,8 +1455,7 @@ int settingsRowStep(const Settings& s, int row, int dir) {
   int idx = settingsListIndex(s, row);
   if (idx < 0) {
     if (row >= (int)SetRow::RegionFirst && row <= (int)SetRow::RegionLast) {
-      // A region slot that a newer answer no longer fills: step from just before Save, so Down lands
-      // on Save and Up on the last visible slot (or Default when there is none).
+      // A region slot that a newer answer no longer fills: step from just before Add/Save.
       idx = (int)SetRow::RegionFirst + s.regions.count;
     } else {
       idx = dir > 0 ? -1 : settingsRowCount(s);                   // a stale/hidden row is normalised
@@ -1071,15 +1469,23 @@ int settingsRowStep(const Settings& s, int row, int dir) {
 
 const char* regionRowLabel(const RegionRow& row, char* out, size_t cap) {
   if (out == nullptr || cap == 0) return "";
+  char name[48];
   if (row.wildcard)
-    snprintf(out, cap, "* all other traffic");
+    snprintf(name, sizeof(name), "* all other traffic");
   else
-    snprintf(out, cap, "#%s", row.name);
+    snprintf(name, sizeof(name), "#%s", row.name);
+  // Round E choice: TWO spaces per tree level and the word " · home" (a glyph the font may lack is not
+  // worth the risk). Depth comes only from the parsed tree; without one every row stays at 0.
+  int indent = row.depth * 2;
+  if (indent > 24) indent = 24;   // keep the name readable in the 48-byte row label
+  snprintf(out, cap, "%*s%s%s", indent, "", name, row.home ? " · home" : "");
   return out;
 }
 
 bool setRowIsRegionHeading(int row) { return row == (int)SetRow::RegionsHeading; }
 bool setRowIsRegionDefault(int row) { return row == (int)SetRow::RegionDefault; }
+bool setRowIsRegionHome(int row) { return row == (int)SetRow::RegionHome; }
+bool setRowIsRegionAdd(int row) { return row == (int)SetRow::AddRegion; }
 bool setRowIsRegionSave(int row) { return row == (int)SetRow::SaveRegions; }
 bool setRowIsRegionSlot(int row) {
   return row >= (int)SetRow::RegionFirst && row <= (int)SetRow::RegionLast;
@@ -1111,6 +1517,64 @@ int confirmRegionDefaultText(char* out, size_t cap, bool has_default, const char
   } else {
     n = snprintf(out, cap, "Clear the default scope? The repeater saves this at once.");
   }
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+
+int confirmRegionAddText(char* out, size_t cap, const char* name, const char* parent) {
+  if (out == nullptr || cap == 0) return 0;
+  out[0] = '\0';
+  if (!regionNameValid(name)) return 0;
+  int n;
+  if (parent == nullptr || parent[0] == '\0' || strcmp(parent, "*") == 0)
+    n = snprintf(out, cap,
+                 "Add #%s at top level? New regions start with flood ON (the repeater's rule).", name);
+  else
+    n = snprintf(out, cap,
+                 "Add #%s under #%s? New regions start with flood ON (the repeater's rule).", name, parent);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+
+int confirmRegionMoveText(char* out, size_t cap, const char* name, const char* parent, bool was_flood_on) {
+  if (out == nullptr || cap == 0) return 0;
+  out[0] = '\0';
+  if (!regionNameValid(name)) return 0;
+  char where[48];
+  if (parent == nullptr || parent[0] == '\0' || strcmp(parent, "*") == 0)
+    snprintf(where, sizeof(where), "to top level");
+  else
+    snprintf(where, sizeof(where), "under #%s", parent);
+  int n;
+  if (was_flood_on)
+    n = snprintf(out, cap, "Move #%s %s? A move turns flood ON (it already is).", name, where);
+  else
+    n = snprintf(out, cap,
+                 "Move #%s %s? A move turns flood ON, so it is set back off right after (it is off now).",
+                 name, where);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+
+int confirmRegionRemoveText(char* out, size_t cap, const char* name, bool is_default, bool is_home) {
+  if (out == nullptr || cap == 0) return 0;
+  out[0] = '\0';
+  if (!regionNameValid(name)) return 0;
+  char effects[96] = "";
+  if (is_default) snprintf(effects + strlen(effects), sizeof(effects) - strlen(effects),
+                           " It is the default scope, so the default becomes <null>.");
+  if (is_home) snprintf(effects + strlen(effects), sizeof(effects) - strlen(effects),
+                        " It is the home region, so there is no home region.");
+  const int n = snprintf(out, cap, "Remove #%s?%s Save regions makes it survive a reboot.", name, effects);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+
+int confirmRegionHomeText(char* out, size_t cap, const char* name, bool was_wildcard_home) {
+  if (out == nullptr || cap == 0) return 0;
+  out[0] = '\0';
+  if (!regionNameValid(name)) return 0;
+  int n;
+  if (was_wildcard_home)
+    n = snprintf(out, cap, "Make #%s the home region instead of '*'? RAM only until Save regions.", name);
+  else
+    n = snprintf(out, cap, "Make #%s the home region? RAM only until Save regions.", name);
   return n > 0 && (size_t)n < cap ? n : 0;
 }
 
@@ -1358,6 +1822,19 @@ bool settingsRowValue(const Settings& s, int row, char* out, size_t cap) {
         snprintf(out, cap, "<null>");
       else
         snprintf(out, cap, "#%s", s.regions.defaultName);
+      return true;
+    case SetRow::RegionHome:
+      // The tree's '^' (F1). No tree yet reads "…"; a tree with no '^' is honestly "none".
+      if (!s.regions.haveTree || !s.regions.homeKnown) return false;
+      if (!s.regions.hasHome)
+        snprintf(out, cap, "none");
+      else if (strcmp(s.regions.homeName, "*") == 0)
+        snprintf(out, cap, "*");
+      else
+        snprintf(out, cap, "#%s", s.regions.homeName);
+      return true;
+    case SetRow::AddRegion:
+      snprintf(out, cap, "%s", s.regions.haveTree && !s.regions.treeBad ? "add" : "read first");
       return true;
     case SetRow::SaveRegions:
       snprintf(out, cap, "%s", s.regions.unsaved ? "save now" : "save");

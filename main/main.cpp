@@ -1152,6 +1152,21 @@ uint32_t     g_rptr_answer_seen = 0;                 // the last answer already 
 // one "<null> (no default)"; there is no text field, so a default can never be typed.
 bool         g_rptr_region_pick = false;
 int          g_rptr_region_pick_focus = 0;
+// S528 v116: round E. The region action sheet keeps its own selected name/flood (the tree can be re-read
+// behind it); the parent picker is one state for both Add and Move; the Add NAME field is a draft.
+bool         g_rptr_region_menu = false;
+int          g_rptr_region_menu_focus = 0;
+char         g_rptr_region_sel[om::rptr::kRegionNameMax + 1] = "";
+bool         g_rptr_region_sel_flood = false;
+bool         g_rptr_region_parent_pick = false;
+int          g_rptr_region_parent_focus = 0;
+bool         g_rptr_region_parent_move = false;
+char         g_rptr_region_exclude[om::rptr::kRegionNameMax + 1] = "";
+bool         g_rptr_region_name_edit = false;
+char         g_rptr_region_name[32] = "";
+size_t       g_rptr_region_name_len = 0;
+size_t       g_rptr_region_name_cursor = 0;
+char         g_rptr_region_add_name[40] = "";
 om::rptr::Settings g_rptr_set_copy;                  // main task only: one copy for the key decisions
 
 ChatSub     g_chat_sub         = ChatSub::None;
@@ -3959,6 +3974,17 @@ extern "C" void app_main(void) {
         rv.set_tx_draft  = g_rptr_set_tx;
         rv.region_pick   = g_rptr_region_pick;               // S528 v113
         rv.region_pick_focus = g_rptr_region_pick_focus;
+        // S528 v116
+        rv.region_menu = g_rptr_region_menu;
+        rv.region_menu_focus = g_rptr_region_menu_focus;
+        rv.region_menu_name = g_rptr_region_sel;
+        rv.region_parent_pick = g_rptr_region_parent_pick;
+        rv.region_parent_pick_focus = g_rptr_region_parent_focus;
+        rv.region_parent_move = g_rptr_region_parent_move;
+        rv.region_parent_exclude = g_rptr_region_exclude;
+        rv.region_name_edit = g_rptr_region_name_edit;
+        rv.region_name_text = g_rptr_region_name;
+        rv.region_name_cursor = g_rptr_region_name_cursor;
         if (g_rptr_mode == 1) {
             if (g_rptr_note[0] != '\0')
                 rv.note = g_rptr_note;
@@ -4845,6 +4871,182 @@ extern "C" void app_main(void) {
                                     }
                                     g_rptr_region_pick = false;
                                 }
+                            } else if (g_rptr_region_menu) {
+                                // Round E's action sheet. It owns the keys; every choice below opens the
+                                // existing confirm or a picker, and nothing is sent from here.
+                                handled = true;
+                                dirty   = true;
+                                om::rptrlink::lock();
+                                g_rptr_set_copy = om::rptrlink::settings();
+                                om::rptrlink::unlock();
+                                const om::rptr::Regions& regs = g_rptr_set_copy.regions;
+                                if (k == tm::Key::Esc) {
+                                    g_rptr_region_menu = false;
+                                } else if (k == tm::Key::Up) {
+                                    if (g_rptr_region_menu_focus > 0) --g_rptr_region_menu_focus;
+                                } else if (k == tm::Key::Down) {
+                                    if (g_rptr_region_menu_focus < 3) ++g_rptr_region_menu_focus;
+                                } else if (k == tm::Key::Enter) {
+                                    if (g_rptr_region_menu_focus == 0) {
+                                        // Flood on/off: EXACTLY round C's confirm and command.
+                                        om::rptr::RegionRow rr;
+                                        snprintf(rr.name, sizeof(rr.name), "%s", g_rptr_region_sel);
+                                        rr.floodOn = g_rptr_region_sel_flood;
+                                        char line[64] = "";
+                                        char text[192] = "";
+                                        if (om::rptr::cliRegionToggle(line, sizeof(line), rr) > 0 &&
+                                            om::rptr::confirmRegionFloodText(text, sizeof(text), rr.name,
+                                                                             rr.floodOn) > 0) {
+                                            snprintf(g_rptr_set_line, sizeof(g_rptr_set_line), "%s", line);
+                                            g_rptr_set_line2[0] = '\0';
+                                            snprintf(g_confirm_title, sizeof(g_confirm_title),
+                                                     "Region flood");
+                                            snprintf(g_confirm_text, sizeof(g_confirm_text), "%s", text);
+                                            snprintf(g_confirm_apply, sizeof(g_confirm_apply), "%s",
+                                                     rr.floodOn ? "Stop" : "Allow");
+                                            g_confirm_danger = false;
+                                            g_confirm_target = ConfirmTarget::RptrSetting;
+                                            settings_frame.beginConfirm((int)om::rptr::SetRow::RegionFirst);
+                                        }
+                                        g_rptr_region_menu = false;
+                                    } else if (g_rptr_region_menu_focus == 1) {
+                                        // Move under…: the parent picker skips self + every descendant. It
+                                        // needs the tree, or it could offer a descendant (a loop, F3).
+                                        if (!regs.haveTree || regs.treeBad) {
+                                            om::ui::noticeSet("Read the regions first: Enter on REGIONS", 3000);
+                                        } else if (!om::rptr::regionTreeComplete(regs)) {
+                                            // Claude S528 review: a cut tree can hide a descendant (F3).
+                                            om::ui::noticeSet("The region list is cut off: Move is off here", 3500);
+                                        } else {
+                                            snprintf(g_rptr_region_exclude, sizeof(g_rptr_region_exclude),
+                                                     "%s", g_rptr_region_sel);
+                                            g_rptr_region_parent_move = true;
+                                            g_rptr_region_parent_focus = 0;
+                                            g_rptr_region_parent_pick = true;
+                                        }
+                                        g_rptr_region_menu = false;
+                                    } else if (g_rptr_region_menu_focus == 2) {
+                                        char line[64] = "";
+                                        char text[192] = "";
+                                        const bool wild_home =
+                                            regs.hasHome && strcmp(regs.homeName, "*") == 0;
+                                        if (om::rptr::cliRegionHome(line, sizeof(line),
+                                                                    g_rptr_region_sel) > 0 &&
+                                            om::rptr::confirmRegionHomeText(text, sizeof(text),
+                                                                            g_rptr_region_sel, wild_home) > 0) {
+                                            snprintf(g_rptr_set_line, sizeof(g_rptr_set_line), "%s", line);
+                                            g_rptr_set_line2[0] = '\0';
+                                            snprintf(g_confirm_title, sizeof(g_confirm_title), "Home region");
+                                            snprintf(g_confirm_text, sizeof(g_confirm_text), "%s", text);
+                                            snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Make home");
+                                            g_confirm_danger = false;
+                                            g_confirm_target = ConfirmTarget::RptrSetting;
+                                            settings_frame.beginConfirm((int)om::rptr::SetRow::RegionHome);
+                                        }
+                                        g_rptr_region_menu = false;
+                                    } else {
+                                        // Remove: refused BEFORE any send when the tree shows children
+                                        // (upstream answers "Err - not empty", CommonCLI.cpp:997-1000). Without
+                                        // the tree the page cannot prove "not empty", so it refuses too.
+                                        if (!regs.haveTree || regs.treeBad) {
+                                            om::ui::noticeSet("Read the regions first: Enter on REGIONS", 3000);
+                                        } else if (om::rptr::regionHasChildren(regs, g_rptr_region_sel)) {
+                                            char msg[96];
+                                            snprintf(msg, sizeof(msg), "Remove the regions under #%s first",
+                                                     g_rptr_region_sel);
+                                            om::ui::noticeSet(msg, 3500);
+                                        } else {
+                                            char line[64] = "";
+                                            char text[192] = "";
+                                            const bool is_def = regs.hasDefault &&
+                                                strcmp(regs.defaultName, g_rptr_region_sel) == 0;
+                                            const bool is_home = regs.hasHome &&
+                                                strcmp(regs.homeName, g_rptr_region_sel) == 0;
+                                            if (om::rptr::cliRegionRemove(line, sizeof(line),
+                                                                          g_rptr_region_sel) > 0 &&
+                                                om::rptr::confirmRegionRemoveText(text, sizeof(text),
+                                                                                  g_rptr_region_sel, is_def,
+                                                                                  is_home) > 0) {
+                                                snprintf(g_rptr_set_line, sizeof(g_rptr_set_line), "%s", line);
+                                                g_rptr_set_line2[0] = '\0';
+                                                snprintf(g_confirm_title, sizeof(g_confirm_title),
+                                                         "Remove region");
+                                                snprintf(g_confirm_text, sizeof(g_confirm_text), "%s", text);
+                                                snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Remove");
+                                                g_confirm_danger = true;
+                                                g_confirm_target = ConfirmTarget::RptrSetting;
+                                                settings_frame.beginConfirm((int)om::rptr::SetRow::AddRegion);
+                                            }
+                                        }
+                                        g_rptr_region_menu = false;
+                                    }
+                                }
+                            } else if (g_rptr_region_parent_pick) {
+                                // One picker for Add and Move. Its choices are the parsed tree's names
+                                // (the core removes the moved subtree) plus "* top level".
+                                handled = true;
+                                dirty   = true;
+                                om::rptrlink::lock();
+                                g_rptr_set_copy = om::rptrlink::settings();
+                                om::rptrlink::unlock();
+                                const om::rptr::Regions& regs = g_rptr_set_copy.regions;
+                                const char* exclude = g_rptr_region_parent_move ? g_rptr_region_exclude : nullptr;
+                                const int total = om::rptr::regionParentPickCount(regs, exclude);
+                                if (k == tm::Key::Esc) {
+                                    g_rptr_region_parent_pick = false;
+                                } else if (k == tm::Key::Up) {
+                                    if (g_rptr_region_parent_focus > 0) --g_rptr_region_parent_focus;
+                                } else if (k == tm::Key::Down) {
+                                    if (g_rptr_region_parent_focus + 1 < total) ++g_rptr_region_parent_focus;
+                                } else if (k == tm::Key::Enter) {
+                                    const char* parent = nullptr;
+                                    bool        top    = false;
+                                    if (!om::rptr::regionParentPickName(regs, exclude, g_rptr_region_parent_focus,
+                                                                       &parent, &top)) {
+                                        om::ui::noticeSet("No parent chosen; nothing sent", 3000);
+                                    } else {
+                                        const char* name = g_rptr_region_parent_move
+                                                               ? g_rptr_region_sel
+                                                               : g_rptr_region_add_name;
+                                        char line[96] = "";
+                                        char second[64] = "";
+                                        char text[192] = "";
+                                        const int n = om::rptr::cliRegionPut(line, sizeof(line), name,
+                                                                             top ? nullptr : parent);
+                                        const char* secondp = nullptr;
+                                        if (n > 0 && g_rptr_region_parent_move &&
+                                            om::rptr::cliRegionMoveSecond(second, sizeof(second), name,
+                                                                          g_rptr_region_sel_flood) > 0)
+                                            secondp = second;   // item 4: one line in flight, then this
+                                        if (n > 0) {
+                                            if (g_rptr_region_parent_move)
+                                                om::rptr::confirmRegionMoveText(
+                                                    text, sizeof(text), name, top ? nullptr : parent,
+                                                    g_rptr_region_sel_flood);
+                                            else
+                                                om::rptr::confirmRegionAddText(text, sizeof(text), name,
+                                                                               top ? nullptr : parent);
+                                        }
+                                        if (n > 0 && text[0] != '\0') {
+                                            snprintf(g_rptr_set_line, sizeof(g_rptr_set_line), "%s", line);
+                                            snprintf(g_rptr_set_line2, sizeof(g_rptr_set_line2), "%s",
+                                                     secondp != nullptr ? secondp : "");
+                                            snprintf(g_confirm_title, sizeof(g_confirm_title), "%s",
+                                                     g_rptr_region_parent_move ? "Move region"
+                                                                               : "Add region");
+                                            snprintf(g_confirm_text, sizeof(g_confirm_text), "%s", text);
+                                            snprintf(g_confirm_apply, sizeof(g_confirm_apply), "%s",
+                                                     g_rptr_region_parent_move ? "Move" : "Add");
+                                            g_confirm_danger = false;
+                                            g_confirm_target = ConfirmTarget::RptrSetting;
+                                            settings_frame.beginConfirm((int)om::rptr::SetRow::AddRegion);
+                                        } else {
+                                            om::ui::noticeSet("Nothing sent: the line could not be built",
+                                                              3500);
+                                        }
+                                    }
+                                    g_rptr_region_parent_pick = false;
+                                }
                             } else if (settings_frame.confirmOpen() && g_confirm_target == ConfirmTarget::RptrSetting) {
                                 // The sheet owns every key: it opens on Cancel, Left/Right move to Send, Esc
                                 // cancels. Nothing behind it moves.
@@ -4872,6 +5074,9 @@ extern "C" void app_main(void) {
                                         g_rptr_mode      = 0;
                                         g_rptr_set_focus = -1;
                                         g_rptr_region_pick = false;   // S528 v113: no picker survives leaving the section
+                                        g_rptr_region_menu = false;
+                                        g_rptr_region_parent_pick = false;
+                                        g_rptr_region_name_edit = false;
                                         g_rptr_set_edit  = false;
                                         om::rptrlink::logout();
                                     } else {
@@ -4883,6 +5088,54 @@ extern "C" void app_main(void) {
                                     char shown[128];
                                     om::rptr::cliLogText(shown, sizeof(shown), g_rptr_set_line);
                                     ESP_LOGI(TAG, "rptr: \"%s\" cancelled; nothing sent", shown);
+                                }
+                            } else if (g_rptr_region_name_edit) {
+                                // Round E Add: the NAME draft. Enter runs every client-side check before the
+                                // parent picker opens; nothing has been sent and nothing is built until then.
+                                handled = true;
+                                dirty   = true;
+                                om::text::Edit te{g_rptr_region_name, sizeof(g_rptr_region_name),
+                                                  g_rptr_region_name_len, g_rptr_region_name_cursor};
+                                if (k == tm::Key::Esc) {
+                                    g_rptr_region_name_edit = false;
+                                } else if (k == tm::Key::Backspace) {
+                                    if (om::text::backspace(te)) {
+                                        g_rptr_region_name_len    = te.len;
+                                        g_rptr_region_name_cursor = te.cursor;
+                                    }
+                                } else if (k == tm::Key::Left || k == tm::Key::Right ||
+                                           k == tm::Key::Home || k == tm::Key::End) {
+                                    if (k == tm::Key::Left) om::text::left(te);
+                                    else if (k == tm::Key::Right) om::text::right(te);
+                                    else if (k == tm::Key::Home) om::text::home(te);
+                                    else om::text::end(te);
+                                    g_rptr_region_name_cursor = te.cursor;
+                                } else if (k == tm::Key::Enter) {
+                                    om::rptrlink::lock();
+                                    g_rptr_set_copy = om::rptrlink::settings();
+                                    om::rptrlink::unlock();
+                                    char why[96] = "";
+                                    if (om::rptr::regionAddCheck(g_rptr_set_copy.regions, g_rptr_region_name,
+                                                                 why, sizeof(why)) !=
+                                        om::rptr::RegionAddCheck::Ok) {
+                                        om::ui::noticeSet(why, 4000);
+                                    } else {
+                                        const char* nm = g_rptr_region_name[0] == '#'
+                                                             ? g_rptr_region_name + 1
+                                                             : g_rptr_region_name;
+                                        snprintf(g_rptr_region_add_name, sizeof(g_rptr_region_add_name),
+                                                 "%s", nm);
+                                        g_rptr_region_name_edit   = false;
+                                        g_rptr_region_parent_move = false;
+                                        g_rptr_region_exclude[0]  = '\0';
+                                        g_rptr_region_parent_focus = 0;
+                                        g_rptr_region_parent_pick  = true;
+                                    }
+                                } else if (is_char && ch >= 0x20 && ch <= 0x7E) {
+                                    if (om::text::insertChar(te, ch, sizeof(g_rptr_region_name) - 1)) {
+                                        g_rptr_region_name_len    = te.len;
+                                        g_rptr_region_name_cursor = te.cursor;
+                                    }
                                 }
                             } else if (g_rptr_set_edit) {
                                 // The shared text field. Nothing is sent from here: Enter builds the line and
@@ -5004,6 +5257,9 @@ extern "C" void app_main(void) {
                                 g_rptr_pw_cursor = 0;
                                 g_rptr_set_focus = -1;
                                 g_rptr_region_pick = false;   // S528 v113: no picker survives leaving the section
+                                g_rptr_region_menu = false;
+                                g_rptr_region_parent_pick = false;
+                                g_rptr_region_name_edit = false;
                                 g_rptr_set_edit  = false;
                                 om::rptrlink::logout();
                                 dirty = true;
@@ -5087,9 +5343,29 @@ extern "C" void app_main(void) {
                                     g_confirm_danger = false;
                                     g_confirm_target = ConfirmTarget::RptrSetting;
                                     settings_frame.beginConfirm(row);   // opens on Cancel
+                                } else if (om::rptr::setRowIsRegionHome(row)) {
+                                    // Read-only: the tree's '^'. Enter explains where it is changed.
+                                    om::ui::noticeSet("Home is set from a region row's menu", 3000);
+                                } else if (om::rptr::setRowIsRegionAdd(row)) {
+                                    // Round E Add: name field, then parent picker, then the confirm.
+                                    om::rptrlink::lock();
+                                    g_rptr_set_copy = om::rptrlink::settings();
+                                    om::rptrlink::unlock();
+                                    if (!g_rptr_set_copy.regions.haveTree ||
+                                        g_rptr_set_copy.regions.treeBad) {
+                                        om::ui::noticeSet("Read the regions first: Enter on REGIONS", 3000);
+                                    } else {
+                                        g_rptr_region_name[0]      = '\0';
+                                        g_rptr_region_name_len     = 0;
+                                        g_rptr_region_name_cursor  = 0;
+                                        g_rptr_region_name_edit    = true;
+                                        g_rptr_region_parent_pick  = false;
+                                        g_rptr_region_menu         = false;
+                                    }
                                 } else if (om::rptr::setRowIsRegionSlot(row)) {
-                                    // A named region toggles flood (behind the shared sheet). The wildcard is
-                                    // READ-ONLY: denying it would stop every unscoped flood, so Enter only says so.
+                                    // Round E: Enter on a named region opens the action sheet (flood on/off,
+                                    // move, home, remove). The wildcard is READ-ONLY: denying it would stop
+                                    // every unscoped flood, so Enter only says so.
                                     om::rptrlink::lock();
                                     g_rptr_set_copy = om::rptrlink::settings();
                                     om::rptrlink::unlock();
@@ -5102,22 +5378,13 @@ extern "C" void app_main(void) {
                                             om::ui::noticeSet(
                                                 "* is read-only: it repeats every other region's flood", 3500);
                                         } else {
-                                            char line[64] = "";
-                                            char text[192] = "";
-                                            if (om::rptr::cliRegionToggle(line, sizeof(line), rr) > 0 &&
-                                                om::rptr::confirmRegionFloodText(text, sizeof(text), rr.name,
-                                                                                 rr.floodOn) > 0) {
-                                                snprintf(g_rptr_set_line, sizeof(g_rptr_set_line), "%s", line);
-                                                g_rptr_set_line2[0] = '\0';
-                                                snprintf(g_confirm_title, sizeof(g_confirm_title),
-                                                         "Region flood");
-                                                snprintf(g_confirm_text, sizeof(g_confirm_text), "%s", text);
-                                                snprintf(g_confirm_apply, sizeof(g_confirm_apply), "%s",
-                                                         rr.floodOn ? "Stop" : "Allow");
-                                                g_confirm_danger = false;
-                                                g_confirm_target = ConfirmTarget::RptrSetting;
-                                                settings_frame.beginConfirm(row);   // opens on Cancel
-                                            }
+                                            snprintf(g_rptr_region_sel, sizeof(g_rptr_region_sel), "%s",
+                                                     rr.name);
+                                            g_rptr_region_sel_flood = rr.floodOn;
+                                            g_rptr_region_menu_focus = 0;
+                                            g_rptr_region_menu       = true;
+                                            g_rptr_region_parent_pick = false;
+                                            g_rptr_region_name_edit   = false;
                                         }
                                     }
                                 } else if (om::rptr::setRowIsPassword(row)) {
@@ -6986,6 +7253,9 @@ extern "C" void app_main(void) {
                 om::rptrlink::settingsReadStart(false);
                 g_rptr_set_focus = -1;
                 g_rptr_region_pick = false;   // S528 v113: no picker survives leaving the section
+                g_rptr_region_menu = false;
+                g_rptr_region_parent_pick = false;
+                g_rptr_region_name_edit = false;
                 g_rptr_set_edit  = false;
                 dirty = true;
             }
@@ -7025,6 +7295,9 @@ extern "C" void app_main(void) {
                 // Leaving the status view (Esc, a reboot, a logout) drops the section's cursor and its draft.
                 g_rptr_set_focus = -1;
                 g_rptr_region_pick = false;   // S528 v113: no picker survives leaving the section
+                g_rptr_region_menu = false;
+                g_rptr_region_parent_pick = false;
+                g_rptr_region_name_edit = false;
                 g_rptr_set_edit  = false;
             }
             static uint32_t last_scan_serial = 0;

@@ -283,6 +283,69 @@ void drawRegionPicker(Screen& s, const RptrView& v, int x, int rw, int top) {
     drawText(s, Face::Hint, box_x + 12, box_y + box_h - 10, "Enter chooses · Esc cancels", kDimmer);
 }
 
+// S528 v116: Enter on a named region opens this small sheet (the app's confirm/picker look). It never
+// sends anything by itself; each choice opens the existing confirm or a picker.
+void drawRegionMenu(Screen& s, const RptrView& v, int x, int rw, int top) {
+    static const char* const kItems[4] = {"Flood on/off", "Move under…", "Make home", "Remove"};
+    const int row_h = 30;
+    const int box_x = x - 10;
+    const int box_y = top + 10;
+    const int box_w = rw + 10;
+    const int box_h = 38 + 4 * row_h + 22;
+    s.fillRect(box_x, box_y, box_w, box_h, kFieldBg);
+    s.frame(box_x, box_y, box_w, box_h, 2, kAcc);
+    char title[64];
+    snprintf(title, sizeof(title), "Region #%s", v.region_menu_name != nullptr ? v.region_menu_name : "");
+    drawText(s, Face::Title, box_x + 12, box_y + 24, title, kInk);
+    for (int i = 0; i < 4; ++i) {
+        const int ry = box_y + 30 + i * row_h;
+        const bool focused = (i == v.region_menu_focus);
+        if (focused) {
+            s.fillRect(box_x + 6, ry, box_w - 12, row_h, kSelBg);
+            s.frame(box_x + 6, ry, box_w - 12, row_h, 2, kAcc);
+        }
+        drawText(s, Face::Row, box_x + 18, ry + 21, kItems[i], focused ? kAccInk : kInk);
+    }
+    drawText(s, Face::Hint, box_x + 12, box_y + box_h - 10, "Enter chooses · Esc cancels", kDimmer);
+}
+
+// The parent picker: "* top level" first, then the parsed names. For a move the core has already removed
+// the region itself and every descendant (F3). No free text.
+void drawRegionParentPicker(Screen& s, const RptrView& v, int x, int rw, int top) {
+    if (v.set == nullptr) return;
+    const om::rptr::Regions& regs = v.set->regions;
+    const char* exclude = v.region_parent_exclude != nullptr ? v.region_parent_exclude : "";
+    const int total = om::rptr::regionParentPickCount(regs, exclude);
+    if (total <= 0) return;
+    const int row_h = 30;
+    const int box_x = x - 10;
+    const int box_y = top + 10;
+    const int box_w = rw + 10;
+    const int box_h = 38 + total * row_h + 22;
+    s.fillRect(box_x, box_y, box_w, box_h, kFieldBg);
+    s.frame(box_x, box_y, box_w, box_h, 2, kAcc);
+    drawText(s, Face::Title, box_x + 12, box_y + 24, v.region_parent_move ? "Move under…" : "Add under…", kInk);
+    for (int i = 0; i < total; ++i) {
+        const int ry = box_y + 30 + i * row_h;
+        const bool focused = (i == v.region_parent_pick_focus);
+        if (focused) {
+            s.fillRect(box_x + 6, ry, box_w - 12, row_h, kSelBg);
+            s.frame(box_x + 6, ry, box_w - 12, row_h, 2, kAcc);
+        }
+        const char* name = nullptr;
+        bool top_choice = false;
+        (void)om::rptr::regionParentPickName(regs, exclude, i, &name, &top_choice);
+        char label[48];
+        if (top_choice)
+            snprintf(label, sizeof(label), "* top level");
+        else
+            snprintf(label, sizeof(label), "#%s", name != nullptr ? name : "");
+        drawTextClipped(s, Face::Row, box_x + 18, ry + 21, box_w - 36, label,
+                        focused ? kAccInk : kInk);
+    }
+    drawText(s, Face::Hint, box_x + 12, box_y + box_h - 10, "Enter chooses · Esc cancels", kDimmer);
+}
+
 void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
     const int y0       = top + 16;
     const int pane_bot = kTmH - kTmHintH - 8;
@@ -435,6 +498,20 @@ void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
         drawText(s, Face::Hint, x - 2, fy + field_h + 4, "Enter sends · Esc cancels",
                  kDimmer);
     }
+    // S528 v116: the Add-region NAME field. It comes before the parent picker, so it is its own small
+    // field; the value is only a draft until the confirm is applied.
+    if (v.region_name_edit) {
+        const int field_h = 56;
+        const int fy      = pane_bot - field_h - 26;
+        s.fillRect(x - 8, fy, rw, field_h, kFieldBg);
+        s.frame(x - 8, fy, rw, field_h, 2, kAcc);
+        drawText(s, Face::Hint, x - 2, fy - 16, "Region name (without #)", kDim);
+        drawTextField(s, Face::Row, x + 6, fy, field_h, rw - 20,
+                      v.region_name_text != nullptr ? v.region_name_text : "", v.region_name_cursor, kInk,
+                      false);
+        drawText(s, Face::Hint, x - 2, fy + field_h + 4, "Enter chooses the parent · Esc cancels",
+                 kDimmer);
+    }
 }
 
 }  // namespace
@@ -457,6 +534,8 @@ void drawRptr(Screen& s, const RptrView& v) {
         const int fx = kTmPad + 8;
         drawStatusDetail(s, v, fx, W - kTmPad - fx, work_top);
         if (v.region_pick) drawRegionPicker(s, v, fx, W - kTmPad - fx, work_top);
+        if (v.region_parent_pick) drawRegionParentPicker(s, v, fx, W - kTmPad - fx, work_top);
+        if (v.region_menu) drawRegionMenu(s, v, fx, W - kTmPad - fx, work_top);
     } else {
     drawFoundRows(s, v, list_x0, list_x1, work_top + 44);
     drawText(s, Face::Meta, list_x0, work_top + 18, "REPEATERS", kDim);
@@ -508,8 +587,11 @@ void drawRptr(Screen& s, const RptrView& v) {
             const int slot = v.set_focus - (int)om::rptr::SetRow::RegionFirst;
             region_ro = slot >= 0 && slot < v.set->regions.count && v.set->regions.rows[slot].wildcard;
         }
-        if (v.region_pick) {
+        if (v.region_pick || v.region_parent_pick || v.region_menu) {
             hints[n++] = {"Enter", "choose"};
+        } else if (v.region_name_edit) {
+            hints[n++] = {"Enter", "next"};
+            hints[n++] = {"bksp", "delete"};
         } else if (v.set_edit) {
             hints[n++] = {"Enter", "send"};
             hints[n++] = {"bksp", "delete"};
@@ -526,7 +608,10 @@ void drawRptr(Screen& s, const RptrView& v) {
             hints[n++] = {"Enter", "change"};
             hints[n++] = {"r", "re-read"};
         }
-        hints[n++] = {"esc", v.region_pick || v.set_edit ? "cancel" : "log out"};
+        hints[n++] = {"esc", (v.region_pick || v.region_parent_pick || v.region_menu || v.region_name_edit ||
+                              v.set_edit)
+                                 ? "cancel"
+                                 : "log out"};
     }
     drawHintBar(s, tm::Page::Rptr, hints, n);
 }

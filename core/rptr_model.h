@@ -37,15 +37,36 @@ constexpr int kMaxRegionNames = 32;       // MAX_REGION_ENTRIES
 // row's value. Small enough that the section stays a page, large enough for a normal region map.
 constexpr int kMaxRegionRows = 8;
 
-// One region as the two lists describe it. A '*'-only name is the wildcard row and is READ-ONLY on the
-// page (denying it would stop the repeater relaying every unscoped flood: RegionMap.cpp:319-345).
+// S528 v116 (round E): the tree (`region` with no argument, RegionMap.cpp:288-305) is one more region
+// answer. Its reply is also written into reply[160] through a BufStream, so it is cut silently. A tree
+// line is at most (MAX_REGION_ENTRIES - 1) indent spaces + a 30-byte name + '^' + " F" + '\n' = 65 bytes
+// (RegionMap.cpp:289-303); a reply within one such line of 160 may have lost a whole node.
+constexpr int kRegionTreeLineMax = (kMaxRegionNames - 1) + kRegionNameMax + 1 + 2 + 1;   // 65
+constexpr int kMaxRegionTreeNodes = kMaxRegionNames + 1;   // 32 named + the wildcard
+
+// One lineage-preserving region node exactly as the tree printed it (depth = leading spaces).
+struct RegionNode {
+  char name[kRegionNameMax + 1] = "";
+  int  depth = 0;
+  bool wildcard = false;
+  bool home = false;                    // '^' right after the name (RegionMap.cpp:297/300)
+  bool floodOn = false;                 // trailing " F" (RegionMap.cpp:296-302)
+  char parent[kRegionNameMax + 1] = ""; // the depth-1 line, or "*" for the wildcard
+};
+
+// One region as the two lists describe it, augmented with the tree's depth/home/parent. A '*'-only name is
+// the wildcard row and is READ-ONLY on the page (denying it would stop the repeater relaying every unscoped
+// flood: RegionMap.cpp:319-345).
 struct RegionRow {
   char name[kRegionNameMax + 1] = "";   // as `region list` answered it, i.e. WITHOUT '#'
   bool wildcard = false;                // the '*' row
   bool floodOn = false;                 // in `region list allowed`
+  int  depth = 0;                       // from the tree; 0 before the tree answer
+  bool home = false;                    // the tree's '^'
+  char parent[kRegionNameMax + 1] = ""; // tree parent name, "*" for top level
 };
 
-// The REGIONS section's state. It holds the THREE answers' raw text so the rows are rebuilt by a pure
+// The REGIONS section's state. It holds the FOUR answers' raw text so the rows are rebuilt by a pure
 // function every time one of them changes; no row is ever guessed from a partial answer.
 struct Regions {
   bool haveAllowed = false;             // the `region list allowed` answer has arrived
@@ -53,11 +74,23 @@ struct Regions {
   char allowed[kRegionReplyBytes + 1] = "";
   char denied[kRegionReplyBytes + 1] = "";
   bool incomplete = false;              // a name may have been skipped (the reply was full)
-  char note[kRegionReplyBytes + 1] = "";   // the raw answer when the lists are not usable
+  char note[kRegionReplyBytes + 1] = "";   // the raw answer when the data is not usable
   bool noteBad = false;
   int  count = 0;                       // rows shown (<= kMaxRegionRows)
   int  more = 0;                        // parsed names beyond the cap
   RegionRow rows[kMaxRegionRows];
+
+  // The tree. treeBad means the reply did not parse, or it disagrees with the two lists about which names
+  // exist; then `note` carries the raw tree and NO row is guessed.
+  bool haveTree = false;
+  bool treeBad = false;
+  bool treeIncomplete = false;          // the reply may have been cut (F1)
+  char treeRaw[kRegionReplyBytes + 1] = "";
+  int  treeCount = 0;
+  RegionNode tree[kMaxRegionTreeNodes];
+  bool homeKnown = false;               // the tree parsed
+  bool hasHome = false;                 // false = no '^' anywhere
+  char homeName[kRegionNameMax + 1] = "";   // "*" when the wildcard is home
 
   bool haveDefaultRead = false;
   bool defaultKnown = false;            // the `region default` answer parsed
@@ -343,8 +376,10 @@ enum class SetRow : uint8_t {
   // value after the slots, so its enum value is fixed while its LIST position follows the parsed count.
   RegionsHeading,
   RegionDefault,
+  RegionHome,          // v116: read-only, from the tree's '^'
   RegionFirst,
   RegionLast = RegionFirst + kMaxRegionRows - 1,
+  AddRegion,           // v116: after the visible slots, before Save
   SaveRegions,
   Count
 };
@@ -451,12 +486,14 @@ int         setReadRow(const char* cmd);       // the SetRow a read fills, -1 wh
 bool settingsApplyRead(Settings* s, const char* read_cmd, const char* reply);
 
 // --------------------------------------------------------------------------------- S528 v113: regions
-// The three read lines, the two flood switches, the default and the save, exactly as upstream's region
-// handler parses them (CommonCLI.cpp:890-1025). The names are sent WITHOUT '#' (the list answers have none;
-// findByNamePrefix skips a '#' anyway, RegionMap.cpp:219-237).
+// The four read lines, the two flood switches, the default, the save and (v116) put/remove/home, exactly
+// as upstream's region handler parses them (CommonCLI.cpp:890-1025). Names in the ROUND C commands are
+// sent WITHOUT '#' (findByNamePrefix skips a '#' anyway, RegionMap.cpp:219-237); `region put` always sends
+// the leading '#' because that is the name the user is creating (item 3 of round E).
 constexpr const char* kCliRegionListAllowed = "region list allowed";
 constexpr const char* kCliRegionListDenied = "region list denied";
 constexpr const char* kCliRegionDefaultRead = "region default";
+constexpr const char* kCliRegionTree = "region";   // RegionMap.cpp:288-305 exportTo
 constexpr const char* kCliRegionSave = "region save";
 
 enum class RegionCmd : uint8_t {
@@ -464,21 +501,25 @@ enum class RegionCmd : uint8_t {
   ListAllowed,     // `region list allowed` (read)
   ListDenied,      // `region list denied` (read)
   DefaultRead,     // `region default` (read)
+  TreeRead,        // `region` (read; the nesting tree, RegionMap.cpp:288-305)
   AllowFlood,      // `region allowf <name>` (change)
   DenyFlood,       // `region denyf <name>` (change)
   DefaultSet,      // `region default <name>` (change; auto-creates AND saves)
   DefaultClear,    // `region default <null>` (change; saves)
+  Put,             // `region put #name [#parent]` (add OR move; CommonCLI.cpp:981-993)
+  Remove,          // `region remove <name>` (CommonCLI.cpp:994-1004)
+  HomeSet,         // `region home <name>` (CommonCLI.cpp:946-953; RAM until save)
   Save             // `region save` (change)
 };
 RegionCmd regionCmdKind(const char* line);
 bool      regionCmdIsRead(RegionCmd c);
 bool      regionCmdIsFlood(RegionCmd c);
-// The read script: 0 allowed, 1 denied, 2 default. nullptr out of range.
+// The read script: 0 allowed, 1 denied, 2 default, 3 tree. nullptr out of range.
 const char* regionReadCmd(int i);
-constexpr int kRegionReadCount = 3;
+constexpr int kRegionReadCount = 4;
 
 // The pure parsers. regionApplyAnswer stores a raw answer and rebuilds the rows; false = the answer (or the
-// pair) could not be used, in which case Regions::note holds the raw text and NO row is guessed.
+// set) could not be used, in which case Regions::note holds the raw text and NO row is guessed.
 bool regionApplyAnswer(Settings* s, const char* read_cmd, const char* reply);
 
 // The command builders. 0 = refused (empty name, '*', spaces, > kRegionNameMax).
@@ -487,8 +528,20 @@ int cliRegionDeny(char* out, size_t cap, const char* name);
 int cliRegionDefault(char* out, size_t cap, bool has_default, const char* name);
 int cliRegionToggle(char* out, size_t cap, const RegionRow& row);   // wildcard -> 0: NEVER a command
 int cliRegionDefaultPick(char* out, size_t cap, const Regions& r, int pick);  // names, then `<null>`
+// v116. `name` is WITHOUT '#'; `parent` is nullptr or "*" for top level. The name is sent as "#name".
+int cliRegionPut(char* out, size_t cap, const char* name, const char* parent);
+int cliRegionRemove(char* out, size_t cap, const char* name);
+int cliRegionHome(char* out, size_t cap, const char* name);
+int cliRegionDenyLine(char* out, size_t cap, const char* name);   // the automatic post-move denyf
+// Item 4's decision, in ONE host-tested place: a moved region whose flood was OFF gets the denyf line;
+// an already-allowed one gets 0 (nothing). The caller puts this in the existing second-line slot.
+int cliRegionMoveSecond(char* out, size_t cap, const char* name, bool was_flood_on);
+// Item 7's guard, public so the host test can aim at it directly: it clears any finished line whose
+// second word is `load` or `def` and returns 0. EVERY region builder ends here.
+int regionLineGuard(char* out, size_t cap, int n);
 // A change's success test: allowf/denyf/save answer exactly "OK"; a default change answers
-// " default scope is now <name>"/"<null>" (CommonCLI.cpp:961-973). Anything else is the repeater's error.
+// " default scope is now <name>"/"<null>" (CommonCLI.cpp:961-973); put answers
+// "OK - (flood allowed)" (:991); home answers " home is now <name>" (:950). Anything else is an error.
 bool regionChangeAnswerOk(RegionCmd c, const char* reply);
 
 // The default picker's rows are the NAMED parsed regions only (the wildcard and stale text can never be
@@ -496,22 +549,47 @@ bool regionChangeAnswerOk(RegionCmd c, const char* reply);
 int  regionSelectableCount(const Regions& r);
 bool regionSelectableName(const Regions& r, int pick, const char** name);
 
+// v116: the tree-backed facts. Count of NAMED tree nodes (the wildcard is not one of the 32).
+int  regionTreeNameCount(const Regions& r);
+bool regionNameExists(const Regions& r, const char* name);   // strcmp, case-sensitive, '#' ignored
+bool regionHasChildren(const Regions& r, const char* name); // any deeper node before the next same-depth one
+// Client-side ADD checks (no send). 0 = OK; otherwise a plain sentence in `why`.
+enum class RegionAddCheck : uint8_t { Ok = 0, NotRead, Empty, TooLong, BadChar, Private, Exists, Full, Cut };
+// Claude S528 review: Add and Move decide from the TREE (does the name exist? which nodes are descendants?).
+// A cut answer (Regions::incomplete) can hide a region: an Add of a hidden name would MOVE it and turn its
+// flood on (F2), a Move could nest a region under a hidden descendant (F3, a detached loop). So both are
+// refused while the list may be incomplete. Remove stays: the repeater refuses "Err - not empty" itself.
+bool regionTreeComplete(const Regions& r);
+RegionAddCheck regionAddCheck(const Regions& r, const char* typed, char* why, size_t cap);
+// Parent choices: pick 0 = "* top level", then the tree's named nodes in tree order. For a MOVE, `exclude`
+// is the moved name; its whole subtree is left out (F3's cycle guard). nullptr = add (nothing excluded).
+int  regionParentPickCount(const Regions& r, const char* exclude);
+bool regionParentPickName(const Regions& r, const char* exclude, int pick, const char** name, bool* top);
+
 // The REGIONS rows: the dynamic slot label ("" for an empty slot), and the section's list arithmetic.
-// A slot past the parsed count is hidden, so SaveRegions' LIST position follows the count while its enum
-// value stays fixed.
-int  settingsRowCount(const Settings& s);          // (int)SetRow::RegionFirst + count + 1 (Save)
+// A slot past the parsed count is hidden, so AddRegion/SaveRegions' LIST positions follow the count while
+// their enum values stay fixed.
+int  settingsRowCount(const Settings& s);          // RegionFirst + count + 2 (Add + Save)
 int  settingsListIndex(const Settings& s, int row);// -1 when a dynamic slot is hidden
 int  settingsRowAtIndex(const Settings& s, int index);  // list index -> SetRow, -1 out of range
 int  settingsRowStep(const Settings& s, int row, int dir);  // -1 = the stats page
-const char* regionRowLabel(const RegionRow& row, char* out, size_t cap);  // "* all other traffic" or "#name"
+// 2 spaces per tree level, "#name", and " · home" for the '^' node (a word, not a glyph: the font need not
+// carry a house). The wildcard keeps "* all other traffic".
+const char* regionRowLabel(const RegionRow& row, char* out, size_t cap);
 constexpr const char* kRegionSaveQuestion = "Save the region settings on the repeater?";
 bool setRowIsRegionHeading(int row);
 bool setRowIsRegionDefault(int row);
+bool setRowIsRegionHome(int row);
+bool setRowIsRegionAdd(int row);
 bool setRowIsRegionSave(int row);
 bool setRowIsRegionSlot(int row);
-// The confirm sheet's plain sentences (S528 rC's own words).
+// The confirm sheet's plain sentences (S528 rC's own words, then round E's).
 int confirmRegionFloodText(char* out, size_t cap, const char* name, bool turning_off);
 int confirmRegionDefaultText(char* out, size_t cap, bool has_default, const char* name);
+int confirmRegionAddText(char* out, size_t cap, const char* name, const char* parent);
+int confirmRegionMoveText(char* out, size_t cap, const char* name, const char* parent, bool was_flood_on);
+int confirmRegionRemoveText(char* out, size_t cap, const char* name, bool is_default, bool is_home);
+int confirmRegionHomeText(char* out, size_t cap, const char* name, bool was_wildcard_home);
 
 // ------------------------------------------------------------------------------------- the CLI line builders
 // Each writes the exact line and returns its length, or 0 for a refused argument (out left empty).

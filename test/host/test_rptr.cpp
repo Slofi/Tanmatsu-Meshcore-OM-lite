@@ -1426,7 +1426,8 @@ void testRptrRegions() {
     CHECK_STR(om::rptr::regionReadCmd(0), "region list allowed");
     CHECK_STR(om::rptr::regionReadCmd(1), "region list denied");
     CHECK_STR(om::rptr::regionReadCmd(2), "region default");
-    CHECK(om::rptr::regionReadCmd(3) == nullptr);
+    CHECK_STR(om::rptr::regionReadCmd(3), "region");
+    CHECK(om::rptr::regionReadCmd(4) == nullptr);
     CHECK_EQ((int)om::rptr::regionCmdKind("region list allowed"), (int)RegionCmd::ListAllowed);
     CHECK_EQ((int)om::rptr::regionCmdKind("region list denied"), (int)RegionCmd::ListDenied);
     CHECK_EQ((int)om::rptr::regionCmdKind("region default"), (int)RegionCmd::DefaultRead);
@@ -1613,21 +1614,24 @@ void testRptrRegions() {
     CHECK(om::rptr::settingsRowValue(cap, (int)SetRow::RegionsHeading, line, sizeof(line)));
     CHECK_STR(line, "12 regions \xc2\xb7 +4 more");
 
-    // --- the list arithmetic: hidden region slots are skipped, Save follows the parsed count --------
-    CHECK_EQ(om::rptr::settingsRowCount(cap), (int)SetRow::RegionFirst + 8 + 1);
-    CHECK_EQ(om::rptr::settingsListIndex(cap, (int)SetRow::SaveRegions), (int)SetRow::RegionFirst + 8);
-    CHECK_EQ(om::rptr::settingsRowAtIndex(cap, (int)SetRow::RegionFirst + 8), (int)SetRow::SaveRegions);
+    // --- the list arithmetic: hidden region slots are skipped, Add and Save follow the parsed count ----
+    CHECK_EQ(om::rptr::settingsRowCount(cap), (int)SetRow::RegionFirst + 8 + 2);
+    CHECK_EQ(om::rptr::settingsListIndex(cap, (int)SetRow::AddRegion), (int)SetRow::RegionFirst + 8);
+    CHECK_EQ(om::rptr::settingsListIndex(cap, (int)SetRow::SaveRegions), (int)SetRow::RegionFirst + 8 + 1);
+    CHECK_EQ(om::rptr::settingsRowAtIndex(cap, (int)SetRow::RegionFirst + 8), (int)SetRow::AddRegion);
+    CHECK_EQ(om::rptr::settingsRowAtIndex(cap, (int)SetRow::RegionFirst + 9), (int)SetRow::SaveRegions);
     CHECK_EQ(om::rptr::settingsListIndex(cap, (int)SetRow::RegionFirst + 7), (int)SetRow::RegionFirst + 7);
-    CHECK_EQ(om::rptr::settingsRowStep(cap, (int)SetRow::SaveRegions, -1), (int)SetRow::RegionFirst + 7);
-    CHECK_EQ(om::rptr::settingsRowStep(cap, (int)SetRow::RegionFirst, -1), (int)SetRow::RegionDefault);
+    CHECK_EQ(om::rptr::settingsRowStep(cap, (int)SetRow::SaveRegions, -1), (int)SetRow::AddRegion);
+    CHECK_EQ(om::rptr::settingsRowStep(cap, (int)SetRow::RegionFirst, -1), (int)SetRow::RegionHome);
     CHECK_EQ(om::rptr::settingsRowStep(cap, -1, -1), -1);
     CHECK_EQ(om::rptr::settingsRowStep(cap, -1, 1), 0);
     Settings empty;
     CHECK(om::rptr::settingsApplyRead(&empty, om::rptr::kCliRegionListAllowed, "-none-"));
     CHECK(om::rptr::settingsApplyRead(&empty, om::rptr::kCliRegionListDenied, "-none-"));
-    CHECK_EQ(om::rptr::settingsRowCount(empty), (int)SetRow::RegionFirst + 1);
-    CHECK_EQ(om::rptr::settingsRowStep(empty, (int)SetRow::RegionDefault, 1), (int)SetRow::SaveRegions);
-    CHECK_EQ(om::rptr::settingsRowStep(empty, (int)SetRow::SaveRegions, -1), (int)SetRow::RegionDefault);
+    CHECK_EQ(om::rptr::settingsRowCount(empty), (int)SetRow::RegionFirst + 2);
+    CHECK_EQ(om::rptr::settingsRowStep(empty, (int)SetRow::RegionDefault, 1), (int)SetRow::RegionHome);
+    CHECK_EQ(om::rptr::settingsRowStep(empty, (int)SetRow::RegionHome, 1), (int)SetRow::AddRegion);
+    CHECK_EQ(om::rptr::settingsRowStep(empty, (int)SetRow::SaveRegions, -1), (int)SetRow::AddRegion);
 
     // --- the default answer's exact prefix: the READ form, never the SET form ------------------------
     Settings def;
@@ -1671,6 +1675,255 @@ void testRptrRegions() {
     CHECK(om::rptr::setRowIsRegionSlot((int)SetRow::RegionLast));
     CHECK(!om::rptr::setRowIsRegionSlot((int)SetRow::SaveRegions));
     CHECK((int)SetRow::RegionsHeading > (int)SetRow::Dutycycle);
+
+    // ================================================================================= S528 v116 round E
+    // --- the tree parser: depth, home, F flag, wildcard first, and the lists as the flood truth --------
+    Settings tree;
+    CHECK(om::rptr::settingsApplyRead(&tree, om::rptr::kCliRegionListAllowed, "*,a,d"));
+    CHECK(om::rptr::settingsApplyRead(&tree, om::rptr::kCliRegionListDenied, "b,c"));
+    CHECK(om::rptr::settingsApplyRead(&tree, om::rptr::kCliRegionTree,
+                                      "* F\n a F\n  b^ F\n   c F\n  d F\n"));
+    CHECK(tree.regions.haveTree);
+    CHECK(!tree.regions.treeBad);
+    CHECK(!tree.regions.treeIncomplete);
+    CHECK_EQ(tree.regions.treeCount, 5);
+    CHECK_EQ(tree.regions.count, 5);   // wildcard + a,d (allowed) + b,c (denied)
+    CHECK_STR(tree.regions.tree[0].name, "*");
+    CHECK_EQ(tree.regions.tree[0].depth, 0);
+    CHECK(tree.regions.tree[0].wildcard);
+    CHECK(tree.regions.tree[0].floodOn);
+    CHECK_STR(tree.regions.tree[1].name, "a");
+    CHECK_EQ(tree.regions.tree[1].depth, 1);
+    CHECK_STR(tree.regions.tree[1].parent, "*");
+    CHECK_STR(tree.regions.tree[2].name, "b");
+    CHECK_EQ(tree.regions.tree[2].depth, 2);
+    CHECK(tree.regions.tree[2].home);
+    CHECK_STR(tree.regions.tree[2].parent, "a");
+    CHECK_EQ(tree.regions.tree[3].depth, 3);
+    CHECK_STR(tree.regions.tree[3].parent, "b");
+    CHECK(tree.regions.tree[3].floodOn);          // the tree says F ...
+    CHECK(tree.regions.homeKnown);
+    CHECK(tree.regions.hasHome);
+    CHECK_STR(tree.regions.homeName, "b");
+    auto rowNamed = [&](const char* n) -> const om::rptr::RegionRow* {
+        for (int i = 0; i < tree.regions.count; ++i) {
+            if (!tree.regions.rows[i].wildcard && strcmp(tree.regions.rows[i].name, n) == 0)
+                return &tree.regions.rows[i];
+        }
+        return nullptr;
+    };
+    CHECK(rowNamed("a") != nullptr);
+    CHECK_EQ(rowNamed("a")->depth, 1);
+    CHECK_EQ(rowNamed("c")->depth, 3);
+    CHECK(!rowNamed("c")->floodOn);               // ... but the LIST is the flood truth
+    CHECK(rowNamed("b")->home);
+    CHECK_STR(rowNamed("b")->parent, "a");
+    CHECK_STR(om::rptr::regionRowLabel(*rowNamed("a"), line, sizeof(line)), "  #a");
+    CHECK_STR(om::rptr::regionRowLabel(*rowNamed("b"), line, sizeof(line)), "    #b \xc2\xb7 home");
+    CHECK_STR(om::rptr::regionRowLabel(*rowNamed("c"), line, sizeof(line)), "      #c");
+    CHECK(om::rptr::settingsRowValue(tree, (int)SetRow::RegionHome, line, sizeof(line)));
+    CHECK_STR(line, "#b");
+    CHECK_STR(om::rptr::setRowLabel((int)SetRow::RegionHome), "Home region");
+    CHECK_STR(om::rptr::setRowLabel((int)SetRow::AddRegion), "Add region");
+
+    // The tree must agree with the lists about WHICH names exist; otherwise the raw tree is the note and
+    // no row is guessed (round C's note path).
+    Settings disagree;
+    CHECK(om::rptr::settingsApplyRead(&disagree, om::rptr::kCliRegionListAllowed, "*,a"));
+    CHECK(om::rptr::settingsApplyRead(&disagree, om::rptr::kCliRegionListDenied, "-none-"));
+    CHECK(!om::rptr::settingsApplyRead(&disagree, om::rptr::kCliRegionTree, "* F\n a F\n  ghost F\n"));
+    CHECK_EQ(disagree.regions.count, 0);
+    CHECK(disagree.regions.treeBad);
+    CHECK(disagree.regions.noteBad);
+    CHECK_STR(disagree.regions.note, "* F\n a F\n  ghost F\n");
+
+    // A cut tree (no final newline, as BufStream leaves it) is refused, never read as a node.
+    Settings cut;
+    CHECK(om::rptr::settingsApplyRead(&cut, om::rptr::kCliRegionListAllowed, "*,a"));
+    CHECK(om::rptr::settingsApplyRead(&cut, om::rptr::kCliRegionListDenied, "-none-"));
+    CHECK(!om::rptr::settingsApplyRead(&cut, om::rptr::kCliRegionTree, "* F\n a"));
+    CHECK(cut.regions.noteBad);
+    CHECK_STR(cut.regions.note, "* F\n a");
+
+    // A tree within one maximum line (65 bytes) of 160 may have lost a whole node: incomplete.
+    {
+        char nam[4][30];
+        for (int i = 0; i < 4; ++i) {
+            memset(nam[i], 'A' + i, 29);
+            nam[i][29] = '\0';
+        }
+        char raw[700];
+        int  p = 0;
+        p += snprintf(raw + p, sizeof(raw) - (size_t)p, "* F\n");
+        for (int i = 0; i < 4; ++i)
+            p += snprintf(raw + p, sizeof(raw) - (size_t)p, "%*s%s F\n", i + 1, "", nam[i]);
+        char allowed[160];
+        int  q = 0;
+        q += snprintf(allowed + q, sizeof(allowed) - (size_t)q, "*,");
+        for (int i = 0; i < 4; ++i)
+            q += snprintf(allowed + q, sizeof(allowed) - (size_t)q, i == 0 ? "%s" : ",%s", nam[i]);
+        Settings big;
+        CHECK(om::rptr::settingsApplyRead(&big, om::rptr::kCliRegionListAllowed, allowed));
+        CHECK(om::rptr::settingsApplyRead(&big, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&big, om::rptr::kCliRegionTree, raw));
+        CHECK(!big.regions.treeBad);
+        CHECK(big.regions.treeIncomplete);
+        CHECK(om::rptr::settingsRowValue(big, (int)SetRow::RegionsHeading, line, sizeof(line)));
+        CHECK_STR(line, "List may be incomplete (the repeater's reply is full)");
+    }
+
+    // --- ADD checks: every refusal names its reason; none sends anything ------------------------------
+    {
+        char why[96];
+        CHECK(om::rptr::regionAddCheck(tree.regions, "", why, sizeof(why)) ==
+              om::rptr::RegionAddCheck::Empty);
+        CHECK_STR(why, "Type a name first");
+        CHECK(om::rptr::regionAddCheck(tree.regions, "a b", why, sizeof(why)) ==
+              om::rptr::RegionAddCheck::BadChar);
+        char too_long[40];
+        memset(too_long, 'a', 30);
+        too_long[30] = '\0';
+        CHECK(om::rptr::regionAddCheck(tree.regions, too_long, why, sizeof(why)) ==
+              om::rptr::RegionAddCheck::TooLong);
+        CHECK(strstr(why, "29") != nullptr);
+        CHECK(om::rptr::regionAddCheck(tree.regions, "$private", why, sizeof(why)) ==
+              om::rptr::RegionAddCheck::Private);
+        CHECK_STR(why, "Private regions need keys on the repeater; not supported here");
+        CHECK(om::rptr::regionAddCheck(tree.regions, "a", why, sizeof(why)) ==
+              om::rptr::RegionAddCheck::Exists);
+        CHECK_STR(why, "#a already exists: use Move under…");
+        CHECK(om::rptr::regionAddCheck(tree.regions, "#a", why, sizeof(why)) ==
+              om::rptr::RegionAddCheck::Exists);   // '#' ignored, exactly like findByName
+        CHECK(om::rptr::regionAddCheck(tree.regions, "A", why, sizeof(why)) ==
+              om::rptr::RegionAddCheck::Ok);       // strcmp: case-sensitive, so "A" is new
+        Settings no_tree;
+        CHECK(om::rptr::regionAddCheck(no_tree.regions, "x", why, sizeof(why)) ==
+              om::rptr::RegionAddCheck::NotRead);
+    }
+    // 32 named tree nodes = the table is full (MAX_REGION_ENTRIES, RegionMap.h:8). Counted as the tree's
+    // non-wildcard lines; that is the only count the page can see.
+    {
+        char raw[700];
+        char allowed[256];
+        int  p = snprintf(raw, sizeof(raw), "*\n");
+        int  q = snprintf(allowed, sizeof(allowed), "*,");
+        for (int i = 0; i < 32; ++i) {
+            char nm[2];
+            nm[0] = i < 26 ? (char)('A' + i) : (char)('0' + (i - 26));
+            nm[1] = '\0';
+            // No " F": the flag is optional (RegionMap.cpp:296-303), and 32 flagged lines would not fit
+            // in the repeater's own 160-byte reply anyway.
+            p += snprintf(raw + p, sizeof(raw) - (size_t)p, " %s\n", nm);
+            q += snprintf(allowed + q, sizeof(allowed) - (size_t)q, "%s%s", i == 0 ? "" : ",", nm);
+        }
+        Settings full;
+        CHECK(om::rptr::settingsApplyRead(&full, om::rptr::kCliRegionListAllowed, allowed));
+        CHECK(om::rptr::settingsApplyRead(&full, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&full, om::rptr::kCliRegionTree, raw));
+        CHECK_EQ(om::rptr::regionTreeNameCount(full.regions), 32);
+        char why[96];
+        CHECK(om::rptr::regionAddCheck(full.regions, "new", why, sizeof(why)) ==
+              om::rptr::RegionAddCheck::Full);
+        CHECK_STR(why, "The repeater's 32-region table is full");
+    }
+
+    // --- MOVE picker: top level + every name EXCEPT self and its whole subtree (3-level case) --------
+    CHECK_EQ(om::rptr::regionParentPickCount(tree.regions, nullptr), 5);   // top + a,b,c,d (add)
+    CHECK_EQ(om::rptr::regionParentPickCount(tree.regions, "b"), 3);       // excludes b and c
+    const char* pn = nullptr;
+    bool        ptop = false;
+    CHECK(om::rptr::regionParentPickName(tree.regions, "b", 0, &pn, &ptop));
+    CHECK(ptop);
+    CHECK(om::rptr::regionParentPickName(tree.regions, "b", 1, &pn, &ptop));
+    CHECK(!ptop);
+    CHECK_STR(pn, "a");
+    CHECK(om::rptr::regionParentPickName(tree.regions, "b", 2, &pn, &ptop));
+    CHECK_STR(pn, "d");
+    CHECK(!om::rptr::regionParentPickName(tree.regions, "b", 3, &pn, &ptop));
+    CHECK_EQ(om::rptr::regionParentPickCount(tree.regions, "a"), 1);       // a,b,c,d are all its subtree
+    // Claude S528 review: a CUT list refuses Add (a hidden name would be moved) and every Move pick (a hidden
+    // descendant would make a loop); a complete one does not.
+    {
+        CHECK(om::rptr::regionTreeComplete(tree.regions));
+        Settings cut = tree;
+        cut.regions.incomplete = true;
+        CHECK(!om::rptr::regionTreeComplete(cut.regions));
+        char why[96];
+        CHECK(om::rptr::regionAddCheck(cut.regions, "zz", why, sizeof(why)) == om::rptr::RegionAddCheck::Cut);
+        CHECK(om::rptr::regionAddCheck(tree.regions, "zz", why, sizeof(why)) == om::rptr::RegionAddCheck::Ok);
+        const char* cn = nullptr;
+        bool        ctop = false;
+        CHECK(!om::rptr::regionParentPickName(cut.regions, "b", 0, &cn, &ctop));
+        CHECK(om::rptr::regionParentPickName(cut.regions, nullptr, 0, &cn, &ctop));   // the Add picker's read
+    }
+    CHECK(om::rptr::regionHasChildren(tree.regions, "a"));
+    CHECK(om::rptr::regionHasChildren(tree.regions, "b"));
+    CHECK(!om::rptr::regionHasChildren(tree.regions, "c"));
+    CHECK(!om::rptr::regionHasChildren(tree.regions, "d"));
+
+    // --- the round E command builders and their exact upstream answers --------------------------------
+    CHECK_EQ(om::rptr::cliRegionPut(line, sizeof(line), "si", nullptr), (int)strlen("region put #si"));
+    CHECK_STR(line, "region put #si");
+    CHECK(om::rptr::cliRegionPut(line, sizeof(line), "#si", "a") > 0);
+    CHECK_STR(line, "region put #si #a");
+    CHECK(om::rptr::cliRegionPut(line, sizeof(line), "si", "*") > 0);
+    CHECK_STR(line, "region put #si");
+    CHECK(om::rptr::cliRegionRemove(line, sizeof(line), "b") > 0);
+    CHECK_STR(line, "region remove b");
+    CHECK(om::rptr::cliRegionHome(line, sizeof(line), "b") > 0);
+    CHECK_STR(line, "region home b");
+    CHECK_EQ((int)om::rptr::regionCmdKind("region"), (int)RegionCmd::TreeRead);
+    CHECK_EQ((int)om::rptr::regionCmdKind("region put #si"), (int)RegionCmd::Put);
+    CHECK_EQ((int)om::rptr::regionCmdKind("region remove b"), (int)RegionCmd::Remove);
+    CHECK_EQ((int)om::rptr::regionCmdKind("region home b"), (int)RegionCmd::HomeSet);
+    CHECK(om::rptr::regionChangeAnswerOk(RegionCmd::Put, "OK - (flood allowed)"));
+    CHECK(!om::rptr::regionChangeAnswerOk(RegionCmd::Put, "OK"));
+    CHECK(om::rptr::regionChangeAnswerOk(RegionCmd::Remove, "OK"));
+    CHECK(om::rptr::regionChangeAnswerOk(RegionCmd::HomeSet, " home is now b"));
+    CHECK(!om::rptr::regionChangeAnswerOk(RegionCmd::HomeSet, "Err - unknown region"));
+
+    // Round E item 4: the denyf repair line exists ONLY for a region whose flood was OFF before the move.
+    CHECK_EQ(om::rptr::cliRegionMoveSecond(line, sizeof(line), "b", false), (int)strlen("region denyf b"));
+    CHECK_STR(line, "region denyf b");
+    CHECK_EQ(om::rptr::cliRegionMoveSecond(line, sizeof(line), "b", true), 0);
+    CHECK_STR(line, "");
+
+    // --- item 7: no builder and no name can ever produce `region load` or `region def` ---------------
+    strcpy(line, "region load");
+    CHECK_EQ(om::rptr::regionLineGuard(line, sizeof(line), (int)strlen(line)), 0);
+    CHECK_STR(line, "");
+    strcpy(line, "region load x");
+    CHECK_EQ(om::rptr::regionLineGuard(line, sizeof(line), (int)strlen(line)), 0);
+    CHECK_STR(line, "");
+    strcpy(line, "region def");
+    CHECK_EQ(om::rptr::regionLineGuard(line, sizeof(line), (int)strlen(line)), 0);
+    CHECK_STR(line, "");
+    strcpy(line, "region def a F");
+    CHECK_EQ(om::rptr::regionLineGuard(line, sizeof(line), (int)strlen(line)), 0);
+    CHECK_STR(line, "");
+    strcpy(line, "region allowf si");
+    CHECK_EQ(om::rptr::regionLineGuard(line, sizeof(line), (int)strlen(line)), (int)strlen("region allowf si"));
+    CHECK_STR(line, "region allowf si");
+    CHECK(om::rptr::cliRegionRemove(line, sizeof(line), "load") > 0);
+    CHECK_STR(line, "region remove load");
+    CHECK(om::rptr::cliRegionPut(line, sizeof(line), "load", "def") > 0);
+    CHECK_STR(line, "region put #load #def");
+
+    // --- the round E confirm sentences, exact ---------------------------------------------------------
+    CHECK(om::rptr::confirmRegionAddText(line, sizeof(line), "si", "a") > 0);
+    CHECK_STR(line, "Add #si under #a? New regions start with flood ON (the repeater's rule).");
+    CHECK(om::rptr::confirmRegionAddText(line, sizeof(line), "si", nullptr) > 0);
+    CHECK_STR(line, "Add #si at top level? New regions start with flood ON (the repeater's rule).");
+    CHECK(om::rptr::confirmRegionMoveText(line, sizeof(line), "si", "a", true) > 0);
+    CHECK_STR(line, "Move #si under #a? A move turns flood ON (it already is).");
+    CHECK(om::rptr::confirmRegionMoveText(line, sizeof(line), "si", "a", false) > 0);
+    CHECK_STR(line, "Move #si under #a? A move turns flood ON, so it is set back off right after (it is off now).");
+    CHECK(om::rptr::confirmRegionRemoveText(line, sizeof(line), "si", true, true) > 0);
+    CHECK(strstr(line, "Remove #si?") != nullptr);
+    CHECK(strstr(line, "default scope") != nullptr);
+    CHECK(strstr(line, "home region") != nullptr);
+    CHECK(om::rptr::confirmRegionHomeText(line, sizeof(line), "si", false) > 0);
+    CHECK_STR(line, "Make #si the home region? RAM only until Save regions.");
 }
 
 }  // namespace

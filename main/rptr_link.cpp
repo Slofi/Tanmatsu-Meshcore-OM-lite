@@ -67,11 +67,14 @@ uint32_t          s_settingsSerial = 0;
 rptr::CliPending  s_cli;
 int               s_readStep = 0;          // next line of the read ladder
 int               s_readStop = 0;          // where this pass stops (the whole ladder, or one row after a change)
-// S528 v113: the REGIONS section's own THREE-line ladder (allowed, denied, default), kept out of the login
-// ladder so a login still reads eight lines. A change to a list re-reads just the two lists; a default change
-// re-reads just the default; Enter on REGIONS (or `r`) reads all three.
+// S528 v113/v116: the REGIONS section's own FOUR-line ladder (allowed, denied, default, tree), kept out of
+// the login ladder so a login still reads eight lines. A flood switch re-reads just the two lists; a default
+// change just the default; put/remove/home re-read all four (nesting/home changed).
 int               s_regionStep = 0;
 int               s_regionStop = 0;
+// A move may be followed by the automatic `region denyf` (round E item 4). When that second line answers,
+// the flood branch below must read the TREE too, because the move re-parented the region.
+bool              s_regionRereadAll = false;
 bool              s_clock_sync = false;     // EST-470: send `clock sync` once after a login, as OM does
 char              s_second[64] = "";        // the second half of a change (`set lon`), sent only after an OK
 char              s_answer[96] = "";        // the repeater's last words, or "no answer"
@@ -510,6 +513,7 @@ bool loginStartByKey(const uint8_t* prefix6, const char* password) {
     s_readStop = 0;
     s_regionStep = 0;   // S528 v113: a fresh login starts with no region read queued
     s_regionStop = 0;
+    s_regionRereadAll = false;
     s_clock_sync = true;   // EST-470: the repeater's clock is synced right after the login, as OM does
     s_statusAsked = false;  // S526 v104: ...but only after the status request (statusRequest sets it)
     snprintf(s_sessionPassword, sizeof(s_sessionPassword), "%s", pw);
@@ -556,6 +560,7 @@ void logout() {
     s_readStop = 0;
     s_regionStep = 0;   // S528 v113: leaving the repeater drops the region read too
     s_regionStop = 0;
+    s_regionRereadAll = false;
     s_clock_sync = false;
     s_statusAsked = false;
     memset(s_sessionPassword, 0, sizeof(s_sessionPassword));
@@ -932,10 +937,11 @@ bool settingsReadStart(bool all) {
     // late window (16 s) — the page already says it is waiting.
     s_readStep = 0;
     s_readStop = all ? rptr::kSetReadCount : rptr::kSetReadLoginCount;
-    // S528 v113: `r` reads all means the REGIONS three lines too, at the END of this ladder. A login
+    // S528 v113: `r` reads all means the REGIONS four lines too, at the END of this ladder. A login
     // (all == false) never queues them, so the login stays at kSetReadLoginCount lines.
     s_regionStep = 0;
     s_regionStop = all ? rptr::kRegionReadCount : 0;
+    s_regionRereadAll = false;
     const int  lines = s_readStop;
     const bool held = s_cli.used;   // read under the lock; the log line below says whether the re-read waits
     unlock();
@@ -955,9 +961,10 @@ bool regionsReadStart() {
     }
     s_regionStep = 0;
     s_regionStop = rptr::kRegionReadCount;
+    s_regionRereadAll = false;
     const bool held = s_cli.used;
     unlock();
-    ESP_LOGI("rptr", "regions: reading allowed, denied and default%s", held ? " (after the line in flight)" : "");
+    ESP_LOGI("rptr", "regions: reading allowed, denied, default and the tree%s", held ? " (after the line in flight)" : "");
     return true;
 }
 
@@ -1067,6 +1074,9 @@ bool onCliAnswer(const meshcore::View& pkt) {
     // denyf/save. This keeps a successful default change out of the red-error look.
     if (!was_read && region_cmd != rptr::RegionCmd::None)
         bad = !rptr::regionChangeAnswerOk(region_cmd, reply.text);
+    // Round E: a successful move may be followed by the automatic denyf (sent by the generic second-line
+    // branch below). Remember that the tree must be read again when that second line answers.
+    if (!was_read && region_cmd == rptr::RegionCmd::Put && !bad) s_regionRereadAll = true;
     // A read's own text ("> RPT-Test-A") is not a notice: the VALUE is the feedback. An error on a read is.
     if (pw_line && pw_wants_old) {
         noteAnswer("the repeater wants the old password too, sending again", false);
@@ -1120,18 +1130,32 @@ bool onCliAnswer(const meshcore::View& pkt) {
             // with nothing to re-read.
             if (rptr::regionCmdIsFlood(region_cmd)) {
                 // S528 v113: allowf/denyf change RAM only. Mark the section unsaved on OK and re-read the
-                // TWO lists (the default did not change).
+                // TWO lists (the default did not change). Round E: when this is the automatic denyf after a
+                // move, read the TREE too (the move re-parented the region).
                 if (!bad) {
                     s_settings.regions.unsaved = true;
                     ++s_settingsSerial;
                 }
                 s_regionStep = 0;
-                s_regionStop = 2;
+                s_regionStop = s_regionRereadAll ? rptr::kRegionReadCount : 2;
+                s_regionRereadAll = false;
             } else if (region_cmd == rptr::RegionCmd::DefaultSet ||
                        region_cmd == rptr::RegionCmd::DefaultClear) {
                 // The default auto-saves on the repeater, so it is never an "unsaved" change; read just it back.
                 s_regionStep = 2;
                 s_regionStop = 3;
+            } else if (region_cmd == rptr::RegionCmd::Put ||
+                       region_cmd == rptr::RegionCmd::Remove ||
+                       region_cmd == rptr::RegionCmd::HomeSet) {
+                // Round E: add/move/remove/home change the tree (and home is RAM only, F7). An OK marks the
+                // section unsaved; a failure keeps the repeater's own Err on the glass. Read all four back.
+                if (!bad) {
+                    s_settings.regions.unsaved = true;
+                    ++s_settingsSerial;
+                }
+                s_regionStep = 0;
+                s_regionStop = rptr::kRegionReadCount;
+                s_regionRereadAll = false;
             } else if (region_cmd == rptr::RegionCmd::Save) {
                 // "OK" clears the mark; an "Err" answer is already on the glass (noteAnswer above) and keeps it.
                 if (!bad) {
