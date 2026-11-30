@@ -210,6 +210,13 @@ struct FoundList {
 // not, the real total is shown rather than the row count. `scanning` is listening || scanned.
 int headerText(char* out, size_t cap, int listed, int total, bool scanning, int answered);
 
+// S528 round F (F2): the names one remembered login for this repeater may be filed under, IN LOOKUP ORDER.
+// loginStartByKey files the record under the contact's name at login time, or the 3-byte hex prefix when the
+// repeater had no contact yet; an advert, a rename or a deleted/rebuilt contact can later make the two differ.
+// Every reader (RPTR Enter's prefill, RPTR 'r''s forget, Map › Manage) uses this one order so they cannot
+// drift. names[0] is the advertised name when it has one, names[1] is the hex prefix. Returns 1 or 2.
+int rptrRememberLookupNames(const Found& f, char names[2][kNameMax + 1]);
+
 // A discovery answer as the wire parser hands it over (see rptr_wire.h).
 struct ScanAnswer {
   uint32_t tag = 0;
@@ -554,7 +561,9 @@ int  regionTreeNameCount(const Regions& r);
 bool regionNameExists(const Regions& r, const char* name);   // strcmp, case-sensitive, '#' ignored
 bool regionHasChildren(const Regions& r, const char* name); // any deeper node before the next same-depth one
 // Client-side ADD checks (no send). 0 = OK; otherwise a plain sentence in `why`.
-enum class RegionAddCheck : uint8_t { Ok = 0, NotRead, Empty, TooLong, BadChar, Private, Exists, Full, Cut };
+// Round F adds Caret: the tree cannot carry '^' inside a name (upstream prints it as the home marker), so Add
+// refuses it rather than sending a name whose automatic re-read would blank the section.
+enum class RegionAddCheck : uint8_t { Ok = 0, NotRead, Empty, TooLong, BadChar, Private, Caret, Exists, Full, Cut };
 // Claude S528 review: Add and Move decide from the TREE (does the name exist? which nodes are descendants?).
 // A cut answer (Regions::incomplete) can hide a region: an Add of a hidden name would MOVE it and turn its
 // flood on (F2), a Move could nest a region under a hidden descendant (F3, a detached loop). So both are
@@ -565,6 +574,10 @@ RegionAddCheck regionAddCheck(const Regions& r, const char* typed, char* why, si
 // is the moved name; its whole subtree is left out (F3's cycle guard). nullptr = add (nothing excluded).
 int  regionParentPickCount(const Regions& r, const char* exclude);
 bool regionParentPickName(const Regions& r, const char* exclude, int pick, const char** name, bool* top);
+// S528 round F (F5): the picker's viewport. `visible` rows fit; keep `focus` inside that window and move the
+// window as little as possible (it does not jump when the focus moves within it). Returns the first row to
+// draw. Pure, so the page's geometry and the host test share one rule.
+int  regionListFirst(int first, int focus, int count, int visible);
 
 // The REGIONS rows: the dynamic slot label ("" for an empty slot), and the section's list arithmetic.
 // A slot past the parsed count is hidden, so AddRegion/SaveRegions' LIST positions follow the count while

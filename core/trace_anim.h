@@ -191,6 +191,63 @@ inline bool traceDashLit(int phase) {
     return p < kTraceDashOn;
 }
 
+// S528 round F (U4): clip a segment to the half-open rect [rx, rx+rw) x [ry, ry+rh) BEFORE stepping it.
+// A dotted leg between two antipodal positioned contacts is ~131 000 px at z9, i.e. one loop iteration per
+// pixel while that row is selected; after clipping the step count is at most the rect's diagonal. This is the
+// same integer Cohen-Sutherland arithmetic as Screen::line (main/screen.cpp), which lives behind the
+// framebuffer and is not reachable from the pure core. True when any part remains; on true both endpoints are
+// inside the rect (one pixel of each outside edge is brought to the edge).
+inline bool traceClipToRect(int* x0, int* y0, int* x1, int* y1, int rx, int ry, int rw, int rh) {
+    if (x0 == nullptr || y0 == nullptr || x1 == nullptr || y1 == nullptr) return false;
+    if (rw <= 0 || rh <= 0) return false;
+    const int cx1 = rx + rw;
+    const int cy1 = ry + rh;
+    enum : int { kLeft = 1, kRight = 2, kTop = 4, kBottom = 8 };
+    auto outcode = [&](int x, int y) {
+        int code = 0;
+        if (x < rx) code |= kLeft;
+        else if (x >= cx1) code |= kRight;
+        if (y < ry) code |= kTop;
+        else if (y >= cy1) code |= kBottom;
+        return code;
+    };
+    int a0 = outcode(*x0, *y0);
+    int a1 = outcode(*x1, *y1);
+    if ((a0 | a1) == 0) return true;
+    if ((a0 & a1) != 0) return false;   // both outside the same edge: nothing crosses the rect
+    const long long dx = (long long)*x1 - *x0;
+    const long long dy = (long long)*y1 - *y0;
+    for (int guard = 0; guard < 32; ++guard) {
+        if ((a0 | a1) == 0) break;
+        if ((a0 & a1) != 0) return false;
+        const int out = a0 != 0 ? a0 : a1;
+        long long x = 0, y = 0;
+        if (out & kTop) {
+            y = ry;
+            x = dx == 0 ? *x0 : (long long)*x0 + (long long)(ry - *y0) * dx / dy;
+        } else if (out & kBottom) {
+            y = cy1 - 1;
+            x = dx == 0 ? *x0 : (long long)*x0 + (long long)(cy1 - 1 - *y0) * dx / dy;
+        } else if (out & kLeft) {
+            x = rx;
+            y = dy == 0 ? *y0 : (long long)*y0 + (long long)(rx - *x0) * dy / dx;
+        } else {
+            x = cx1 - 1;
+            y = dy == 0 ? *y0 : (long long)*y0 + (long long)(cx1 - 1 - *x0) * dy / dx;
+        }
+        if (out == a0) {
+            *x0 = (int)x;
+            *y0 = (int)y;
+            a0 = outcode(*x0, *y0);
+        } else {
+            *x1 = (int)x;
+            *y1 = (int)y;
+            a1 = outcode(*x1, *y1);
+        }
+    }
+    return (a0 | a1) == 0;
+}
+
 // S528 (Filip, option a: "so some of the real path is still shown"): the legs of a SELECTED HEARD row's path.
 // The chain is sender, hop 0 .. hop count-1 (path order, last nearest us), me. Every KNOWN point is joined to the
 // previous known one: SOLID when they are neighbours in the real chain, BRIDGED (drawn dashed) when one or more

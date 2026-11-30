@@ -407,6 +407,26 @@ void rptrRememberName(const om::rptr::Found& f, char* out, size_t cap) {
         snprintf(out, cap, "%02x%02x%02x", f.prefix[0], f.prefix[1], f.prefix[2]);
 }
 
+// S528 round F (F2): the ONE remembered-login lookup for the three readers (RPTR Enter, RPTR 'r' forget,
+// Map › Manage). The name a login filed the record under can differ from the name the row advertises NOW:
+// the repeater had no contact when the login went out (the record is the 3-byte hex prefix), an advert
+// created/renamed the contact later, or the contact was deleted and rebuilt. So both names, in the one order
+// core/rptr_model.cpp's rptrRememberLookupNames() owns, are tried. On success `stored` is the name the record is
+// ACTUALLY under (what forget must remove) and `pw`, when wanted, is its password. Never logged.
+bool rptrRememberedLogin(const om::rptr::Found& f, char* stored, size_t storedCap, char* pw, size_t pwCap) {
+    if (stored != nullptr && storedCap > 0) stored[0] = '\0';
+    if (pw != nullptr && pwCap > 0) pw[0] = '\0';
+    char names[2][om::rptr::kNameMax + 1];
+    const int n = om::rptr::rptrRememberLookupNames(f, names);
+    for (int i = 0; i < n; ++i) {
+        if (!om::rptrlink::hasRemembered(names[i])) continue;
+        if (stored != nullptr && storedCap > 0) snprintf(stored, storedCap, "%s", names[i]);
+        if (pw == nullptr || pwCap == 0) return true;
+        return om::rptrlink::passwordFor(names[i], pw, pwCap);
+    }
+    return false;
+}
+
 // Listen for packets and put a beacon on the air every 10 s. Step 3a's whole purpose is to prove this path:
 // RX is proven by real mesh traffic appearing with a plausible RSSI/SNR, TX by the C6 ACKing the send.
 void radioTask(void*) {
@@ -4717,24 +4737,29 @@ extern "C" void app_main(void) {
                                 } else if (is_char && ch == 'r') {
                                     // S526 rE: 'r' forgets THAT row's remembered login. The contact (and
                                     // therefore the row) is deliberately NOT removed.
-                                    char name[40] = "";
-                                    bool row_ok = false;
+                                    char shown[40]  = "";
+                                    char stored[40] = "";
+                                    bool row_ok     = false;
+                                    bool found_ok   = false;
                                     {
                                         om::rptrlink::lock();
                                         if (g_rptr_focus >= 0 && g_rptr_focus < om::rptrlink::found().count) {
                                             const om::rptr::Found& f = om::rptrlink::found().rows[g_rptr_focus];
-                                            rptrRememberName(f, name, sizeof(name));
-                                            row_ok = true;
+                                            rptrRememberName(f, shown, sizeof(shown));
+                                            // F2: `stored` is the record actually found (name, else hex
+                                            // prefix); the forget below must remove THAT one.
+                                            found_ok = rptrRememberedLogin(f, stored, sizeof(stored), nullptr, 0);
+                                            row_ok   = true;
                                         }
                                         om::rptrlink::unlock();
                                     }
-                                    if (row_ok && om::rptrlink::hasRemembered(name)) {
-                                        snprintf(g_confirm_rptr_name, sizeof(g_confirm_rptr_name), "%s", name);
+                                    if (row_ok && found_ok) {
+                                        snprintf(g_confirm_rptr_name, sizeof(g_confirm_rptr_name), "%s", stored);
                                         snprintf(g_confirm_title, sizeof(g_confirm_title), "Forget login");
                                         snprintf(g_confirm_text, sizeof(g_confirm_text),
                                                  "Forget the stored password for %s? The repeater stays in your "
                                                  "contacts.",
-                                                 name);
+                                                 shown);
                                         snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Forget");
                                         g_confirm_danger = false;
                                         g_confirm_target = ConfirmTarget::RptrForgetLogin;
@@ -4742,35 +4767,37 @@ extern "C" void app_main(void) {
                                     } else {
                                         char notice[80];
                                         snprintf(notice, sizeof(notice), "No stored login for %s",
-                                                 row_ok ? name : "this repeater");
+                                                 row_ok ? shown : "this repeater");
                                         om::ui::noticeSet(notice, 3000);
                                     }
                                     dirty = true;
                                 } else if (k == tm::Key::Enter && n > 0) {
-                                    char     name[40] = "";
-                                    uint8_t  key[6]   = {};
+                                    uint8_t  key[6]       = {};
+                                    char     pw[om::rptr::kPasswordMax + 1] = "";
                                     bool     row_ok   = false;
+                                    bool     login_ok = false;
                                     {
                                         om::rptrlink::lock();
                                         if (g_rptr_focus >= 0 && g_rptr_focus < om::rptrlink::found().count) {
                                             const om::rptr::Found& f = om::rptrlink::found().rows[g_rptr_focus];
-                                            rptrRememberName(f, name, sizeof(name));
                                             memcpy(key, f.prefix, sizeof(key));
-                                            row_ok = true;
+                                            // F2: the advertised name first, then the 3-byte hex prefix the
+                                            // login may have filed it under; the ONE lookup rule.
+                                            login_ok = rptrRememberedLogin(f, nullptr, 0, pw, sizeof(pw));
+                                            row_ok   = true;
                                         }
                                         om::rptrlink::unlock();
                                     }
                                     // The L2 remembers the password per repeater: a known one is pre-filled and the
-                                    // page only shows its dots. passwordFor() is the one reader and it never logs.
+                                    // page only shows its dots. rptrRememberedLogin() is the one reader and it
+                                    // never logs.
                                     g_rptr_pw[0] = '\0';
                                     g_rptr_pw_len = 0;
                                     g_rptr_pw_cursor = 0;
-                                    if (row_ok && name[0] != '\0' && om::rptrlink::hasRemembered(name)) {
-                                        char pw[om::rptr::kPasswordMax + 1];
-                                        if (om::rptrlink::passwordFor(name, pw, sizeof(pw)))
-                                            g_rptr_pw_len =
-                                                (size_t)om::rptr::passwordFilter(pw, g_rptr_pw, sizeof(g_rptr_pw));
-                                    }
+                                    if (row_ok && login_ok)
+                                        g_rptr_pw_len =
+                                            (size_t)om::rptr::passwordFilter(pw, g_rptr_pw, sizeof(g_rptr_pw));
+                                    memset(pw, 0, sizeof(pw));
                                     g_rptr_pw_cursor = g_rptr_pw_len;   // a remembered password opens with the caret at its end
                                     if (row_ok) {
                                         memcpy(g_rptr_focus_key, key, sizeof(g_rptr_focus_key));
@@ -6234,8 +6261,9 @@ extern "C" void app_main(void) {
                                             // Part 4: switch to RPTR with this repeater focused, reusing the
                                             // page's own Enter state (key prefix + mode 1 + remembered password).
                                             int     at = -1;
-                                            char    rname[40] = "";
+                                            char    pw[om::rptr::kPasswordMax + 1] = "";
                                             uint8_t key6[6]   = {};
+                                            bool    login_ok  = false;
                                             {
                                                 om::rptrlink::lock();
                                                 const om::rptr::FoundList& fl = om::rptrlink::found();
@@ -6243,7 +6271,8 @@ extern "C" void app_main(void) {
                                                 if (at >= 0 && at < fl.count) {
                                                     const om::rptr::Found& f = fl.rows[at];
                                                     memcpy(key6, f.prefix, sizeof(key6));
-                                                    rptrRememberName(f, rname, sizeof(rname));
+                                                    // F2: same ONE lookup as RPTR Enter (name, then hex prefix).
+                                                    login_ok = rptrRememberedLogin(f, nullptr, 0, pw, sizeof(pw));
                                                 }
                                                 om::rptrlink::unlock();
                                             }
@@ -6259,12 +6288,10 @@ extern "C" void app_main(void) {
                                                 g_rptr_pw[0]           = '\0';
                                                 g_rptr_pw_len          = 0;
                                                 g_rptr_pw_cursor       = 0;
-                                                if (rname[0] != '\0' && om::rptrlink::hasRemembered(rname)) {
-                                                    char pw[om::rptr::kPasswordMax + 1];
-                                                    if (om::rptrlink::passwordFor(rname, pw, sizeof(pw)))
-                                                        g_rptr_pw_len = (size_t)om::rptr::passwordFilter(
-                                                            pw, g_rptr_pw, sizeof(g_rptr_pw));
-                                                }
+                                                if (login_ok)
+                                                    g_rptr_pw_len = (size_t)om::rptr::passwordFilter(
+                                                        pw, g_rptr_pw, sizeof(g_rptr_pw));
+                                                memset(pw, 0, sizeof(pw));
                                                 g_rptr_pw_cursor = g_rptr_pw_len;
                                                 map_menu_open    = false;
                                                 map_sheet        = 0;

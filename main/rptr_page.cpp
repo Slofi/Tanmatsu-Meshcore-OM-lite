@@ -196,6 +196,7 @@ constexpr int kSetFootY   = kSetAnswerY + 22;
 
 int s_status_scroll = 0;   // page-local, main task only, like s_rptr_first
 int s_set_first     = 0;   // S527 rB: the SETTINGS viewport's first row (30 rows no longer fit at once)
+int s_parent_first  = 0;   // S528 v117 round F: the parent picker's viewport's first row (F5)
 
 // One settings row: label left, the repeater's OWN value right, the gold focus band when it is the focus. A value
 // that has not been read yet is "…" - never a placeholder and never the L2's default.
@@ -222,8 +223,11 @@ void drawSetRow(Screen& s, const RptrView& v, int x, int rw, int row, int y0) {
     } else {
         snprintf(label, sizeof(label), "%s", om::rptr::setRowLabel(row));
     }
-    drawText(s, Face::Body, x, textBaseline(s, Face::Body, y0, kSetRowH), label,
-             focused ? kAccInk : kInk);
+    // S528 round F (F9): the label is CLIPPED to the space left of the value column (x + 150, with a 6 px
+    // gap), as the value already was. A long indented region name now ends in the shared ellipsis instead of
+    // being drawn over "flood on". drawTextClipped is UTF-8 aware and appends U+2026 when it cuts.
+    drawTextClipped(s, Face::Body, x, textBaseline(s, Face::Body, y0, kSetRowH), 150 - 6, label,
+                    focused ? kAccInk : kInk);
 
     char value[64] = "\xe2\x80\xa6";   // U+2026: "not read yet", the ticket's own glyph
     if (v.set != nullptr) {
@@ -311,22 +315,40 @@ void drawRegionMenu(Screen& s, const RptrView& v, int x, int rw, int top) {
 
 // The parent picker: "* top level" first, then the parsed names. For a move the core has already removed
 // the region itself and every descendant (F3). No free text.
+// S528 round F (F5): the picker is a VIEWPORT. At v116 it grew with every name (up to 33 rows after F1), so
+// from 11 regions the last choices, the focus ring and the "Enter chooses" hint were off screen while Down
+// still moved through them. The box now holds at most the rows that fit above the hint bar (10 at 800x480:
+// box_y 80, pane bottom 448, (448-80-38-22)/30 = 10), scrolls with the focus, and marks hidden rows.
 void drawRegionParentPicker(Screen& s, const RptrView& v, int x, int rw, int top) {
     if (v.set == nullptr) return;
     const om::rptr::Regions& regs = v.set->regions;
     const char* exclude = v.region_parent_exclude != nullptr ? v.region_parent_exclude : "";
     const int total = om::rptr::regionParentPickCount(regs, exclude);
     if (total <= 0) return;
-    const int row_h = 30;
+    const int row_h  = 30;
+    const int head_h = 38;   // title band; the first row starts at box_y + 30
+    const int foot_h = 22;   // the hint under the last row
     const int box_x = x - 10;
     const int box_y = top + 10;
     const int box_w = rw + 10;
-    const int box_h = 38 + total * row_h + 22;
+    const int pane_bot = kTmH - kTmHintH - 8;
+    int       visible  = (pane_bot - box_y - head_h - foot_h) / row_h;
+    if (visible < 1) visible = 1;
+    if (visible > total) visible = total;
+    const int first =
+        om::rptr::regionListFirst(s_parent_first, v.region_parent_pick_focus, total, visible);
+    s_parent_first = first;
+    const int box_h = head_h + visible * row_h + foot_h;
     s.fillRect(box_x, box_y, box_w, box_h, kFieldBg);
     s.frame(box_x, box_y, box_w, box_h, 2, kAcc);
     drawText(s, Face::Title, box_x + 12, box_y + 24, v.region_parent_move ? "Move under…" : "Add under…", kInk);
-    for (int i = 0; i < total; ++i) {
-        const int ry = box_y + 30 + i * row_h;
+    if (first > 0) {
+        char mark[24];
+        snprintf(mark, sizeof(mark), "\xE2\x86\x91 %d more", first);   // up arrow
+        drawTextRight(s, Face::Hint, box_x + box_w - 14, box_y + 24, mark, kDimmer);
+    }
+    for (int i = first; i < first + visible; ++i) {
+        const int ry = box_y + 30 + (i - first) * row_h;
         const bool focused = (i == v.region_parent_pick_focus);
         if (focused) {
             s.fillRect(box_x + 6, ry, box_w - 12, row_h, kSelBg);
@@ -342,6 +364,11 @@ void drawRegionParentPicker(Screen& s, const RptrView& v, int x, int rw, int top
             snprintf(label, sizeof(label), "#%s", name != nullptr ? name : "");
         drawTextClipped(s, Face::Row, box_x + 18, ry + 21, box_w - 36, label,
                         focused ? kAccInk : kInk);
+    }
+    if (first + visible < total) {
+        char mark[24];
+        snprintf(mark, sizeof(mark), "\xE2\x86\x93 %d more", total - (first + visible));   // down arrow
+        drawTextRight(s, Face::Hint, box_x + box_w - 14, box_y + box_h - 10, mark, kDimmer);
     }
     drawText(s, Face::Hint, box_x + 12, box_y + box_h - 10, "Enter chooses · Esc cancels", kDimmer);
 }

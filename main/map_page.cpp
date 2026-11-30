@@ -450,12 +450,16 @@ namespace {
 // across the whole route, so the pattern runs continuously through every corner. No float, no per-pixel length,
 // no blending: a lit step is one framebuffer write.
 void drawDottedSeg(Screen& s, int x0, int y0, int x1, int y1, uint16_t col, int* phase, int drawW) {
+    // S528 round F (U3): `phase` is dereferenced below; refuse a null one before anything reads it.
+    if (phase == nullptr) return;
+    // S528 round F (U4): clip to the map area BEFORE stepping. A bridged leg can run from beyond one screen
+    // edge to beyond the other (~131 000 px at z9), which used to cost one loop iteration per pixel; after
+    // this the step count is at most the rect's diagonal and every drawn step is inside the rect.
+    if (!traceClipToRect(&x0, &y0, &x1, &y1, kMapAreaX, kMapAreaY, drawW, kMapAreaH)) return;
     const int n = traceDashSteps(x0, y0, x1, y1);
     if (n <= 0) {
-        if (traceDashLit(*phase) && x0 >= kMapAreaX && x0 < kMapAreaX + drawW && y0 >= kMapAreaY &&
-            y0 < kMapAreaY + kMapAreaH)
-            s.px(x0, y0, col);
-        if (phase != nullptr) ++(*phase);
+        if (traceDashLit(*phase)) s.px(x0, y0, col);   // clipped: inside the rect
+        ++(*phase);
         return;
     }
     const int dx = x1 - x0, dy = y1 - y0;
@@ -463,8 +467,7 @@ void drawDottedSeg(Screen& s, int x0, int y0, int x1, int y1, uint16_t col, int*
         if (traceDashLit(*phase)) {
             const int x = x0 + (dx * i) / n;
             const int y = y0 + (dy * i) / n;
-            if (x >= kMapAreaX && x < kMapAreaX + drawW && y >= kMapAreaY && y < kMapAreaY + kMapAreaH)
-                s.px(x, y, col);
+            s.px(x, y, col);   // clipped: inside the rect
         }
         ++(*phase);
     }

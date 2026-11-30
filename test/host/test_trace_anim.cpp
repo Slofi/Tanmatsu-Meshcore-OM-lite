@@ -514,6 +514,66 @@ void testPathLegs() {
     }
 }
 
+// S528 round F (U4): the dotted leg is clipped to the map rect BEFORE stepping. These cases pin the crossing
+// part, the "fully outside" refusal, and the bound that makes the per-frame cost the rect, not the world.
+void testClipToRect() {
+    const int rx = 100, ry = 50, rw = 200, rh = 100;   // a map-sized rect
+    int x0 = 120, y0 = 60, x1 = 180, y1 = 120;
+    CHECK(om::ui::traceClipToRect(&x0, &y0, &x1, &y1, rx, ry, rw, rh));   // already inside
+    CHECK_EQ(x0, 120);
+    CHECK_EQ(y0, 60);
+    CHECK_EQ(x1, 180);
+    CHECK_EQ(y1, 120);
+
+    // Far outside to far outside, crossing the rect: only the crossing part survives.
+    x0 = -5000;
+    y0 = 100;
+    x1 = 5000;
+    y1 = 100;
+    CHECK(om::ui::traceClipToRect(&x0, &y0, &x1, &y1, rx, ry, rw, rh));
+    CHECK_EQ(y0, 100);
+    CHECK_EQ(y1, 100);
+    CHECK(x0 >= rx && x0 < rx + rw);
+    CHECK(x1 >= rx && x1 < rx + rw);
+    CHECK(x1 - x0 >= rw - 2);   // it spans the rect's width, not two pixels
+    CHECK(om::ui::traceDashSteps(x0, y0, x1, y1) <= 223);   // <= the 200x100 diagonal
+
+    // Fully outside the same edge: nothing.
+    x0 = 0;
+    y0 = 0;
+    x1 = 90;
+    y1 = 40;
+    CHECK(!om::ui::traceClipToRect(&x0, &y0, &x1, &y1, rx, ry, rw, rh));
+
+    // One end inside.
+    x0 = 0;
+    y0 = 100;
+    x1 = 200;
+    y1 = 100;
+    CHECK(om::ui::traceClipToRect(&x0, &y0, &x1, &y1, rx, ry, rw, rh));
+    CHECK_EQ(x0, 100);
+    CHECK_EQ(x1, 200);
+    CHECK_EQ(y0, 100);
+    CHECK_EQ(y1, 100);
+
+    // A world-scale diagonal through the rect: both ends land inside and the steps stay bounded.
+    x0 = -100000;
+    y0 = -100000;
+    x1 = 100000;
+    y1 = 100000;
+    CHECK(om::ui::traceClipToRect(&x0, &y0, &x1, &y1, rx, ry, rw, rh));
+    CHECK(x0 >= rx && x0 < rx + rw && y0 >= ry && y0 < ry + rh);
+    CHECK(x1 >= rx && x1 < rx + rw && y1 >= ry && y1 < ry + rh);
+    CHECK(om::ui::traceDashSteps(x0, y0, x1, y1) <= 223);
+
+    // A degenerate rect draws nothing.
+    x0 = 120;
+    y0 = 60;
+    x1 = 180;
+    y1 = 120;
+    CHECK(!om::ui::traceClipToRect(&x0, &y0, &x1, &y1, rx, ry, 0, rh));
+}
+
 int main() {
     testPathLegs();
     testScreenPointInvariant();
@@ -526,6 +586,7 @@ int main() {
     testRouteEndsAtMe();
     testPrepareRouteEndsAtMe();
     testBoldOffset();
+    testClipToRect();
     testTypeColours();
     if (g_failures != 0) {
         printf("test_trace_anim: %d checks, %d failures\n", g_checks, g_failures);

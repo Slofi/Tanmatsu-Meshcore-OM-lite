@@ -194,6 +194,23 @@ int headerText(char* out, size_t cap, int listed, int total, bool scanning, int 
   return n > 0 && (size_t)n < cap ? n : 0;
 }
 
+// S528 round F (F2): the lookup order, in ONE place. The login (rptr_link.cpp loginStartByKey) files the
+// record under the contact's name at that moment, or under the 3-byte hex prefix when the repeater had no
+// contact row yet. Either can be the one that exists later (login before an advert, a rename, a rebuilt row
+// after a contact delete), so every reader tries BOTH, name first. The record itself is unchanged: no NVS
+// format change.
+int rptrRememberLookupNames(const Found& f, char names[2][kNameMax + 1]) {
+  if (names == nullptr) return 0;
+  int n = 0;
+  if (f.name[0] != '\0') {
+    snprintf(names[n], (size_t)kNameMax + 1, "%s", f.name);
+    ++n;
+  }
+  snprintf(names[n], (size_t)kNameMax + 1, "%02x%02x%02x", f.prefix[0], f.prefix[1], f.prefix[2]);
+  ++n;
+  return n;
+}
+
 int FoundList::answeredCount() const {
   int n = 0;
   for (int i = 0; i < count; ++i)
@@ -771,6 +788,9 @@ const RegionNode* regionTreeFind(const Regions& r, const char* name) {
 //   <depth spaces><name without '#'>[^][ F]\n
 // It cannot print a cycle (F3), so a name that `region list` reports but the tree never reaches is a
 // DISAGREEMENT and takes the round C note path (the raw tree, no guessed row).
+// S528 round F: a CUT tree is not a disagreement. BufStream::write (RegionMap.cpp:14-19) allows at most 159
+// characters, so a cut reply either ends inside a line or fills the payload. Its complete lines are still
+// validated here; if they parse, the caller keeps the two lists' rows (F6) and the tree data is dropped.
 bool regionTreeParse(Regions* r) {
   r->treeCount      = 0;
   r->treeBad        = false;
@@ -783,18 +803,25 @@ bool regionTreeParse(Regions* r) {
     return false;
   }
   const size_t len = strlen(r->treeRaw);
-  // A cut reply either stops inside a line or ends within one maximum line of the 160-byte buffer.
-  r->treeIncomplete = (r->treeRaw[len - 1] != '\n') ||
-                      len + (size_t)kRegionTreeLineMax >= (size_t)kRegionReplyBytes;
+  // S528 round F (F4): RegionMap.cpp:14-19 writes into reply[160] through BufStream, one byte at a time,
+  // and refuses the byte that would land at index 159 (so the text is at most 159 chars). A cut reply
+  // therefore stops inside a line, OR fills the payload exactly, where a complete node could have been the
+  // one dropped. The old "+ one maximum line" term called every tree of 95+ bytes full (a complete 112-byte one
+  // included). The LISTS keep their conservative test (regionRebuild): a list SKIPS a name that does not fit
+  // (RegionMap.cpp:337) and leaves no trace, so one maximum name near the end may indeed be missing.
+  r->treeIncomplete = (r->treeRaw[len - 1] != '\n') || len >= (size_t)kRegionReplyBytes - 1;
 
   const char* p         = r->treeRaw;
   int         prevDepth = -1;
   int         homes     = 0;
   while (*p != '\0') {
     const char* eol = strchr(p, '\n');
-    if (eol == nullptr) {   // the BufStream cut the last line (F1)
-      r->treeBad = true;
-      return false;
+    if (eol == nullptr) {   // the BufStream cut the last line
+      if (!r->treeIncomplete) {   // only a reply F4 calls cut may have a missing final newline
+        r->treeBad = true;
+        return false;
+      }
+      break;   // the partial line is not a node; every complete line above was validated
     }
     int depth = 0;
     while (p + depth < eol && p[depth] == ' ') ++depth;
@@ -802,9 +829,19 @@ bool regionTreeParse(Regions* r) {
       r->treeBad = true;
       return false;
     }
-    const char* q       = p + depth;
+    const char* q      = p + depth;
+    // S528 round F (F3): upstream prints the home marker as a trailing '^' ON the name
+    // (`"%s%s F\n", skip_hash(name), id == home_id ? "^" : ""`, RegionMap.cpp:294-302). So '^' is the home
+    // marker ONLY as the name token's last character; a '^' anywhere else is part of the name, because
+    // RegionMap's alphabet (u >= 'A') allows it. "A^B F" is the region A^B with no home; "A^B^ F" is A^B
+    // and home. The old scan stopped at the first '^' and then found B after it, calling the whole tree bad.
     const char* nameEnd = q;
-    while (nameEnd < eol && *nameEnd != '^' && *nameEnd != ' ') ++nameEnd;
+    while (nameEnd < eol && *nameEnd != ' ') ++nameEnd;   // the whole token, up to the " F" or the newline
+    bool home = false;
+    if (nameEnd > q && nameEnd[-1] == '^') {
+      home = true;
+      --nameEnd;   // the '^' is the marker, not part of the name
+    }
     const size_t nlen = (size_t)(nameEnd - q);
     if (nlen == 0 || nlen > (size_t)kRegionNameMax) {
       r->treeBad = true;
@@ -819,24 +856,16 @@ bool regionTreeParse(Regions* r) {
         }
       }
     }
-    bool home = false;
-    if (nameEnd < eol && *nameEnd == '^') {
-      home = true;
-      ++nameEnd;
-    }
+    const char* after = nameEnd;
+    if (home) ++after;   // step over the '^' the writer put between the name and " F"
     bool flood = false;
-    if (nameEnd < eol) {
-      if (nameEnd + 2 == eol && nameEnd[0] == ' ' && nameEnd[1] == 'F') {
+    if (after < eol) {
+      if (after + 2 == eol && after[0] == ' ' && after[1] == 'F') {
         flood = true;
-        nameEnd += 2;
       } else {
         r->treeBad = true;
         return false;
       }
-    }
-    if (nameEnd != eol) {
-      r->treeBad = true;
-      return false;
     }
     if (r->treeCount == 0) {
       if (depth != 0 || nlen != 1 || q[0] != '*') {   // the wildcard is first at depth 0 (F1)
@@ -848,6 +877,13 @@ bool regionTreeParse(Regions* r) {
       return false;
     }
 
+    // S528 round F (F1): a 160-byte answer holds 53 one-byte node lines (159 chars), but the array is 33
+    // entries. Refuse BEFORE touching r->tree[r->treeCount]; without this the writes land in whatever follows
+    // the static Settings object (ASan: "0 bytes after global variable 's'", a 72-byte RegionNode each).
+    if (r->treeCount >= kMaxRegionTreeNodes) {
+      r->treeBad = true;
+      return false;
+    }
     RegionNode& nd = r->tree[r->treeCount];
     nd             = RegionNode();
     memcpy(nd.name, q, nlen);
@@ -886,6 +922,17 @@ bool regionTreeParse(Regions* r) {
     ++r->treeCount;
     prevDepth = depth;
     p         = eol + 1;
+  }
+  if (r->treeIncomplete) {
+    // S528 round F (F6): the reply was cut (F4) but every complete line parsed. The missing tail can hold
+    // names, parents and the '^', so NONE of this tree is used for the rows: the two lists stay the source
+    // (flood state only, no nesting, no home). `incomplete` keeps Add and Move off and the heading says why.
+    // The next full read replaces this; there is no retry here.
+    r->treeCount   = 0;
+    r->homeKnown   = false;
+    r->hasHome     = false;
+    r->homeName[0] = '\0';
+    return true;
   }
   if (r->treeCount == 0) {
     r->treeBad = true;
@@ -997,15 +1044,24 @@ bool regionRebuild(Regions* r) {
     }
   }
   if (r->haveTree) {
-    if (!regionTreeParse(r) || !regionTreeMatchesLists(*r)) {
+    if (!regionTreeParse(r)) {
       r->treeBad = true;
       snprintf(r->note, sizeof(r->note), "%s", r->treeRaw);
       r->noteBad = true;
       return false;
     }
-    // The tree has its own "may have been cut" test (one maximum line from 160); it shares the heading's
-    // one incomplete sentence with the lists (round C's exact text).
-    if (r->treeIncomplete) r->incomplete = true;
+    if (r->treeIncomplete) {
+      // S528 round F (F6): ONLY the tree was cut; both lists parsed above. The rows below come from the
+      // lists alone (regionTreeParse dropped the partial tree), and the heading says "may be incomplete".
+      // The tree cannot be matched against the lists: its missing tail may name nodes, so a mismatch would
+      // be a fact about the cut, not about the repeater. A malformed COMPLETE line already returned above.
+      r->incomplete = true;
+    } else if (!regionTreeMatchesLists(*r)) {
+      r->treeBad = true;
+      snprintf(r->note, sizeof(r->note), "%s", r->treeRaw);
+      r->noteBad = true;
+      return false;
+    }
   }
 
   // The wildcard row first (RegionMap.cpp:321-325 writes it first), then the allowed names, then the
@@ -1291,6 +1347,14 @@ RegionAddCheck regionAddCheck(const Regions& r, const char* typed, char* why, si
       snprintf(why, cap, "Private regions need keys on the repeater; not supported here");
     return RegionAddCheck::Private;
   }
+  // S528 round F (F3): the one printable char the tree cannot carry. Upstream prints the home marker as a
+  // trailing '^' on the name, so a region we created as "a^b" would come back as "a^b F" and a later tree
+  // read would be ambiguous. Refuse it here, before anything goes on the air.
+  if (strchr(name, '^') != nullptr) {
+    if (why != nullptr && cap > 0)
+      snprintf(why, cap, "'^' is not allowed (the repeater's tree uses it to mark the home region)");
+    return RegionAddCheck::Caret;
+  }
   size_t n = 0;
   for (const char* p = name; *p != '\0'; ++p) {
     ++n;
@@ -1339,9 +1403,12 @@ bool regionParentPickName(const Regions& r, const char* exclude, int pick, const
   }
   const char* ex = exclude;
   if (ex != nullptr && ex[0] == '#') ++ex;
+  // S528 round F (F1) defence in depth: the parser refuses > kMaxRegionTreeNodes now, but these loops must
+  // never read past the fixed array even if a Regions were built some other way.
+  const int treeCount = r.treeCount < kMaxRegionTreeNodes ? r.treeCount : kMaxRegionTreeNodes;
   int ex_index = -1;
   if (ex != nullptr && ex[0] != '\0') {
-    for (int i = 0; i < r.treeCount; ++i) {
+    for (int i = 0; i < treeCount; ++i) {
       if (strcmp(r.tree[i].name, ex) == 0) {
         ex_index = i;
         break;
@@ -1350,7 +1417,7 @@ bool regionParentPickName(const Regions& r, const char* exclude, int pick, const
   }
   int ex_depth = ex_index >= 0 ? r.tree[ex_index].depth : -1;
   int n        = 1;
-  for (int i = 1; i < r.treeCount; ++i) {
+  for (int i = 1; i < treeCount; ++i) {
     // F3: moving a region under itself or under its own descendant detaches a loop. Skip the whole
     // subtree (the tree is depth-first, so it is contiguous).
     if (ex_index >= 0 && (i == ex_index || (i > ex_index && r.tree[i].depth > ex_depth))) continue;
@@ -1369,9 +1436,10 @@ int regionParentPickCount(const Regions& r, const char* exclude) {
   int n = 1;   // "* top level"
   const char* ex = exclude;
   if (ex != nullptr && ex[0] == '#') ++ex;
+  const int treeCount = r.treeCount < kMaxRegionTreeNodes ? r.treeCount : kMaxRegionTreeNodes;   // F1
   int ex_index = -1;
   if (ex != nullptr && ex[0] != '\0') {
-    for (int i = 0; i < r.treeCount; ++i) {
+    for (int i = 0; i < treeCount; ++i) {
       if (strcmp(r.tree[i].name, ex) == 0) {
         ex_index = i;
         break;
@@ -1379,11 +1447,24 @@ int regionParentPickCount(const Regions& r, const char* exclude) {
     }
   }
   const int ex_depth = ex_index >= 0 ? r.tree[ex_index].depth : -1;
-  for (int i = 1; i < r.treeCount; ++i) {
+  for (int i = 1; i < treeCount; ++i) {
     if (ex_index >= 0 && (i == ex_index || (i > ex_index && r.tree[i].depth > ex_depth))) continue;
     ++n;
   }
   return n;
+}
+
+// S528 round F (F5): keep the focus in a window of `visible` rows with the least movement; the window does
+// not jump while the focus moves inside it. The page's picker and the host test use the same rule.
+int regionListFirst(int first, int focus, int count, int visible) {
+  if (count <= 0 || visible <= 0) return 0;
+  if (first > count - visible) first = count - visible;
+  if (first < 0) first = 0;
+  if (focus < 0) focus = 0;
+  if (focus >= count) focus = count - 1;
+  if (focus < first) first = focus;
+  if (focus >= first + visible) first = focus - visible + 1;
+  return first;
 }
 
 int regionSelectableCount(const Regions& r) {
@@ -1557,12 +1638,13 @@ int confirmRegionRemoveText(char* out, size_t cap, const char* name, bool is_def
   if (out == nullptr || cap == 0) return 0;
   out[0] = '\0';
   if (!regionNameValid(name)) return 0;
-  char effects[96] = "";
-  if (is_default) snprintf(effects + strlen(effects), sizeof(effects) - strlen(effects),
-                           " It is the default scope, so the default becomes <null>.");
-  if (is_home) snprintf(effects + strlen(effects), sizeof(effects) - strlen(effects),
-                        " It is the home region, so there is no home region.");
-  const int n = snprintf(out, cap, "Remove #%s?%s Save regions makes it survive a reboot.", name, effects);
+  // S528 round F (F8): build into the FINAL buffer, so the two effect sentences can never be cut. The old
+  // effects[96] held 107 bytes when the region was both default and home and lost "home region." mid-word.
+  // Longest possible: "Remove #" + 30 + "?" + both sentences + " Save regions..." = 186 bytes; the caller's
+  // buffer is 224.
+  const char* def = is_default ? " It is the default scope, so the default becomes <null>." : "";
+  const char* home = is_home ? " It is the home region, so there is no home region." : "";
+  const int n = snprintf(out, cap, "Remove #%s?%s%s Save regions makes it survive a reboot.", name, def, home);
   return n > 0 && (size_t)n < cap ? n : 0;
 }
 

@@ -1737,15 +1737,44 @@ void testRptrRegions() {
     CHECK(disagree.regions.noteBad);
     CHECK_STR(disagree.regions.note, "* F\n a F\n  ghost F\n");
 
-    // A cut tree (no final newline, as BufStream leaves it) is refused, never read as a node.
+    // S528 round F (F6): a CUT tree (no final newline, as BufStream leaves it) whose complete lines parse
+    // is no longer the raw-note path: both lists parsed, so their rows are kept, with no nesting and no home,
+    // and the heading says the list may be incomplete. Add and Move stay off (v116's rule).
     Settings cut;
     CHECK(om::rptr::settingsApplyRead(&cut, om::rptr::kCliRegionListAllowed, "*,a"));
     CHECK(om::rptr::settingsApplyRead(&cut, om::rptr::kCliRegionListDenied, "-none-"));
-    CHECK(!om::rptr::settingsApplyRead(&cut, om::rptr::kCliRegionTree, "* F\n a"));
-    CHECK(cut.regions.noteBad);
-    CHECK_STR(cut.regions.note, "* F\n a");
+    CHECK(om::rptr::settingsApplyRead(&cut, om::rptr::kCliRegionTree, "* F\n a"));
+    CHECK(cut.regions.treeIncomplete);
+    CHECK(cut.regions.incomplete);
+    CHECK(!cut.regions.treeBad);
+    CHECK(!cut.regions.noteBad);
+    CHECK_STR(cut.regions.note, "");
+    CHECK(!cut.regions.homeKnown);      // the partial tree is dropped: no home guessed
+    CHECK_EQ(cut.regions.treeCount, 0);
+    CHECK_EQ(cut.regions.count, 2);     // wildcard + a, from the lists
+    CHECK_EQ(cut.regions.rows[1].depth, 0);
+    CHECK(!cut.regions.rows[1].home);
+    CHECK(om::rptr::settingsRowValue(cut, (int)SetRow::RegionsHeading, line, sizeof(line)));
+    CHECK_STR(line, "List may be incomplete (the repeater's reply is full)");
+    {
+        char why[96];
+        CHECK(om::rptr::regionAddCheck(cut.regions, "zz", why, sizeof(why)) ==
+              om::rptr::RegionAddCheck::Cut);
+    }
 
-    // A tree within one maximum line (65 bytes) of 160 may have lost a whole node: incomplete.
+    // A cut tree with a MALFORMED complete line is still the raw-note path (the cut does not excuse it).
+    Settings cutbad;
+    CHECK(om::rptr::settingsApplyRead(&cutbad, om::rptr::kCliRegionListAllowed, "*,a"));
+    CHECK(om::rptr::settingsApplyRead(&cutbad, om::rptr::kCliRegionListDenied, "-none-"));
+    CHECK(!om::rptr::settingsApplyRead(&cutbad, om::rptr::kCliRegionTree, "* F\n  \n a"));
+    CHECK(cutbad.regions.treeBad);
+    CHECK(cutbad.regions.noteBad);
+    CHECK_STR(cutbad.regions.note, "* F\n  \n a");
+    CHECK_EQ(cutbad.regions.count, 0);
+
+    // S528 round F (F4): a COMPLETE tree longer than the old 95-byte threshold is not "full". Four 29-byte
+    // names at growing depth make a 142-byte tree that ends in a newline; BufStream would have written all of
+    // it. The old "+ one maximum line" test called this cut.
     {
         char nam[4][30];
         for (int i = 0; i < 4; ++i) {
@@ -1762,14 +1791,17 @@ void testRptrRegions() {
         q += snprintf(allowed + q, sizeof(allowed) - (size_t)q, "*,");
         for (int i = 0; i < 4; ++i)
             q += snprintf(allowed + q, sizeof(allowed) - (size_t)q, i == 0 ? "%s" : ",%s", nam[i]);
+        CHECK_EQ((int)strlen(raw), 142);
         Settings big;
         CHECK(om::rptr::settingsApplyRead(&big, om::rptr::kCliRegionListAllowed, allowed));
         CHECK(om::rptr::settingsApplyRead(&big, om::rptr::kCliRegionListDenied, "-none-"));
         CHECK(om::rptr::settingsApplyRead(&big, om::rptr::kCliRegionTree, raw));
         CHECK(!big.regions.treeBad);
-        CHECK(big.regions.treeIncomplete);
+        CHECK(!big.regions.treeIncomplete);   // 142 of 159 bytes
+        CHECK(!big.regions.incomplete);
+        CHECK_EQ(big.regions.treeCount, 5);
         CHECK(om::rptr::settingsRowValue(big, (int)SetRow::RegionsHeading, line, sizeof(line)));
-        CHECK_STR(line, "List may be incomplete (the repeater's reply is full)");
+        CHECK_STR(line, "5 regions");
     }
 
     // --- ADD checks: every refusal names its reason; none sends anything ------------------------------
@@ -1924,6 +1956,182 @@ void testRptrRegions() {
     CHECK(strstr(line, "home region") != nullptr);
     CHECK(om::rptr::confirmRegionHomeText(line, sizeof(line), "si", false) > 0);
     CHECK_STR(line, "Make #si the home region? RAM only until Save regions.");
+
+    // ================================================================================= S528 v117 round F
+    // --- F1: a 53-node tree (158 bytes, a legal flat depth-1 chain) must be REFUSED, never written past
+    // tree[33]. The ASan stage of this suite is the memory proof; treeCount pins the refusal in -O2 too.
+    {
+        char raw[400];
+        int  p = snprintf(raw, sizeof(raw), "*\n");
+        for (int i = 0; i < 52; ++i) {
+            const char nm = i < 26 ? (char)('A' + i) : (char)('a' + (i - 26));
+            p += snprintf(raw + p, sizeof(raw) - (size_t)p, " %c\n", nm);
+        }
+        CHECK_EQ(p, 158);
+        Settings many;
+        CHECK(om::rptr::settingsApplyRead(&many, om::rptr::kCliRegionListAllowed, "*,A"));
+        CHECK(om::rptr::settingsApplyRead(&many, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(!om::rptr::settingsApplyRead(&many, om::rptr::kCliRegionTree, raw));
+        CHECK(many.regions.treeBad);
+        CHECK(!many.regions.treeIncomplete);   // 158 bytes, ends in a newline: not the F4 cut case
+        CHECK(many.regions.noteBad);
+        CHECK_STR(many.regions.note, raw);
+        CHECK_EQ(many.regions.count, 0);
+        CHECK(many.regions.treeCount <= om::rptr::kMaxRegionTreeNodes);
+    }
+
+    // --- F4: a COMPLETE 112-byte 12-region tree is not "full" and not cut; the rows and the ordinary heading
+    // are shown. (The sweep measured this at 112 bytes with 12 regions.)
+    {
+        char raw[400];
+        char allowed[200];
+        int  p = snprintf(raw, sizeof(raw), "*\n");
+        int  q = snprintf(allowed, sizeof(allowed), "*");
+        for (int i = 0; i < 12; ++i) {
+            p += snprintf(raw + p, sizeof(raw) - (size_t)p, " rgn%03d%s\n", i, i < 7 ? " F" : "");
+            q += snprintf(allowed + q, sizeof(allowed) - (size_t)q, ",rgn%03d", i);
+        }
+        CHECK_EQ((int)strlen(raw), 112);
+        Settings complete;
+        CHECK(om::rptr::settingsApplyRead(&complete, om::rptr::kCliRegionListAllowed, allowed));
+        CHECK(om::rptr::settingsApplyRead(&complete, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&complete, om::rptr::kCliRegionTree, raw));
+        CHECK(!complete.regions.treeBad);
+        CHECK(!complete.regions.treeIncomplete);
+        CHECK(!complete.regions.incomplete);
+        CHECK_EQ(complete.regions.treeCount, 13);
+        CHECK_EQ(complete.regions.count, 8);
+        CHECK_EQ(complete.regions.more, 5);
+        CHECK(om::rptr::settingsRowValue(complete, (int)SetRow::RegionsHeading, line, sizeof(line)));
+        CHECK_STR(line, "13 regions · +5 more");
+    }
+
+    // --- F4 + F6: a tree that exactly fills BufStream's 159-character payload (19 regions, 12 of them " F")
+    // is cut (F4), and because both lists parsed its ROWS survive (F6): 8 rows, 12 more, incomplete, no
+    // nesting and no home. The old code dropped every row (count 0) here.
+    {
+        char raw[400];
+        char allowed[200];
+        int  p = snprintf(raw, sizeof(raw), "*\n");
+        int  q = snprintf(allowed, sizeof(allowed), "*");
+        for (int i = 0; i < 19; ++i) {
+            p += snprintf(raw + p, sizeof(raw) - (size_t)p, " rgn%02d%s\n", i, i < 12 ? " F" : "");
+            q += snprintf(allowed + q, sizeof(allowed) - (size_t)q, ",rgn%02d", i);
+        }
+        CHECK_EQ((int)strlen(raw), 159);
+        CHECK_EQ((int)strlen(allowed), 115);
+        CHECK_EQ(raw[158], '\n');
+        Settings full;
+        CHECK(om::rptr::settingsApplyRead(&full, om::rptr::kCliRegionListAllowed, allowed));
+        CHECK(om::rptr::settingsApplyRead(&full, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&full, om::rptr::kCliRegionTree, raw));
+        CHECK(full.regions.treeIncomplete);
+        CHECK(full.regions.incomplete);
+        CHECK(!full.regions.treeBad);
+        CHECK(!full.regions.noteBad);
+        CHECK_EQ(full.regions.count, 8);     // NOT 0
+        CHECK_EQ(full.regions.more, 12);
+        CHECK_EQ(full.regions.treeCount, 0); // the cut tree is not used for depth/home
+        CHECK(!full.regions.homeKnown);
+        CHECK_EQ(full.regions.rows[1].depth, 0);
+        CHECK(!full.regions.rows[1].home);
+        CHECK(om::rptr::settingsRowValue(full, (int)SetRow::RegionsHeading, line, sizeof(line)));
+        CHECK_STR(line, "List may be incomplete (the repeater's reply is full)");
+    }
+
+    // --- F3: '^' is the home marker ONLY as the name token's LAST character. "A^B F" is the region A^B;
+    // "si^ F" is si and home; "A^B^" is A^B and home. A repeater configured elsewhere with A^B parses.
+    {
+        Settings caret;
+        CHECK(om::rptr::settingsApplyRead(&caret, om::rptr::kCliRegionListAllowed, "*,A^B"));
+        CHECK(om::rptr::settingsApplyRead(&caret, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&caret, om::rptr::kCliRegionTree, "* F\n A^B F\n"));
+        CHECK(!caret.regions.treeBad);
+        CHECK_EQ(caret.regions.treeCount, 2);
+        CHECK_STR(caret.regions.tree[1].name, "A^B");
+        CHECK(!caret.regions.tree[1].home);
+        CHECK(caret.regions.tree[1].floodOn);
+        CHECK(caret.regions.homeKnown);
+        CHECK(!caret.regions.hasHome);
+
+        Settings si_home;
+        CHECK(om::rptr::settingsApplyRead(&si_home, om::rptr::kCliRegionListAllowed, "*,si"));
+        CHECK(om::rptr::settingsApplyRead(&si_home, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&si_home, om::rptr::kCliRegionTree, "*\n si^ F\n"));
+        CHECK(!si_home.regions.treeBad);
+        CHECK_STR(si_home.regions.tree[1].name, "si");
+        CHECK(si_home.regions.tree[1].home);
+        CHECK_STR(si_home.regions.homeName, "si");
+
+        Settings both;
+        CHECK(om::rptr::settingsApplyRead(&both, om::rptr::kCliRegionListAllowed, "*,A^B"));
+        CHECK(om::rptr::settingsApplyRead(&both, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&both, om::rptr::kCliRegionTree, "*\n A^B^\n"));
+        CHECK(!both.regions.treeBad);
+        CHECK_STR(both.regions.tree[1].name, "A^B");
+        CHECK(both.regions.tree[1].home);
+        CHECK_STR(both.regions.homeName, "A^B");
+    }
+    {
+        char why[96];
+        CHECK(om::rptr::regionAddCheck(tree.regions, "a^b", why, sizeof(why)) ==
+              om::rptr::RegionAddCheck::Caret);
+        CHECK_STR(why, "'^' is not allowed (the repeater's tree uses it to mark the home region)");
+    }
+
+    // --- F8: both Remove-effect sentences survive, with the longest name the Add check allows (30 bytes).
+    {
+        char long_name[31];
+        memset(long_name, 'a', 30);
+        long_name[30] = '\0';
+        char text[256];
+        CHECK(om::rptr::confirmRegionRemoveText(text, sizeof(text), long_name, true, true) > 0);
+        CHECK(strstr(text, "It is the default scope, so the default becomes <null>.") != nullptr);
+        CHECK(strstr(text, "It is the home region, so there is no home region.") != nullptr);
+        CHECK(strstr(text, "Save regions makes it survive a reboot.") != nullptr);
+        CHECK_EQ(text[strlen(text) - 1], '.');
+        CHECK_EQ((int)strlen(text), 186);
+    }
+
+    // --- F2: the ONE remembered-login lookup order. The login files the record under the contact name, or
+    // the 3-byte hex prefix when the repeater had no contact yet; every reader tries name first, then hex.
+    {
+        om::rptr::Found f;
+        f.prefix[0] = 0xa1;
+        f.prefix[1] = 0xb2;
+        f.prefix[2] = 0xc3;
+        snprintf(f.name, sizeof(f.name), "Argus");
+        char names[2][om::rptr::kNameMax + 1];
+        CHECK_EQ(om::rptr::rptrRememberLookupNames(f, names), 2);
+        CHECK_STR(names[0], "Argus");
+        CHECK_STR(names[1], "a1b2c3");
+        f.name[0] = '\0';
+        CHECK_EQ(om::rptr::rptrRememberLookupNames(f, names), 1);
+        CHECK_STR(names[0], "a1b2c3");
+        f.prefix[0] = 0x00;
+        f.prefix[1] = 0x0f;
+        f.prefix[2] = 0xff;
+        CHECK_EQ(om::rptr::rptrRememberLookupNames(f, names), 1);
+        CHECK_STR(names[0], "000fff");
+    }
+
+    // --- F5: the picker viewport keeps the focus in a window of `visible` rows with the least movement.
+    // At 800x480 the parent picker fits 10 rows ((448 - 80 - 38 - 22) / 30).
+    {
+        CHECK_EQ(om::rptr::regionListFirst(0, 0, 18, 10), 0);
+        CHECK_EQ(om::rptr::regionListFirst(0, 9, 18, 10), 0);    // still inside the first window
+        CHECK_EQ(om::rptr::regionListFirst(0, 10, 18, 10), 1);   // one row down
+        CHECK_EQ(om::rptr::regionListFirst(1, 10, 18, 10), 1);   // no jump while inside
+        CHECK_EQ(om::rptr::regionListFirst(8, 17, 18, 10), 8);   // last row: the window ends there
+        CHECK_EQ(om::rptr::regionListFirst(8, 7, 18, 10), 7);    // focus above the window pulls it up
+        CHECK_EQ(om::rptr::regionListFirst(0, 0, 5, 10), 0);     // fewer rows than fit
+        CHECK_EQ(om::rptr::regionListFirst(3, 2, 4, 10), 0);     // a stale first is clamped
+        for (int focus = 0; focus < 18; ++focus) {
+            const int first = om::rptr::regionListFirst(0, focus, 18, 10);
+            CHECK(focus >= first && focus < first + 10);
+            CHECK(first >= 0 && first + 10 <= 18);
+        }
+    }
 }
 
 }  // namespace

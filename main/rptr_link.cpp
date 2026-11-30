@@ -516,6 +516,9 @@ bool loginStartByKey(const uint8_t* prefix6, const char* password) {
     s_regionRereadAll = false;
     s_clock_sync = true;   // EST-470: the repeater's clock is synced right after the login, as OM does
     s_statusAsked = false;  // S526 v104: ...but only after the status request (statusRequest sets it)
+    // S528 round F (U1): a NEW target starts with no second half left over. A stale automatic `region denyf`
+    // (or `set lon`) from the previous session must never ride on an unrelated answer on this repeater.
+    s_second[0] = '\0';
     snprintf(s_sessionPassword, sizeof(s_sessionPassword), "%s", pw);
     s_pwTwoArg = false;
     s_answer[0] = '\0';
@@ -1120,8 +1123,12 @@ bool onCliAnswer(const meshcore::View& pkt) {
             snprintf(next, sizeof(next), "%s", s_second);
             s_second[0] = '\0';
             if (!sendCliLocked(next, (int)row, false, nowMs())) {
-                snprintf(s_second, sizeof(s_second), "%s", next);   // radio busy: try again on the next answer
-                noteAnswer("the second line is waiting for the radio", true);
+                // S528 round F (U2): DROP it. Keeping it meant the next unrelated OK (a flood toggle, a read)
+                // would send this stale line. The only second halves are `set lon` and the automatic
+                // `region denyf`; neither carries a password, and the page shows the error look.
+                char msg[128];   // room for the text + the line; noteAnswer then fits s_answer
+                snprintf(msg, sizeof(msg), "Second line not sent (radio busy): %s", next);
+                noteAnswer(msg, true);
             }
         } else if (!was_read) {
             s_second[0] = '\0';
