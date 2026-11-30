@@ -56,6 +56,11 @@ uint32_t          s_statusDeadlineMs = 0;
 int               s_contactRepeaters = 0;
 int               s_missingLogged = -1;
 
+// S527 rA: the Map's PING slot. Deliberately separate from the session above: pingStart() never writes
+// s_haveTarget/s_targetKey/s_targetSecret/s_login/s_status. One ping at a time (s_ping.pending).
+PingState s_ping;
+uint32_t  s_pingSerial = 0;
+
 // EST-470: part 2a's settings. ONE CLI line in flight, one read ladder, one last answer for the glass.
 rptr::Settings    s_settings;
 uint32_t          s_settingsSerial = 0;
@@ -209,6 +214,51 @@ const mc::Contact* contactForKey(const uint8_t pub[meshcore::kPubKeyBytes]) {
     return nullptr;
 }
 
+// S527 rA: a parsed status answer becomes the ping slot's result. The caller has already proved the packet
+// opened with the ping secret and parsed; this only stores it, notes the node as heard this boot, and logs the
+// ONE answer line (name prefix + rtt + uptime, never a key).
+bool notePingAnswered(const uint8_t key[meshcore::kPubKeyBytes], const rptr::Status& st,
+                      const meshcore::View& pkt, int signal_dbm) {
+    char     name[40];
+    uint32_t rtt = 0;
+    uint32_t up  = 0;
+    lock();
+    if (!s_ping.pending) {
+        unlock();
+        return false;
+    }
+    const uint32_t at = nowMs();
+    rtt = at - s_ping.sent_ms;
+    s_ping.status      = st;
+    s_ping.status.atMs = at;
+    s_ping.status.rttMs = rtt;
+    s_ping.status.haveRtt = true;
+    s_ping.pending    = false;
+    s_ping.answered   = true;
+    s_ping.timed_out  = false;
+    s_ping.cancelled  = false;
+    s_ping.hops       = (uint8_t)pkt.hash_count;
+    s_ping.hash_size  = (uint8_t)(pkt.hash_count > 0 ? pkt.hash_size : 0);
+    s_ping.signal_dbm = (signal_dbm >= -128 && signal_dbm <= 127) ? (int8_t)signal_dbm : (int8_t)0;
+    s_ping.have_signal = signal_dbm != 0;
+    s_ping.rtt_ms     = rtt;
+    s_ping.have_rtt   = true;
+    s_ping.fp         = meshcore::frameFingerprint(pkt);
+    snprintf(name, sizeof(name), "%s", s_ping.name);
+    up = st.uptimeSec;
+    ++s_pingSerial;
+    unlock();
+
+    // The RESPONSE/PATH from this repeater's FULL key is a packet verified from the air this boot.
+    {
+        mc::StoreLock l;
+        mc::contactsNoteBootHeard(mc::contacts(), key, at);
+    }
+    ESP_LOGI("rptr", "ping %.20s: answer rtt %lu ms, up %lu s", name, (unsigned long)rtt,
+             (unsigned long)up);
+    return true;
+}
+
 }  // namespace
 
 void begin() {
@@ -297,6 +347,15 @@ void tick() {
     if (s_statusPending && (int32_t)(nowMs() - s_statusDeadlineMs) >= 0) {
         s_statusPending = false;   // one honest "no answer yet" on the page; r tries again
         ESP_LOGW("rptr", "status: no answer within %lu ms", (unsigned long)(s_statusDeadlineMs - s_statusSentMs));
+    }
+    // S527 rA: the map ping's own deadline. It touches nothing of the session's status slot.
+    if (s_ping.pending && (int32_t)(nowMs() - s_ping.deadline_ms) >= 0) {
+        s_ping.pending   = false;
+        s_ping.timed_out = true;
+        s_ping.have_rtt  = false;
+        ++s_pingSerial;
+        ESP_LOGI("rptr", "ping %.20s: no status reply within %lu ms", s_ping.name,
+                 (unsigned long)(s_ping.deadline_ms - s_ping.sent_ms));
     }
     // EST-470 item 4 / S516 (EST-474): ONE line at a time. A lost answer changes NOTHING on the repeater's side,
     // so the row keeps the value it was READ as. S516 adds the late window: a line that meets its deadline stays
@@ -522,6 +581,95 @@ bool statusRequest() {
     return queued;
 }
 
+// S527 rA: a status request that does NOT log in and does NOT touch the RPTR session. Upstream matches a REQ
+// only against the repeater's ACL, and this device enters that ACL only by a login at some earlier time; the
+// sheet's timeout text says exactly that. Route: DIRECT when the contact has a known out_path, else FLOOD, the
+// same rule buildStatusRequest's callers already use.
+bool pingStart(const uint8_t pub[meshcore::kPubKeyBytes], const char* name) {
+    if (pub == nullptr) return false;
+    lock();
+    if (s_ping.pending) {
+        unlock();
+        return false;   // one at a time; the page says "Ping already running"
+    }
+    unlock();
+
+    meshcore::Identity self;
+    if (!mc::selfIdentity(&self)) return false;
+    uint8_t secret[meshcore::kSecretBytes];
+    if (!meshcore::identitySharedSecret(self, pub, secret)) return false;
+
+    uint8_t path[meshcore::kMaxPath];
+    uint8_t path_len = 0xFF;
+    {
+        mc::StoreLock l;
+        const mc::Contact* c = contactForKey(pub);
+        if (c != nullptr && c->out_path_len != mc::kOutPathUnknown) {
+            path_len           = c->out_path_len;
+            const size_t bytes = (size_t)(path_len & 63) * (size_t)((path_len >> 6) + 1);
+            if (bytes > 0) memcpy(path, c->out_path, bytes);
+        }
+    }
+
+    uint8_t      frame[128];
+    const size_t n = rptr::buildStatusRequest(self, pub, secret, uniqueTimestamp(), esp_random(),
+                                              path_len == 0xFF ? nullptr : path, path_len, frame,
+                                              sizeof(frame));
+    if (n == 0) return false;
+
+    lock();
+    s_ping = PingState();
+    memcpy(s_ping.key, pub, sizeof(s_ping.key));
+    memcpy(s_ping.secret, secret, sizeof(s_ping.secret));
+    snprintf(s_ping.name, sizeof(s_ping.name), "%s", name != nullptr && name[0] != '\0' ? name : "repeater");
+    s_ping.sent_ms     = nowMs();
+    s_ping.deadline_ms = s_ping.sent_ms + rptr::requestDeadlineMs(kEstimateMs, 0, rptr::kStatusMinMs);
+    s_ping.pending     = true;
+    ++s_pingSerial;
+    const char* route = path_len == 0xFF ? "flood" : "direct";
+    char        shown[40];
+    snprintf(shown, sizeof(shown), "%s", s_ping.name);
+    unlock();
+
+    if (!mc::queueRptrFrame(frame, n)) {
+        lock();
+        s_ping.pending = false;
+        ++s_pingSerial;
+        unlock();
+        return false;
+    }
+    ESP_LOGI("rptr", "ping %.20s: sent (%s, deadline %lu ms)", shown, route,
+             (unsigned long)rptr::requestDeadlineMs(kEstimateMs, 0, rptr::kStatusMinMs));
+    return true;
+}
+
+bool pingActive() {
+    lock();
+    const bool on = s_ping.pending;
+    unlock();
+    return on;
+}
+
+void pingCancel() {
+    lock();
+    if (s_ping.pending) {
+        s_ping.pending   = false;
+        s_ping.cancelled = true;   // one quiet late-answer log is still allowed
+        ++s_pingSerial;
+        ESP_LOGI("rptr", "ping %.20s: stopped waiting", s_ping.name);
+    }
+    unlock();
+}
+
+uint32_t pingSerial() {
+    lock();
+    const uint32_t s = s_pingSerial;
+    unlock();
+    return s;
+}
+
+const PingState& ping() { return s_ping; }
+
 void onControl(const meshcore::View& pkt, int signal_dbm) {
     lock();
     const uint32_t tag = s_found.tag;
@@ -577,7 +725,43 @@ void onControl(const meshcore::View& pkt, int signal_dbm) {
 
 bool handleReply(const uint8_t* plain, size_t plain_len, bool login_busy, bool status_pending);
 
-bool onResponse(const meshcore::View& pkt) {
+bool onResponse(const meshcore::View& pkt, int signal_dbm) {
+    meshcore::Identity self;
+    if (!mc::selfIdentity(&self)) return false;
+
+    // ---- S527 rA: the PING slot is offered FIRST. It only consumes a packet that really parses as a status
+    // answer, so a LOGIN answer sealed for the same key still reaches the session. `routePingReply` is the
+    // host-tested rule; the two real proofs (opens with the ping secret, parses as status) are made here.
+    bool    ping_pending   = false;
+    bool    ping_cancelled = false;
+    uint8_t ping_key[rptr::kPubKeyBytes] = {};
+    uint8_t ping_secret[meshcore::kSecretBytes] = {};
+    lock();
+    ping_pending   = s_ping.pending;
+    ping_cancelled = s_ping.cancelled;
+    memcpy(ping_key, s_ping.key, sizeof(ping_key));
+    memcpy(ping_secret, s_ping.secret, sizeof(ping_secret));
+    unlock();
+    if ((ping_pending || ping_cancelled) && pkt.payload_len >= 2 && pkt.payload[1] == ping_key[0]) {
+        uint8_t plain[meshcore::kMaxPayload];
+        size_t  plain_len = 0;
+        if (rptr::openResponse(self, ping_key, ping_secret, pkt, plain, sizeof(plain), &plain_len)) {
+            rptr::Status st;
+            if (rptr::parseStatusAnswer(plain, plain_len, &st)) {
+                if (ping_pending && notePingAnswered(ping_key, st, pkt, signal_dbm)) return true;
+                if (ping_cancelled) {
+                    // Esc closed the sheet: drop it quietly, ONE line, and let the session have its chance.
+                    lock();
+                    s_ping.cancelled = false;
+                    ++s_pingSerial;
+                    unlock();
+                    ESP_LOGI("rptr", "ping: late answer after Esc dropped");
+                }
+            }
+        }
+    }
+
+    // ---- the session's own slot, unchanged.
     lock();
     const bool login_busy = s_login.busy();
     const bool status_pending = s_statusPending;
@@ -590,12 +774,14 @@ bool onResponse(const meshcore::View& pkt) {
     if (!have) return false;
     if (pkt.payload_len < 2 || pkt.payload[1] != key[0]) return false;
 
-    meshcore::Identity self;
-    if (!mc::selfIdentity(&self)) return false;
-
     uint8_t plain[meshcore::kMaxPayload];
     size_t plain_len = 0;
     if (!rptr::openResponse(self, key, secret, pkt, plain, sizeof(plain), &plain_len)) return false;
+    // S527 rA: a RESPONSE that decrypts with the session target's FULL key was verified from the air this boot.
+    {
+        mc::StoreLock l;
+        mc::contactsNoteBootHeard(mc::contacts(), key, nowMs());
+    }
     return handleReply(plain, plain_len, login_busy, status_pending);
 }
 
@@ -647,7 +833,40 @@ bool handleReply(const uint8_t* plain, size_t plain_len, bool login_busy, bool s
 // login is answered with a PATH packet (route back + the RESPONSE as its extra) and PATH packets were only offered
 // to the contact table, where a scanned repeater is not. The login target's own key is tried here; the route it
 // carries is kept for the next request, and an embedded RESPONSE goes to the same parser as a RESPONSE datagram.
-bool onPathReply(const meshcore::View& pkt) {
+bool onPathReply(const meshcore::View& pkt, int signal_dbm) {
+    meshcore::Identity self;
+    if (!mc::selfIdentity(&self)) return false;
+    static meshcore::DmPath p;   // radio task only; large (extra buffer), so not on its stack
+
+    // ---- S527 rA: the PING slot gets the first look at a PATH too. A flooded ping is answered exactly like a
+    // flooded login (MyMesh.cpp:602-606: a PATH whose extra is the RESPONSE). Only a parseable status answer
+    // is consumed, so the session's login reply cannot be swallowed.
+    bool    ping_pending   = false;
+    bool    ping_cancelled = false;
+    uint8_t ping_key[rptr::kPubKeyBytes] = {};
+    lock();
+    ping_pending   = s_ping.pending;
+    ping_cancelled = s_ping.cancelled;
+    memcpy(ping_key, s_ping.key, sizeof(ping_key));
+    unlock();
+    if ((ping_pending || ping_cancelled) && pkt.payload_len >= 2 && pkt.payload[1] == ping_key[0]) {
+        p = meshcore::DmPath{};
+        if (meshcore::dmOpenPath(self, pkt, ping_key, 1, &p) && p.extra_type == rptr::kTypeResponse) {
+            rptr::Status st;
+            if (rptr::parseStatusAnswer(p.extra, p.extra_len, &st)) {
+                if (ping_pending && notePingAnswered(ping_key, st, pkt, signal_dbm)) return true;
+                if (ping_cancelled) {
+                    lock();
+                    s_ping.cancelled = false;
+                    ++s_pingSerial;
+                    unlock();
+                    ESP_LOGI("rptr", "ping: late PATH answer after Esc dropped");
+                }
+            }
+        }
+    }
+
+    // ---- the session's own PATH, unchanged.
     lock();
     const bool login_busy     = s_login.busy();
     const bool status_pending = s_statusPending;
@@ -658,11 +877,13 @@ bool onPathReply(const meshcore::View& pkt) {
     if (!have) return false;
     if (pkt.payload_len < 2 || pkt.payload[1] != key[0]) return false;
 
-    meshcore::Identity self;
-    if (!mc::selfIdentity(&self)) return false;
-    static meshcore::DmPath p;   // radio task only; large (extra buffer), so not on its stack
     p = meshcore::DmPath{};
     if (!meshcore::dmOpenPath(self, pkt, key, 1, &p)) return false;
+    // S527 rA: this PATH decrypted with the session target's full key — a verified receive this boot.
+    {
+        mc::StoreLock l;
+        mc::contactsNoteBootHeard(mc::contacts(), key, nowMs());
+    }
 
     lock();
     if (p.out_path_len != 0xFF) {
@@ -749,6 +970,12 @@ bool onCliAnswer(const meshcore::View& pkt) {
 
     rptr::CliReply reply;
     if (!rptr::parseCliReply(plain, plain_len, &reply)) return false;   // a PLAIN text: the DM code's
+
+    // S527 rA: this CLI answer decrypted with the login target's FULL key — a verified receive this boot.
+    {
+        mc::StoreLock l;
+        mc::contactsNoteBootHeard(mc::contacts(), key, nowMs());
+    }
 
     lock();
     const bool    pending = s_cli.used;

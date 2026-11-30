@@ -15,6 +15,7 @@
 
 #include "mc_wire.h"
 #include "rptr_model.h"
+#include "rptr_ping.h"   // S527 rA: the separate ping slot's pure routing/sheet rules
 
 namespace om {
 namespace rptrlink {
@@ -22,6 +23,28 @@ namespace rptrlink {
 using rptr::FoundList;
 using rptr::LoginMachine;
 using rptr::Status;
+
+// S527 rA: the SEPARATE ping slot (Map > NODES > a repeater > Ping). It never changes s_haveTarget,
+// s_targetKey, s_login or s_status: a status request without a login is its own small piece of state.
+struct PingState {
+    bool     pending   = false;
+    bool     answered  = false;
+    bool     timed_out = false;
+    bool     cancelled = false;
+    char     name[40]  = "";
+    uint8_t  key[meshcore::kPubKeyBytes] = {};
+    uint8_t  secret[meshcore::kSecretBytes] = {};
+    rptr::Status status;
+    uint8_t  hops      = 0;
+    uint8_t  hash_size = 0;
+    int8_t   signal_dbm = 0;
+    bool     have_signal = false;
+    uint32_t rtt_ms    = 0;
+    bool     have_rtt  = false;
+    uint32_t fp        = 0;   // the answer's rx row (a PATH draws from it)
+    uint32_t sent_ms   = 0;
+    uint32_t deadline_ms = 0;
+};
 
 void begin();       // load the remembered passwords + the switch
 void tick();        // scan window, login deadline, status deadline (main task loop)
@@ -34,10 +57,19 @@ bool loginStart(int found_index, const char* password);
 void logout();
 bool statusRequest();                               // refresh the open repeater's status
 
-// Receive hooks, called by mc_link's radio task.
+// S527 rA: the SEPARATE ping (status request without a login). One at a time. `pingStart` derives the
+// secret and the stored route from the contact itself and never touches the session.
+bool pingStart(const uint8_t pub[meshcore::kPubKeyBytes], const char* name);
+bool pingActive();          // locks internally; true while a ping waits for its answer
+void pingCancel();          // Esc/close: stop waiting, keep secrets only for one quiet late-answer log
+uint32_t pingSerial();      // locks internally; bumps on every answer/timeout/cancel
+const PingState& ping();    // lock() must be held
+
+// Receive hooks, called by mc_link's radio task. `signal_dbm` is OUR receive signal (0 = unknown); the
+// ping answer's sheet prints it when known.
 void onControl(const meshcore::View& pkt, int signal_dbm);
-bool onResponse(const meshcore::View& pkt);         // true when it was ours
-bool onPathReply(const meshcore::View& pkt);       // S514: a PATH from the login target (route + embedded RESPONSE)
+bool onResponse(const meshcore::View& pkt, int signal_dbm);         // true when it was ours (session or ping)
+bool onPathReply(const meshcore::View& pkt, int signal_dbm);       // S514: a PATH from the login/ping target
 
 // Snapshot accessors: copy under the lock, then draw from the copy. `status_now_ms` is the caller's millis.
 void lock();

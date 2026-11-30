@@ -57,6 +57,7 @@ MSGLED="$(mktemp /tmp/tm-message-led.XXXXXX)"
 WIFIBOOT="$(mktemp /tmp/tm-wifi-boot.XXXXXX)"
 RXLOG="$(mktemp /tmp/tm-rx-log.XXXXXX)"
 MAPFOCUS="$(mktemp /tmp/tm-map-focus.XXXXXX)"
+MAPPANEL="$(mktemp /tmp/tm-map-panel.XXXXXX)"
 RXPATH="$(mktemp /tmp/tm-rx-path.XXXXXX)"
 SCREENPOWER="$(mktemp /tmp/tm-screen-power.XXXXXX)"
 TRACEANIM="$(mktemp /tmp/tm-trace-anim.XXXXXX)"
@@ -65,7 +66,7 @@ RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -602,6 +603,15 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
     ../../core/rx_log.cpp \
     -o "$MAPFOCUS"
 "$MAPFOCUS"
+
+# S527 rA: the Map panel's NODES tab. Newest boot_heard_ms first (never-heard rows out, no-position rows in),
+# the selection following a node's KEY when a newer advert inserts above it, the four age words, and the
+# repeater/other Enter menus. mc_store.cpp is the real store; map_panel/rx_menu are pure headers.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_map_panel.cpp \
+    ../../core/mc_store.cpp \
+    -o "$MAPPANEL"
+"$MAPPANEL"
 
 # S525: the power button's tap/hold rules (core/screen_power.h) and the goodbye phrase's id. A short tap toggles
 # on the RELEASE, a release with no press seen is ignored, a 250 ms hold gives PowerOff exactly ONCE (also while

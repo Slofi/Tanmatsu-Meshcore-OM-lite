@@ -67,6 +67,11 @@ struct Contact {
     // a width mismatch whole), so a row restored after a restart has 0 and the UI falls back to
     // signalDbmFromSnrX10(snr_x10), the documented conversion of the stored field.
     int16_t  signal_dbm = 0;
+    // S527 rA: our millis when this node was last heard FROM THE AIR in THIS boot (0 = not heard this boot).
+    // RAM only, exactly like signal_dbm above: no file or NVS record has a slot for it (contact_blob.h keeps
+    // its record width, node_store/radio.bin/NVS use that same record), so a row restored after a restart
+    // starts at 0 and only a verified receive raises it again.
+    uint32_t boot_heard_ms = 0;
     bool     favourite = false;
     // S515/EST-461: NEW = the row was created by the first verified advert of a key that was not in the table
     // (contactsUpsert's insert branch only — never a refresh, never a row restored from NVS/SD). It sorts
@@ -151,6 +156,19 @@ size_t contactsFreshCount(const ContactStore& s);
 
 // "2 in the last hour": how many were heard within `window_s` of `now`.
 size_t contactsHeardWithin(const ContactStore& s, uint32_t now, uint32_t window_s);
+
+// S527 rA: a packet from this full key was verified from the air in THIS boot. Sets boot_heard_ms on the
+// matching row only; a key that is not in the table changes nothing. `now_ms` is our monotonic millis and is
+// clamped to 1, because 0 is the "not heard this boot" value. Returns true when a row was found.
+bool contactsNoteBootHeard(ContactStore& s, const uint8_t pub[32], uint32_t now_ms);
+
+// S527 rA: the NODES list's order — every row heard THIS boot, newest boot_heard_ms first. Never-heard rows are
+// left out; rows WITHOUT a position are included. Equal millis keep the store order. Writes indices, returns
+// how many. This is a different order from contactsOrder(): the user's decision (2026-11-30) is literally
+// "heard this boot", not "favourite/fresh/last advert".
+size_t contactsBootHeardOrder(const ContactStore& s, int* out, size_t max_out);
+// The same rule's count, without sorting: the title line shows "NODES N" on BOTH tabs.
+size_t contactsBootHeardCount(const ContactStore& s);
 
 // ---- S513/EST-441: a contact is born ONLY from a verified advert --------------------------------------------------
 // A DM log's name is `dm-<pubkey[0..3] 8 hex>.log`, so a thread restored from the card knows four bytes of its

@@ -128,8 +128,9 @@ void testListFocus() {
     CHECK_EQ(actsel(true, MapFocus::List, tm::Key::Enter), MapAction::OpenMenu);   // S526: only WITH a selection
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Tab), MapAction::FocusMap);
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Esc), MapAction::ClosePanel);   // S526: nothing selected = close
-    CHECK_EQ(act(true, MapFocus::List, tm::Key::Left), MapAction::None);
-    CHECK_EQ(act(true, MapFocus::List, tm::Key::Right), MapAction::None);
+    // S527 rA: the LIST's Left/Right switch the panel tab; the MAP's still pan (checked in testMapFocus).
+    CHECK_EQ(act(true, MapFocus::List, tm::Key::Left), MapAction::TabPrev);
+    CHECK_EQ(act(true, MapFocus::List, tm::Key::Right), MapAction::TabNext);
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Char, 'd'), MapAction::ClosePanel);
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Char, 'p'), MapAction::None);   // the LIST owns Up/Down/Enter
 }

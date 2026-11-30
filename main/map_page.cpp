@@ -14,6 +14,7 @@
 #include "map_pack.h"     // worldPxXForLon/worldPxYForLat: the raw projection for path points
 #include "mc_link.h"      // StoreLock: the node table and the HEARD ring are written by the radio task
 #include "map_nodes.h"    // S515/EST-466: projection, culling, the label greedy
+#include "map_panel.h"    // S527 rA: the NODES tab's age/hop/type text and its key-following order
 #include "map_view.h"
 #include "nodes_page.h"   // drawTextClipped, drawTextRightClipped, nodeTypeColour
 #include "rx_path.h"      // S524 r5: hash -> positioned hop (whole-route rule)
@@ -529,10 +530,88 @@ void drawPanel(Screen& s, const MapView& v, int drawW) {
     if (v.list_focus) s.fillRect(x0 + 1, kMapAreaY + kHeardHeaderH - 2, kMapPanelW - 1, 2, kAcc);
 
     const size_t count = (v.rx != nullptr) ? mc::rxLogViewCount(*v.rx, v.show_all) : 0;
+    const int    nodes_count = v.nodes_count;
 
-    char head[32];
+    // S527 rA: ONE title line, both tabs. The active one is kInk (the panel's lit colour), the other kDimmer
+    // (its unlit colour); NODES sits right-aligned so a longer "HEARD 12 · all" can never hide it.
+    char head[28];
+    char nhead[16];
     snprintf(head, sizeof(head), "HEARD %u%s", (unsigned)count, v.show_all ? " \xC2\xB7 all" : "");
-    drawText(s, Face::Hint, x0 + 8, textBaseline(s, Face::Hint, kMapAreaY, kHeardHeaderH), head, kInk);
+    snprintf(nhead, sizeof(nhead), "NODES %d", nodes_count);
+    const int   hb = textBaseline(s, Face::Hint, kMapAreaY, kHeardHeaderH);
+    const Font* hf = fontFor(Face::Hint);
+    const int   nw = (hf != nullptr && hf->ready()) ? hf->textWidth(nhead) : 42;
+    const int   nx = x0 + kMapPanelW - 6 - nw;
+    const int   hmax = nx - (x0 + 7) - 6;
+    if (hmax > 4)
+        drawTextClipped(s, Face::Hint, x0 + 7, hb, hmax, head, v.tab == 0 ? (uint16_t)kInk : (uint16_t)kDimmer);
+    drawText(s, Face::Hint, nx, hb, nhead, v.tab == 1 ? (uint16_t)kInk : (uint16_t)kDimmer);
+
+    // S527 rA: the NODES tab. Every contact heard from the air this boot, newest first; rows without a position
+    // are listed too and carry a small "no pos" mark.
+    if (v.tab == 1) {
+        if (nodes_count <= 0 || v.store == nullptr || v.nodes_order == nullptr || v.store->c == nullptr) {
+            drawTextClipped(s, Face::Hint, x0 + 10, textBaseline(s, Face::Hint, kMapAreaY + kHeardHeaderH, 30),
+                            kMapPanelW - 20, "No nodes heard this boot", kDimmer);
+            return;
+        }
+        const int total = nodes_count > (int)v.store->count ? (int)v.store->count : nodes_count;
+        const int sel = v.nodes_sel < 0 ? 0 : (v.nodes_sel >= total ? total - 1 : v.nodes_sel);
+        int       scroll = v.nodes_scroll < 0 ? 0 : v.nodes_scroll;
+        const int max_scroll = total > kHeardRows ? total - kHeardRows : 0;
+        if (scroll > max_scroll) scroll = max_scroll;
+        if (v.nodes_sel_pub != nullptr && sel < scroll) scroll = sel;
+        if (v.nodes_sel_pub != nullptr && sel >= scroll + kHeardRows) scroll = sel - kHeardRows + 1;
+
+        for (int row = 0; row < kHeardRows; ++row) {
+            const int n = scroll + row;
+            if (n >= total) break;
+            const int idx = v.nodes_order[n];
+            if (idx < 0 || idx >= (int)v.store->count) continue;
+            const mc::Contact& c = v.store->c[idx];
+
+            const int ry = kMapAreaY + kHeardHeaderH + row * kHeardRowH;
+            const bool selected = (v.nodes_sel_pub != nullptr && memcmp(c.pub, v.nodes_sel_pub, 32) == 0);
+            if (selected) {
+                s.fillRect(x0 + 2, ry, kMapPanelW - 4, kHeardRowH - 2, (uint16_t)kSelBg);
+                if (v.list_focus) s.frame(x0 + 2, ry, kMapPanelW - 4, kHeardRowH - 2, kTmRingW, kAcc);
+            }
+
+            const int          bl    = textBaseline(s, Face::Hint, ry, kHeardRowH - 2);
+            const uint16_t     tcol  = nodeTypeColour(c.type);
+            const char*        tag   = mapNodeTypeTag(c.type);
+            const int          tag_w = (hf != nullptr && hf->ready()) ? hf->textWidth(tag) : 8;
+            const int          tag_x = x0 + 7;
+            drawText(s, Face::Hint, tag_x, bl, tag, tcol);
+
+            // Right column, right to left: the no-position mark, the hop badge, the age. The name gets what
+            // is left, clipped, exactly as the HEARD rows treat their label.
+            int cursor = x0 + kMapPanelW - 6;
+            if (!om::map::positionDrawable(c.has_position, c.lat_e6, c.lon_e6)) {
+                const int w = (hf != nullptr && hf->ready()) ? hf->textWidth("no pos") : 32;
+                drawText(s, Face::Hint, cursor - w, bl, "no pos", kDimmer);
+                cursor -= w + 4;
+            }
+            char hops[16];
+            mapNodeHopText(c.path_len, hops, sizeof(hops));
+            const int hw = (hf != nullptr && hf->ready()) ? hf->textWidth(hops) : 20;
+            drawText(s, Face::Hint, cursor - hw, bl, hops, tcol);
+            cursor -= hw + 4;
+
+            char age[8];
+            mapNodeAgeText(v.now_ms, c.boot_heard_ms, age, sizeof(age));
+            const int aw = (hf != nullptr && hf->ready()) ? hf->textWidth(age) : 20;
+            drawText(s, Face::Hint, cursor - aw, bl, age, kDim);
+            cursor -= aw + 4;
+
+            const int label_x = tag_x + tag_w + 4;
+            const int label_w = cursor - label_x;
+            if (label_w > 4)
+                drawTextClipped(s, Face::Hint, label_x, bl, label_w,
+                                c.name[0] != '\0' ? c.name : "(no name)", kInk);
+        }
+        return;
+    }
 
     if (count == 0) {
         drawTextClipped(s, Face::Hint, x0 + 10, textBaseline(s, Face::Hint, kMapAreaY + kHeardHeaderH, 30),
@@ -738,20 +817,26 @@ void drawMap(Screen& s, const MapView& v) {
             // S524 r8: the SELECTED row's path, drawn whenever the panel is open. With the LIST focused it
             // follows Up/Down at once; with the MAP focused it stays so the view can be panned around it.
             // Closing the panel clears sel_fp, which is what removes it.
-            if (v.panel_open && v.sel_fp != 0 && v.rx != nullptr && v.store != nullptr) {
+            // S527 rA: ONE drawing rule for both a selected HEARD row and a ping answer's PATH. The caller has
+            // already taken the store lock; the fingerprint finds the row in the SAME rx log the panel reads.
+            auto drawRxPath = [&](uint32_t fp) {
+                if (fp == 0 || v.rx == nullptr || v.store == nullptr) return;
                 size_t live = 0;
-                if (mc::rxLogFind(*v.rx, v.sel_fp, &live)) {
-                    const mc::RxRow* r = mc::rxLogAt(*v.rx, live);
-                    if (r != nullptr) {
-                        mc::RxPathResult p;
-                        if (mc::resolveRxPath(*v.store, r->path, r->hops, r->hash_size, &p, v.my_set, v.my_lat_e6, v.my_lon_e6)) {
-                            const int sender = mc::rxPathSenderNode(*v.store, r->label);
-                            (void)drawPath(s, v, p, sender, drawW, true, true, v.show_names,
-                                           typeColour(r->type));
-                        }
-                    }
-                }
-            }
+                if (!mc::rxLogFind(*v.rx, fp, &live)) return;
+                const mc::RxRow* r = mc::rxLogAt(*v.rx, live);
+                if (r == nullptr) return;
+                mc::RxPathResult p;
+                if (!mc::resolveRxPath(*v.store, r->path, r->hops, r->hash_size, &p, v.my_set, v.my_lat_e6,
+                                       v.my_lon_e6))
+                    return;
+                const int sender = mc::rxPathSenderNode(*v.store, r->label);
+                (void)drawPath(s, v, p, sender, drawW, true, true, v.show_names, typeColour(r->type));
+            };
+            // The HEARD tab's selection draws on its own tab; switching to NODES hides it (the NODES selection
+            // owns the map there). Closing the panel clears sel_fp, which is what removes it.
+            if (v.panel_open && v.tab == 0 && v.sel_fp != 0) drawRxPath(v.sel_fp);
+            // S527 rA: a ping answered over a path. The reply's own rx row is the input; nothing is re-derived.
+            if (v.panel_open && v.ping_fp != 0) drawRxPath(v.ping_fp);
             drawMapNodes(s, v, drawW, v.show_names);
             // S525 r4: ME, above the node markers and every label, below the trace dots. A distinct 2 px accent
             // ring with a small centre dot, so it is never mistaken for a node's own disc.

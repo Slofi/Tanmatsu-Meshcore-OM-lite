@@ -38,6 +38,10 @@ struct MapView {
     // S524 r5: the HEARD panel and the static trace overlay. `rx` null = no panel data (the same honest empty
     // state as an empty ring). The selection and the pinned fingerprint live in main.cpp; this view only draws.
     const mc::RxLog* rx = nullptr;
+    // S527 rA: the two tabs. The HEARD tab is the old panel unchanged; NODES is every contact heard this boot,
+    // newest first. `now_ms` is the caller's monotonic millis (the age column).
+    int      tab          = 0;   // 0 = HEARD, 1 = NODES
+    uint32_t now_ms       = 0;
     bool     panel_open   = false;
     bool     traces       = false;
     bool     show_names   = true;    // S526 rA: 'l' — node/repeater label plates (markers always stay)
@@ -45,6 +49,16 @@ struct MapView {
     bool     show_all     = false;   // A: every decoded packet, not only messages + DMs + adverts
     int      panel_sel    = 0;       // index into the newest-first filtered view
     int      panel_scroll = 0;
+    // S527 rA: the NODES tab. `nodes_order` is the boot-heard order (indices into `store`); the selection is a
+    // KEY (`nodes_sel_pub`, null = nothing selected), so a newer advert inserting a row cannot move the box.
+    const int*      nodes_order    = nullptr;
+    int             nodes_count    = 0;
+    int             nodes_sel      = 0;
+    int             nodes_scroll   = 0;
+    const uint8_t*  nodes_sel_pub  = nullptr;
+    // S527 rA: a ping answer's PATH row fingerprint. The page draws it with the SAME resolver/drawPath the
+    // selected HEARD row uses; 0 = none.
+    uint32_t ping_fp = 0;
     // S524 r8: WHICH focus place has the keys. D opens the panel on the MAP; Tab moves to the LIST.
     bool     list_focus = false;
     // The selected transmission's fingerprint: its path is drawn whenever the panel is open (on the MAP

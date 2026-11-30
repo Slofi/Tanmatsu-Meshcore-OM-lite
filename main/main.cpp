@@ -62,6 +62,7 @@ extern "C" {
 #include "rx_menu.h"             // S524 r8: the transmission menu / hop list / Details sheet text
 #include "map_pack.h"            // step 6: tile coordinates for the default view
 #include "map_nodes.h"           // S515/EST-466: centreOnNode (the node menu's Map item)
+#include "map_panel.h"           // S527 rA: the NODES tab (order by boot_heard_ms, age words)
 #include "map_view.h"            // step 6: view tiles, pan, zoom
 #include "time_source.h"         // S502: the app's own clock (CH32 RTC -> NVS floor -> a peer's time)
 #include "mc_wire.h"             // step 3b: the MeshCore packet + channel codec (portable, host-tested)
@@ -1932,6 +1933,15 @@ extern "C" void app_main(void) {
     // Enter opens the transmission menu, `a` switches all/messages+adverts, Esc steps back, `t` is the trace
     // overlay. The selected row's path is drawn whenever the panel is open (there is no separate pin state).
     bool     map_panel_open   = false;
+    // S527 rA: the panel's two tabs and the NODES selection. The tab is NOT reset when D opens the panel: the
+    // ticket asks for "the tab used last in this boot" (start HEARD). The NODES selection is a KEY, and
+    // `map_nodes_sel_valid` is the "nothing selected" state the panel opens in.
+    int      map_panel_tab    = om::ui::kMapTabHeard;
+    int      map_nodes_count  = 0;
+    int      map_nodes_sel    = 0;
+    int      map_nodes_scroll = 0;
+    bool     map_nodes_sel_valid = false;
+    uint8_t  map_nodes_sel_pub[32] = {0};
     bool     map_traces       = false;
     bool     map_show_all     = false;
     // S526 rB: PICK MODE. A fixed crosshair at the centre; arrows pan, +/- zoom, Enter saves, Esc cancels.
@@ -1955,6 +1965,10 @@ extern "C" void app_main(void) {
     int      map_sheet_count  = 0;
     uint32_t map_menu_fp      = 0;
     int      map_menu_sender  = -1;      // the unique positioned sender, -1 = none
+    // S527 rA: the NODES row's menu names its node by KEY (the row can move under it). These are only read
+    // when map_menu_nodes is true; the transmission menu leaves them alone.
+    bool     map_menu_nodes   = false;
+    uint8_t  map_menu_node_pub[32] = {0};
     static om::ui::RxMenuRow  map_menu_rows[om::ui::kMaxRxMenuRows];
     static om::ui::RxSheetLine map_sheet_lines[om::ui::kRxSheetMaxRows];
     char     map_menu_title[40] = "";
@@ -3311,6 +3325,44 @@ extern "C" void app_main(void) {
     // arriving inserts a row at the top and shifts every index by one; this re-finds the selected row by fp on
     // every draw/key, then moves the scroll only as far as needed to keep it visible.
     static uint32_t map_panel_view_fp[om::mc::kRxLogCap];
+
+    // S527 rA: the NODES tab's own resync. The order is every contact heard this boot, newest first; the box is
+    // re-found BY KEY, so a newer advert inserting a row above it moves the index, never the selection. A key
+    // that left the table falls to "nothing selected", exactly like the HEARD panel's fingerprint rule. The
+    // order lives in g_nodes_order: the Nodes page's buffer is idle while this page is drawn, and reusing it
+    // keeps 8 KB of .bss out of the build.
+    auto mapNodesResync = [&]() -> int {
+        om::mc::StoreLock l;
+        om::mc::ContactStore& cs = om::mc::contacts();
+        const int n = (int)om::mc::contactsBootHeardOrder(cs, g_nodes_order, om::mc::kMaxNodes);
+        map_nodes_count = n;
+        if (n <= 0) {
+            map_nodes_sel_valid = false;
+            map_nodes_sel       = 0;
+            map_nodes_scroll    = 0;
+            return 0;
+        }
+        if (map_nodes_sel_valid) {
+            const int at = om::ui::mapNodeSelIndexForKey(cs, g_nodes_order, n, map_nodes_sel_pub);
+            if (at < 0) {
+                map_nodes_sel_valid = false;   // the node left the list
+                map_nodes_sel       = 0;
+                map_nodes_scroll    = 0;
+            } else {
+                map_nodes_sel = at;
+            }
+        }
+        if (!map_nodes_sel_valid) {
+            map_nodes_sel    = 0;
+            map_nodes_scroll = 0;
+        }
+        if (map_nodes_sel < map_nodes_scroll) map_nodes_scroll = map_nodes_sel;
+        if (map_nodes_sel >= map_nodes_scroll + om::ui::kHeardRows)
+            map_nodes_scroll = map_nodes_sel - om::ui::kHeardRows + 1;
+        if (map_nodes_scroll < 0) map_nodes_scroll = 0;
+        return n;
+    };
+
     auto mapPanelResync = [&]() -> int {
         om::mc::StoreLock l;
         const int count = (int)om::mc::rxLogViewCount(om::mc::rxLog(), map_show_all);
@@ -3342,12 +3394,17 @@ extern "C" void app_main(void) {
         if (map_panel_sel >= map_panel_scroll + om::ui::kHeardRows)
             map_panel_scroll = map_panel_sel - om::ui::kHeardRows + 1;
         if (map_panel_scroll < 0) map_panel_scroll = 0;
+        // The title line shows "NODES N" on BOTH tabs. On the NODES tab mapNodesResync() owns the order and
+        // this count; on HEARD this cheap pass is enough (no sort).
+        if (map_panel_tab != om::ui::kMapTabNodes)
+            map_nodes_count = (int)om::mc::contactsBootHeardCount(om::mc::contacts());
         return n;
     };
 
     // ---- the Map page (step 6): the offline tiles from the card, pan with the arrows, zoom with +/-.
     auto drawMapPage = [&]() {
         if (map_panel_open) mapPanelResync();
+        if (map_panel_open && map_panel_tab == om::ui::kMapTabNodes) (void)mapNodesResync();
         om::ui::MapView mv;
         mv.clock       = clockText();
         mv.battery_pct = view.battery_pct;
@@ -3404,6 +3461,14 @@ extern "C" void app_main(void) {
         mv.show_all      = map_show_all;
         mv.panel_sel     = map_panel_sel;
         mv.panel_scroll  = map_panel_scroll;
+        // S527 rA: the two tabs and the NODES list. `now_ms` is read once for the age column.
+        mv.tab           = map_panel_tab;
+        mv.now_ms        = (uint32_t)(esp_timer_get_time() / 1000);
+        mv.nodes_order   = g_nodes_order;
+        mv.nodes_count   = map_nodes_count;
+        mv.nodes_sel     = map_nodes_sel;
+        mv.nodes_scroll  = map_nodes_scroll;
+        mv.nodes_sel_pub = map_nodes_sel_valid ? map_nodes_sel_pub : nullptr;
         // S524 r8: the two focus places, the selected row's path fingerprint, and the menu / sheet state.
         mv.list_focus    = map_panel_list;
         mv.sel_fp        = map_panel_fp;
@@ -3413,6 +3478,33 @@ extern "C" void app_main(void) {
         mv.menu_rows     = map_menu_rows;
         snprintf(mv.menu_title, sizeof(mv.menu_title), "%s", map_menu_title);
         snprintf(mv.menu_sub, sizeof(mv.menu_sub), "%s", map_menu_sub);
+        // S527 rA: the PING sheet reads the link's slot once per frame (pending -> answer -> timeout) and
+        // points the map at the answer's own rx row when the reply came over a path.
+        mv.ping_fp = 0;
+        if (map_sheet == 3) {
+            om::rptr::PingSheet ps;
+            char              pname[40] = "";
+            {
+                om::rptrlink::lock();
+                const om::rptrlink::PingState& p = om::rptrlink::ping();
+                ps.pending    = p.pending;
+                ps.answered   = p.answered;
+                ps.timed_out  = p.timed_out;
+                ps.uptimeSec  = p.status.uptimeSec;
+                ps.battMv     = p.status.battMv;
+                ps.haveSignal = p.have_signal;
+                ps.signalDbm  = p.signal_dbm;
+                ps.haveRtt    = p.have_rtt;
+                ps.rttMs      = p.rtt_ms;
+                ps.hops       = p.hops;
+                if (p.answered && p.hops > 0) mv.ping_fp = p.fp;
+                snprintf(pname, sizeof(pname), "%s", p.name);
+                om::rptrlink::unlock();
+            }
+            map_sheet_count = om::rptr::pingSheetLines(ps, map_sheet_lines, om::ui::kRxSheetMaxRows);
+            snprintf(map_sheet_title, sizeof(map_sheet_title), "%s", pname[0] != '\0' ? pname : "Ping");
+            snprintf(map_sheet_sub, sizeof(map_sheet_sub), "%s", "status request");
+        }
         mv.sheet         = map_sheet;
         mv.sheet_count   = map_sheet == 0 ? 0 : map_sheet_count;
         mv.sheet_lines   = map_sheet_lines;
@@ -5429,6 +5521,64 @@ extern "C" void app_main(void) {
                         map_menu_open  = true;
                         map_menu_focus = 0;
                         map_sheet      = 0;
+                        map_menu_nodes = false;   // S527 rA: the transmission menu, not a NODES row's
+                    };
+
+                    // S527 rA: centre the Map on a positioned contact and give it the node menu's gold ring
+                    // (the node menu's Map item at :5924, copied as the ticket asks).
+                    auto mapCentreOnContact = [&](const uint8_t pub[32]) -> bool {
+                        int32_t lat_e6 = 0, lon_e6 = 0;
+                        {
+                            om::mc::StoreLock l;
+                            const int idx = om::mc::contactsFind(om::mc::contacts(), pub);
+                            if (idx < 0) return false;
+                            const om::mc::Contact& c = om::mc::contacts().c[idx];
+                            if (!om::map::positionDrawable(c.has_position, c.lat_e6, c.lon_e6)) return false;
+                            lat_e6 = c.lat_e6;
+                            lon_e6 = c.lon_e6;
+                        }
+                        int     nz = 15;
+                        int64_t nwx = 0, nwy = 0;
+                        if (!om::map::centreOnNode(lat_e6, lon_e6, 15, map_w, om::ui::kMapAreaH, &nz, &nwx, &nwy))
+                            return false;
+                        map_z            = nz;
+                        map_wx           = nwx;
+                        map_wy           = nwy;
+                        memcpy(map_highlight_pub, pub, 32);
+                        map_highlight    = true;
+                        map_view_changed = true;
+                        return true;
+                    };
+
+                    // S527 rA: Enter on a NODES row. The row is found BY KEY, so a newer advert between the key
+                    // and this call cannot open the menu on a neighbour. A repeater gets Ping + Manage; any other
+                    // type gets "Show on map" only with a position (core/rx_menu.h::nodeMapMenuRows).
+                    auto mapOpenNodeMenu = [&]() {
+                        if (!map_nodes_sel_valid) return;
+                        map_menu_nodes = false;
+                        om::mc::StoreLock l;
+                        const int idx = om::mc::contactsFind(om::mc::contacts(), map_nodes_sel_pub);
+                        if (idx < 0) {
+                            map_nodes_sel_valid = false;
+                            return;
+                        }
+                        const om::mc::Contact& c = om::mc::contacts().c[idx];
+                        const bool positioned =
+                            om::map::positionDrawable(c.has_position, c.lat_e6, c.lon_e6);
+                        map_menu_count = om::ui::nodeMapMenuRows(c.type, positioned, map_menu_rows,
+                                                                 om::ui::kMaxRxMenuRows);
+                        if (map_menu_count <= 0) {
+                            om::ui::noticeSet(om::ui::nodeNoPositionNotice(), 3000);
+                            return;
+                        }
+                        memcpy(map_menu_node_pub, c.pub, sizeof(map_menu_node_pub));
+                        map_menu_nodes = true;
+                        snprintf(map_menu_title, sizeof(map_menu_title), "%s",
+                                 c.name[0] != '\0' ? c.name : "Node");
+                        snprintf(map_menu_sub, sizeof(map_menu_sub), "%s", om::mc::contactTypeLabel(c.type));
+                        map_menu_open  = true;
+                        map_menu_focus = 0;
+                        map_sheet      = 0;
                     };
 
                     auto mapBuildHopSheet = [&]() -> bool {
@@ -5520,6 +5670,9 @@ extern "C" void app_main(void) {
                     if (map_sheet != 0) {
                         // S524 r8: a sheet closes back to the menu, never straight to the list.
                         if (k == tm::Key::Esc) {
+                            // S527 rA: Esc leaves the PING sheet and stops waiting. A late answer finds no
+                            // slot and is dropped (one log line in rptr_link).
+                            if (map_sheet == 3) om::rptrlink::pingCancel();
                             map_sheet = 0;
                             map_menu_open = true;
                             handled = true;
@@ -5565,6 +5718,80 @@ extern "C" void app_main(void) {
                                         if (!mapBuildDetailSheet())
                                             om::ui::noticeSet("Transmission gone", 1500);
                                         break;
+                                    // ---- S527 rA: the NODES row's three actions ------------------------
+                                    case om::ui::RxMenuAction::ShowOnMap:
+                                        if (map_menu_nodes) {
+                                            if (mapCentreOnContact(map_menu_node_pub))
+                                                map_menu_open = false;
+                                            else
+                                                om::ui::noticeSet(om::ui::nodeNoPositionNotice(), 3000);
+                                        }
+                                        break;
+                                    case om::ui::RxMenuAction::Ping:
+                                        if (map_menu_nodes) {
+                                            if (om::rptrlink::pingActive()) {
+                                                om::ui::noticeSet("Ping already running", 3000);
+                                            } else {
+                                                char who[40];
+                                                snprintf(who, sizeof(who), "%s",
+                                                         map_menu_title[0] != '\0' ? map_menu_title : "repeater");
+                                                if (om::rptrlink::pingStart(map_menu_node_pub, who)) {
+                                                    map_menu_open  = false;
+                                                    map_sheet      = 3;   // the link's pending/answered/timeout sheet
+                                                    map_sheet_count = 0;
+                                                    snprintf(map_sheet_title, sizeof(map_sheet_title), "%s", who);
+                                                    snprintf(map_sheet_sub, sizeof(map_sheet_sub), "%s",
+                                                             "status request");
+                                                } else {
+                                                    om::ui::noticeSet("Ping not sent (radio busy)", 3000);
+                                                }
+                                            }
+                                        }
+                                        break;
+                                    case om::ui::RxMenuAction::Manage:
+                                        if (map_menu_nodes) {
+                                            // Part 4: switch to RPTR with this repeater focused, reusing the
+                                            // page's own Enter state (key prefix + mode 1 + remembered password).
+                                            int     at = -1;
+                                            char    rname[40] = "";
+                                            uint8_t key6[6]   = {};
+                                            {
+                                                om::rptrlink::lock();
+                                                const om::rptr::FoundList& fl = om::rptrlink::found();
+                                                at = fl.indexOf(map_menu_node_pub);
+                                                if (at >= 0 && at < fl.count) {
+                                                    const om::rptr::Found& f = fl.rows[at];
+                                                    memcpy(key6, f.prefix, sizeof(key6));
+                                                    if (f.name[0] != '\0')
+                                                        snprintf(rname, sizeof(rname), "%s", f.name);
+                                                }
+                                                om::rptrlink::unlock();
+                                            }
+                                            if (at < 0) {
+                                                om::ui::noticeSet("Not in the RPTR list", 3000);
+                                                map_menu_open = false;   // stay on the Map, and show the notice
+                                            } else {
+                                                memcpy(g_rptr_focus_key, key6, sizeof(g_rptr_focus_key));
+                                                g_rptr_focus_key_valid = true;
+                                                g_rptr_focus           = at;
+                                                g_rptr_mode            = 1;
+                                                g_rptr_note[0]         = '\0';
+                                                g_rptr_pw[0]           = '\0';
+                                                g_rptr_pw_len          = 0;
+                                                g_rptr_pw_cursor       = 0;
+                                                if (rname[0] != '\0' && om::rptrlink::hasRemembered(rname)) {
+                                                    char pw[om::rptr::kPasswordMax + 1];
+                                                    if (om::rptrlink::passwordFor(rname, pw, sizeof(pw)))
+                                                        g_rptr_pw_len = (size_t)om::rptr::passwordFilter(
+                                                            pw, g_rptr_pw, sizeof(g_rptr_pw));
+                                                }
+                                                g_rptr_pw_cursor = g_rptr_pw_len;
+                                                map_menu_open    = false;
+                                                map_sheet        = 0;
+                                                core.goPage(tm::Page::Rptr);
+                                            }
+                                        }
+                                        break;
                                 }
                             }
                             handled = true;
@@ -5579,9 +5806,13 @@ extern "C" void app_main(void) {
                         }
                     } else {
                         using om::ui::MapAction;
+                        // S527 rA: "a row is selected" is the ACTIVE tab's selection. The HEARD tab keeps its
+                        // fingerprint; NODES uses its key. Enter/Esc must never act on the other tab's row.
+                        const bool map_has_sel =
+                            (map_panel_tab == om::ui::kMapTabNodes) ? map_nodes_sel_valid : (map_panel_fp != 0);
                         const MapAction act = om::ui::mapKeyAction(
                             map_panel_open, map_panel_list ? om::ui::MapFocus::List : om::ui::MapFocus::Map,
-                            map_panel_fp != 0, k, ch, map_pick);
+                            map_has_sel, k, ch, map_pick);
                         switch (act) {
                             case MapAction::OpenPanel:
                                 // S525: the canvas narrows 800 -> 600; shift the top-left so the visible CENTRE
@@ -5595,6 +5826,12 @@ extern "C" void app_main(void) {
                                 map_panel_sel    = 0;
                                 map_panel_scroll = 0;
                                 map_panel_fp     = 0;
+                                // S527 rA: the panel opens with NOTHING selected in either tab. The TAB itself
+                                // is not reset: it is the tab used last in this boot (HEARD on the first open).
+                                map_nodes_sel_valid = false;
+                                map_nodes_sel       = 0;
+                                map_nodes_scroll    = 0;
+                                map_menu_nodes      = false;
                                 handled = true;
                                 dirty   = true;
                                 break;
@@ -5608,6 +5845,9 @@ extern "C" void app_main(void) {
                                 map_panel_list = false;
                                 map_panel_fp   = 0;   // closing removes the drawn path
                                 map_menu_open  = false;
+                                map_menu_nodes = false;
+                                map_nodes_sel_valid = false;
+                                if (map_sheet == 3) om::rptrlink::pingCancel();   // closing the panel stops a ping
                                 map_sheet      = 0;
                                 handled = true;
                                 dirty   = true;
@@ -5620,17 +5860,34 @@ extern "C" void app_main(void) {
                                 // and only Up/Down pick the newest one.
                                 map_panel_list = true;
                                 (void)mapPanelResync();
+                                if (map_panel_tab == om::ui::kMapTabNodes) (void)mapNodesResync();
                                 handled = true;
                                 dirty   = true;
                                 break;
                             case MapAction::ClearSelection:
                                 // S526 rA: Esc with a row selected. The path goes, the panel STAYS open, and
-                                // the focus returns to the MAP (so the next Esc closes the panel).
-                                map_panel_fp   = 0;
+                                // the focus returns to the MAP (so the next Esc closes the panel). S527 rA:
+                                // on the NODES tab it is that tab's key selection (and its gold ring) that goes.
+                                if (map_panel_tab == om::ui::kMapTabNodes) {
+                                    map_nodes_sel_valid = false;
+                                    map_highlight       = false;
+                                } else {
+                                    map_panel_fp = 0;
+                                }
                                 map_panel_list = false;
                                 handled = true;
                                 dirty   = true;
                                 break;
+                            case MapAction::TabPrev:
+                            case MapAction::TabNext: {
+                                // S527 rA: LIST focus only (MAP focus still returns PanLeft/PanRight above).
+                                const int delta = (act == MapAction::TabNext) ? 1 : -1;
+                                map_panel_tab   = om::ui::mapTabStep(map_panel_tab, delta);
+                                if (map_panel_tab == om::ui::kMapTabNodes) (void)mapNodesResync();
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            }
                             case MapAction::ToggleNames: {
                                 // S526 rA: 'l' toggles the node / repeater labels (markers stay), remembered in
                                 // NVS "mcset" like the other map settings.
@@ -5651,26 +5908,77 @@ extern "C" void app_main(void) {
                                 break;
                             case MapAction::SelUp:
                             case MapAction::SelDown: {
-                                const int count = mapPanelResync();
-                                if (count > 0 && map_panel_fp == 0) {
-                                    // S526 rA: with NOTHING selected, either arrow selects the NEWEST row.
-                                    map_panel_sel = 0;
-                                    map_panel_fp  = map_panel_view_fp[0];
-                                } else if (count > 0) {
-                                    map_panel_sel += (act == MapAction::SelDown) ? 1 : -1;
-                                    if (map_panel_sel < 0) map_panel_sel = 0;
-                                    if (map_panel_sel >= count) map_panel_sel = count - 1;
-                                    map_panel_fp = map_panel_view_fp[map_panel_sel];
-                                    if (map_panel_sel < map_panel_scroll) map_panel_scroll = map_panel_sel;
-                                    if (map_panel_sel >= map_panel_scroll + om::ui::kHeardRows)
-                                        map_panel_scroll = map_panel_sel - om::ui::kHeardRows + 1;
+                                if (map_panel_tab == om::ui::kMapTabNodes) {
+                                    // S527 rA: the same rA rules — nothing selected, either arrow picks the
+                                    // newest row; then Up/Down move clamped. A positioned node centres the map
+                                    // and takes the gold ring; a row without a position changes nothing.
+                                    const int count = mapNodesResync();
+                                    if (count > 0) {
+                                        if (!map_nodes_sel_valid) {
+                                            map_nodes_sel       = 0;
+                                            map_nodes_sel_valid = true;
+                                        } else {
+                                            map_nodes_sel += (act == MapAction::SelDown) ? 1 : -1;
+                                            if (map_nodes_sel < 0) map_nodes_sel = 0;
+                                            if (map_nodes_sel >= count) map_nodes_sel = count - 1;
+                                        }
+                                        uint8_t pub[32]     = {0};
+                                        bool    positioned  = false;
+                                        int32_t lat_e6 = 0, lon_e6 = 0;
+                                        {
+                                            om::mc::StoreLock l;
+                                            const int idx = g_nodes_order[map_nodes_sel];
+                                            const om::mc::Contact& c = om::mc::contacts().c[idx];
+                                            memcpy(pub, c.pub, sizeof(pub));
+                                            positioned = om::map::positionDrawable(c.has_position, c.lat_e6,
+                                                                                   c.lon_e6);
+                                            lat_e6 = c.lat_e6;
+                                            lon_e6 = c.lon_e6;
+                                        }
+                                        memcpy(map_nodes_sel_pub, pub, sizeof(map_nodes_sel_pub));
+                                        if (positioned) {
+                                            int     nz  = 15;
+                                            int64_t nwx = 0, nwy = 0;
+                                            if (om::map::centreOnNode(lat_e6, lon_e6, 15, map_w,
+                                                                      om::ui::kMapAreaH, &nz, &nwx, &nwy)) {
+                                                map_z            = nz;
+                                                map_wx           = nwx;
+                                                map_wy           = nwy;
+                                                memcpy(map_highlight_pub, pub, 32);
+                                                map_highlight    = true;
+                                                map_view_changed = true;
+                                            }
+                                        }
+                                        if (map_nodes_sel < map_nodes_scroll) map_nodes_scroll = map_nodes_sel;
+                                        if (map_nodes_sel >= map_nodes_scroll + om::ui::kHeardRows)
+                                            map_nodes_scroll = map_nodes_sel - om::ui::kHeardRows + 1;
+                                    }
+                                } else {
+                                    const int count = mapPanelResync();
+                                    if (count > 0 && map_panel_fp == 0) {
+                                        // S526 rA: with NOTHING selected, either arrow selects the NEWEST row.
+                                        map_panel_sel = 0;
+                                        map_panel_fp  = map_panel_view_fp[0];
+                                    } else if (count > 0) {
+                                        map_panel_sel += (act == MapAction::SelDown) ? 1 : -1;
+                                        if (map_panel_sel < 0) map_panel_sel = 0;
+                                        if (map_panel_sel >= count) map_panel_sel = count - 1;
+                                        map_panel_fp = map_panel_view_fp[map_panel_sel];
+                                        if (map_panel_sel < map_panel_scroll) map_panel_scroll = map_panel_sel;
+                                        if (map_panel_sel >= map_panel_scroll + om::ui::kHeardRows)
+                                            map_panel_scroll = map_panel_sel - om::ui::kHeardRows + 1;
+                                    }
                                 }
                                 handled = true;
                                 dirty   = true;
                                 break;
                             }
                             case MapAction::OpenMenu:
-                                mapOpenMenu();
+                                // S527 rA: Enter opens the ACTIVE tab's menu (transmission or NODES row).
+                                if (map_panel_tab == om::ui::kMapTabNodes)
+                                    mapOpenNodeMenu();
+                                else
+                                    mapOpenMenu();
                                 handled = true;
                                 dirty   = true;
                                 break;
@@ -6439,6 +6747,13 @@ extern "C" void app_main(void) {
         {
             const om::rptr::LoginState before = om::rptrlink::login().state;
             om::rptrlink::tick();
+            // S527 rA: the map ping's answer/timeout changes the link's serial; repaint its sheet once.
+            static uint32_t last_ping_serial = 0;
+            const uint32_t  ping_serial      = om::rptrlink::pingSerial();
+            if (ping_serial != last_ping_serial) {
+                last_ping_serial = ping_serial;
+                dirty            = true;
+            }
             if (om::rptrlink::login().state != before) {
                 dirty = true;
                 // S514 (Claude; Filip: "stuck on sending"): the "sending…" note set when the login went out was

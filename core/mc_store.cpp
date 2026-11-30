@@ -223,6 +223,48 @@ size_t contactsHeardWithin(const ContactStore& s, uint32_t now, uint32_t window_
     return n;
 }
 
+// S527 rA: RAM-only "heard from the air this boot". 0 is the sentinel, so a caller whose monotonic clock is
+// still under a millisecond stores 1 rather than making a just-heard node look unheard.
+bool contactsNoteBootHeard(ContactStore& s, const uint8_t pub[32], uint32_t now_ms) {
+    const int idx = contactsFind(s, pub);
+    if (idx < 0) return false;
+    s.c[idx].boot_heard_ms = now_ms == 0 ? 1u : now_ms;
+    return true;
+}
+
+size_t contactsBootHeardCount(const ContactStore& s) {
+    if (s.c == nullptr) return 0;
+    const size_t live = s.count < s.cap ? s.count : s.cap;
+    size_t       n    = 0;
+    for (size_t i = 0; i < live; i++)
+        if (s.c[i].boot_heard_ms != 0) n++;
+    return n;
+}
+
+size_t contactsBootHeardOrder(const ContactStore& s, int* out, size_t max_out) {
+    if (out == nullptr || s.c == nullptr || max_out == 0) return 0;
+    const size_t live = s.count < s.cap ? s.count : s.cap;
+    size_t       n    = 0;
+    // The seen-this-boot rows only. g_order_scratch is this file's one sort scratch and is not re-entered:
+    // contactsOrder and this function are both called from the main task.
+    for (size_t i = 0; i < live; i++) {
+        if (s.c[i].boot_heard_ms != 0) g_order_scratch[n++] = (int)i;
+    }
+    // Newest first; equal millis keep the store order (stable insertion sort).
+    for (size_t i = 1; i < n; i++) {
+        const int key = g_order_scratch[i];
+        size_t    j   = i;
+        while (j > 0 && s.c[g_order_scratch[j - 1]].boot_heard_ms < s.c[key].boot_heard_ms) {
+            g_order_scratch[j] = g_order_scratch[j - 1];
+            j--;
+        }
+        g_order_scratch[j] = key;
+    }
+    const size_t take = n < max_out ? n : max_out;
+    for (size_t i = 0; i < take; i++) out[i] = g_order_scratch[i];
+    return take;
+}
+
 // ---- S513/EST-441: no contact without a full key ------------------------------------------------------------
 bool contactKeyIncomplete(const uint8_t pub[32]) {
     if (pub == nullptr) return true;

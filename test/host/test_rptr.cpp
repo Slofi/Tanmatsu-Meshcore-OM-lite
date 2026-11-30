@@ -18,6 +18,7 @@
 #include "mc_identity.h"
 #include "mc_wire.h"
 #include "rptr_model.h"
+#include "rptr_ping.h"   // S527 rA: the separate ping slot's routing rule
 #include "rptr_wire.h"
 
 namespace {
@@ -212,6 +213,58 @@ void testStatusReply() {
     CHECK_EQ(st.floodDups, 7);
     CHECK_EQ(st.rxAirtimeSec, 7200u);
     CHECK_EQ(st.rxCrcErrors, 2u);
+}
+
+// S527 rA: where a RESPONSE goes when a ping is pending. The "sealed for" part is proved with the real
+// openResponse: the oracle's status reply opens with the ping target's secret and parses as a status answer.
+// That packet must be taken by the ping slot even when the session would also accept it. A packet sealed for
+// the SESSION's target (a different source byte) is not a ping packet and goes to the session. A LOGIN answer
+// sealed for the ping target is not a status answer, so it must still reach the session.
+void testPingReplyRouting() {
+    using om::rptr::PingReplyOwner;
+    using om::rptr::routePingReply;
+
+    uint8_t raw[256];
+    const size_t n = fromHex(raw, sizeof(raw), kStatusReply);
+    meshcore::View status;
+    CHECK(meshcore::decode(raw, n, &status));
+    uint8_t plain[256];
+    size_t  plain_len = 0;
+    const bool opens_ping = om::rptr::openResponse(g_self, g_a, g_secret, status, plain, sizeof(plain),
+                                                   &plain_len);
+    om::rptr::Status st;
+    const bool is_status = opens_ping && om::rptr::parseStatusAnswer(plain, plain_len, &st);
+    CHECK(opens_ping);
+    CHECK(is_status);
+    // Sealed for the ping target, and the session would take it too: the PING slot wins.
+    CHECK(routePingReply(true, opens_ping, is_status, true) == PingReplyOwner::Ping);
+    CHECK(routePingReply(true, opens_ping, is_status, true) != PingReplyOwner::Session);
+
+    // A session status answer from ANOTHER key: the byte does not name the ping target, so the ping secret
+    // cannot open it and the session takes it.
+    uint8_t other[32] = {0};
+    other[0] = 0x99;
+    uint8_t other_secret[32] = {0};
+    plain_len = 0;
+    const bool opens_other = om::rptr::openResponse(g_self, other, other_secret, status, plain, sizeof(plain),
+                                                    &plain_len);
+    CHECK(!opens_other);
+    CHECK(routePingReply(true, opens_other, false, true) == PingReplyOwner::Session);
+    CHECK(routePingReply(true, opens_other, false, false) == PingReplyOwner::None);
+
+    // A LOGIN answer sealed for the ping target's key is NOT a status answer: the session keeps it.
+    uint8_t login_raw[128];
+    const size_t ln = fromHex(login_raw, sizeof(login_raw), kLoginReply);
+    meshcore::View login;
+    CHECK(meshcore::decode(login_raw, ln, &login));
+    plain_len = 0;
+    const bool opens_login = om::rptr::openResponse(g_self, g_a, g_secret, login, plain, sizeof(plain),
+                                                    &plain_len);
+    om::rptr::Status not_status;
+    const bool login_is_status = opens_login && om::rptr::parseStatusAnswer(plain, plain_len, &not_status);
+    CHECK(opens_login);
+    CHECK(!login_is_status);
+    CHECK(routePingReply(true, opens_login, login_is_status, true) == PingReplyOwner::Session);
 }
 
 void testFoundList() {
@@ -1187,6 +1240,7 @@ int main() {
     testScanAnswer();
     testLoginReply();
     testStatusReply();
+    testPingReplyRouting();
     testFoundList();
     testFoundListOrder();
     testFoundListPriority();

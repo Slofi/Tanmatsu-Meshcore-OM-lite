@@ -1707,7 +1707,7 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
         return;
     }
     if (v.type() == meshcore::kTypeResponse) {
-        if (om::rptrlink::onResponse(v)) return;
+        if (om::rptrlink::onResponse(v, signal_dbm)) return;
         // Not one of ours: fall through to the old "unhandled" log at the bottom.
     }
 
@@ -1751,7 +1751,7 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
     if (v.type() == meshcore::kTypePath) {
         // S514 (Claude): a PATH can also be a repeater's answer to our login/status (it is not in the contact
         // table when it was found by a scan); the RPTR link tries the login target's key first.
-        if (om::rptrlink::onPathReply(v)) return;
+        if (om::rptrlink::onPathReply(v, signal_dbm)) return;
         if (!g_has_id) {
             ESP_LOGW(TAG, "rx %u B PATH but this node has no identity yet, dropped", (unsigned)len);
             return;
@@ -1778,6 +1778,9 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
         {
             StoreLock l;
             Contact&      c     = g_contacts.c[p.peer];
+            // S527 rA: a PATH reply decrypts with this contact's full key, so the peer was VERIFIED from the
+            // air in this boot (the route it carries may be old or new; this is the receive).
+            contactsNoteBootHeard(g_contacts, c.pub, monotonicMs());
             const uint8_t hops  = (uint8_t)(p.out_path_len & 63);
             const size_t  bytes = (size_t)hops * (size_t)((p.out_path_len >> 6) + 1);
             const bool    moved = c.out_path_len != p.out_path_len ||
@@ -1900,6 +1903,12 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
             // A contact row with no name yet: the 8-hex prefix of its public key is a stable, honest label.
             snprintf(peer_name, sizeof(peer_name), "%02x%02x%02x%02x", peer_pub[0], peer_pub[1], peer_pub[2],
                      peer_pub[3]);
+        }
+        {
+            // S527 rA: dmOpen succeeded, so this frame is VERIFIED from this full key — the DM case of the
+            // "NODES this boot" rule. A 1-byte hop hash inside somebody else's path never reaches here.
+            StoreLock l;
+            contactsNoteBootHeard(g_contacts, peer_pub, monotonicMs());
         }
         ESP_LOGI(TAG, "DM from \"%s\": %s  (ts %u, %d dBm, snr %d dB, %u B, %s)", peer_name, shown_text,
                  (unsigned)dm.timestamp, rssi_dbm, snr_db, (unsigned)len,
@@ -2062,6 +2071,9 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
                                 snr_db * 10, pos.has_position, pos.lat_e6, pos.lon_e6, radioCapacity(),
                                 g_save_heard_to_sd, signal_dbm);
             if (idx >= 0) {
+                // S527 rA: this row was heard FROM THE AIR in this boot. The row may be old (restored from
+                // NVS/SD); only this verified advert's arrival raises boot_heard_ms, never a decode/restore.
+                contactsNoteBootHeard(g_contacts, g_contacts.c[idx].pub, monotonicMs());
                 // Add / rename / route change is worth an immediate write; a repeat advert that only moves
                 // last-heard and SNR waits for the 10-minute floor. The radio file's signature check means an
                 // archive-only change writes no internal flash at all.

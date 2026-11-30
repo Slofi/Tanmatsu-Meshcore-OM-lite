@@ -22,11 +22,15 @@ namespace ui {
 
 constexpr int kMaxRxMenuRows  = 3;
 constexpr int kRxSheetMaxRows = 8;    // an 8-hop path, or the 8 Details rows
-constexpr int kRxSheetLabel   = 64;
+// S527 rA: 96, not 64. The ping timeout's second line is 77 bytes and has to be readable in one sheet row;
+// the value column is unchanged, so every existing sheet keeps its layout.
+constexpr int kRxSheetLabel   = 96;
 constexpr int kRxSheetValue   = 64;
 constexpr int kRxHopName      = 24;
 
-enum class RxMenuAction : uint8_t { CentreSender = 0, HopList, Details };
+// S527 rA: the last three actions belong to the NODES panel's menu. Reusing this one enum means the page's
+// existing menu switch and sheet look need no second menu type.
+enum class RxMenuAction : uint8_t { CentreSender = 0, HopList, Details, Ping, Manage, ShowOnMap };
 
 struct RxMenuRow {
     RxMenuAction action = RxMenuAction::CentreSender;
@@ -44,6 +48,20 @@ inline int rxMenuRows(bool sender_positioned, RxMenuRow* out, int max) {
                 !sender_positioned};
     if (n < max) out[n++] = {RxMenuAction::HopList, "Hop list", "", false};
     if (n < max) out[n++] = {RxMenuAction::Details, "Details", "", false};
+    return n;
+}
+
+// S527 rA: Enter on a NODES row. A repeater (adv type 2) gets Ping and Manage; every other type gets
+// "Show on map" and only when the advert carried a position. Returns 0 when there is nothing to offer.
+inline int nodeMapMenuRows(uint8_t adv_type, bool has_position, RxMenuRow* out, int max) {
+    if (out == nullptr || max <= 0) return 0;
+    int n = 0;
+    if (adv_type == 2) {
+        out[n++] = {RxMenuAction::Ping, "Ping", "", false};
+        if (n < max) out[n++] = {RxMenuAction::Manage, "Manage", "", false};
+        return n;
+    }
+    if (has_position && n < max) out[n++] = {RxMenuAction::ShowOnMap, "Show on map", "", false};
     return n;
 }
 

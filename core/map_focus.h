@@ -36,6 +36,8 @@ enum class MapAction : uint8_t {
     CancelPick,      // S526 rB: Esc in PICK MODE = leave it unchanged
     SelUp,
     SelDown,
+    TabPrev,         // S527 rA: Left with LIST focus = the previous panel tab (HEARD <- NODES)
+    TabNext,         // S527 rA: Right with LIST focus = the next panel tab (HEARD -> NODES)
     OpenMenu,        // Enter on the selected row (NOTHING selected = None: Enter does nothing)
     ClearSelection,  // S526 rA: Esc with a row selected -> fp 0, no path, panel stays open, focus -> MAP
     ToggleNames,     // S526 rA: 'l' shows/hides the node + repeater name labels (markers stay)
@@ -101,6 +103,10 @@ inline MapAction mapKeyAction(bool panel_open, MapFocus focus, bool has_selectio
             // Up/Down with NOTHING selected select the newest (top) row; main.cpp does that when fp == 0.
             case tm::Key::Up: return MapAction::SelUp;
             case tm::Key::Down: return MapAction::SelDown;
+            // S527 rA: with the LIST focused Left/Right switch the panel tab. With the MAP focused they still
+            // pan (the switch below) — the focus place, not the panel, decides.
+            case tm::Key::Left: return MapAction::TabPrev;
+            case tm::Key::Right: return MapAction::TabNext;
             case tm::Key::Enter: return has_selection ? MapAction::OpenMenu : MapAction::None;
             case tm::Key::Tab: return MapAction::FocusMap;
             case tm::Key::Esc: return has_selection ? MapAction::ClearSelection : MapAction::ClosePanel;

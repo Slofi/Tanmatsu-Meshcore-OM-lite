@@ -290,6 +290,23 @@ void routeRoundTrip() {
   CHECK(om::mc::contactHasOutPath(d.c[1]));
 }
 
+// 10a. S527 rA: boot_heard_ms is RAM ONLY. A contact encoded with it set comes back with 0, and the record
+//      width did not move (159 bytes: v4's format, unchanged by this ticket).
+void bootHeardIsRamOnly() {
+  CHECK_EQ(om::mc::kContactBlobRecordBytes, 159);
+  om::mc::ContactStore s;
+  s.count = 1;
+  s.c[0]  = makeContact(7);
+  s.c[0].boot_heard_ms = 987654u;
+  uint8_t buf[om::mc::kContactBlobMaxBytes];
+  const size_t n = om::mc::contactsEncode(s, buf, sizeof(buf));
+  CHECK_EQ(n, om::mc::kContactBlobHeaderBytes + om::mc::kContactBlobRecordBytes);
+  om::mc::ContactStore d;
+  CHECK(om::mc::contactsDecode(buf, n, d) == om::mc::ContactDecode::Ok);
+  CHECK_EQ(d.count, 1);
+  CHECK_EQ(d.c[0].boot_heard_ms, 0u);
+}
+
 // 10b. A version-1 blob (EST-437: the slot was reserved and zeroed) still loads — every route as OUT_PATH_UNKNOWN.
 //      And a version-2 blob whose route byte is not a valid encoding is treated as unknown rather than trusted.
 void oldBlobAndBadRoute() {
@@ -356,6 +373,7 @@ int main() {
   fullTable();
   nameIsTerminated();
   routeRoundTrip();
+  bootHeardIsRamOnly();
   oldBlobAndBadRoute();
   shortBufferRefused();
   if (g_failures == 0) {
