@@ -247,6 +247,8 @@ void drawHopLabels(Screen& s, const MapView& v, const mc::RxPathResult& p, int d
     }
 }
 
+void drawDottedSeg(Screen& s, int x0, int y0, int x1, int y1, uint16_t col, int* phase, int drawW);   // below
+
 // Returns how many segments were drawn (0 = nothing drawable, so a trace is not counted).
 // S525 item 1: the segment endpoints, the hop dots and the labels all come from tracePathScreen(), which adds the
 // map area's origin ONCE. v90 fed the view-local pixels straight to drawSeg/dots, so every line sat kMapAreaY px
@@ -273,32 +275,32 @@ int drawPath(Screen& s, const MapView& v, const mc::RxPathResult& p, int sender_
     tracePathScreen(lx, ly, hok, (int)p.count, kMapAreaX, kMapAreaY, hp);
     const TracePt sp = traceScreenPoint(sx, sy, kMapAreaX, kMapAreaY);
 
-    // The colour belongs to the ROW's kind; every segment on this path uses it.
-    int segs = 0;
-    if (sok && p.count > 0 && hok[0]) {
-        drawSeg(s, drawW, sp.x, sp.y, hp[0].x, hp[0].y, col, bold);
-        ++segs;
-    }
-    for (int i = 0; i + 1 < (int)p.count; ++i) {
-        if (!hok[i] || !hok[i + 1]) continue;   // a gap: the line breaks, never bridges
-        drawSeg(s, drawW, hp[i].x, hp[i].y, hp[i + 1].x, hp[i + 1].y, col, bold);
-        ++segs;
-    }
-
-    // S525 r4: the last leg ends at US. A hop path gets last-hop -> me; a direct row gets sender -> me (only
-    // when the sender is known). Same style as every other segment on this row.
+    // S525 r4: the last leg ends at US (when My position is set).
+    bool    mok = false;
+    TracePt mp  = {};
     if (v.my_set) {
         int mx = 0, my = 0;
-        if (projectRaw(v, v.my_lat_e6, v.my_lon_e6, &mx, &my)) {
-            const TracePt mp = traceScreenPoint(mx, my, kMapAreaX, kMapAreaY);
-            if (p.count > 0 && hok[p.count - 1]) {
-                drawSeg(s, drawW, hp[p.count - 1].x, hp[p.count - 1].y, mp.x, mp.y, col, bold);
-                ++segs;
-            } else if (p.count == 0 && sok) {
-                drawSeg(s, drawW, sp.x, sp.y, mp.x, mp.y, col, bold);
-                ++segs;
-            }
+        mok = projectRaw(v, v.my_lat_e6, v.my_lon_e6, &mx, &my);
+        if (mok) mp = traceScreenPoint(mx, my, kMapAreaX, kMapAreaY);
+    }
+
+    // S528 (Filip, option a): the legs come from ONE host-tested rule (tracePathLegs): neighbours in the real chain
+    // are joined SOLID (the old drawing), and a run of unpositioned hops is BRIDGED with the live traces' dotted
+    // 1 px line, so the real part of the path stays visible and the unknown part reads as unknown. The colour
+    // belongs to the ROW's kind; every leg uses it.
+    TracePathLeg legs[mc::kRxPathMaxHops + 2];
+    const int    nlegs = tracePathLegs(sok, hok, (int)p.count, mok, legs, mc::kRxPathMaxHops + 2);
+    auto at = [&](int id) -> TracePt { return id == kTraceLegSender ? sp : (id == kTraceLegMe ? mp : hp[id]); };
+    int segs = 0;
+    for (int i = 0; i < nlegs; ++i) {
+        const TracePt a = at(legs[i].from), b = at(legs[i].to);
+        if (legs[i].bridged) {
+            int phase = 0;
+            drawDottedSeg(s, a.x, a.y, b.x, b.y, col, &phase, drawW);
+        } else {
+            drawSeg(s, drawW, a.x, a.y, b.x, b.y, col, bold);
         }
+        ++segs;
     }
 
     if (dots) {

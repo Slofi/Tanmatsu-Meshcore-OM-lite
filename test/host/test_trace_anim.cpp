@@ -453,7 +453,69 @@ void testTypeColours() {
     CHECK_EQ(om::ui::typeColour(0x0C), om::ui::typeRgb565(0x94, 0xA3, 0xB8));   // the next unknown byte too
 }
 
+// S528 (Filip, option a): solid where the real chain is known, dashed across unpositioned hops, nothing invented
+// past an unknown end.
+void testPathLegs() {
+    using om::ui::TracePathLeg;
+    using om::ui::tracePathLegs;
+    using om::ui::kTraceLegSender;
+    using om::ui::kTraceLegMe;
+    TracePathLeg l[8];
+    // 1. The case Filip saw: sender known, ONE hop with no position, me set -> one BRIDGED leg sender -> me.
+    {
+        const bool h[1] = {false};
+        CHECK_EQ(tracePathLegs(true, h, 1, true, l, 8), 1);
+        CHECK_EQ(l[0].from, kTraceLegSender);
+        CHECK_EQ(l[0].to, kTraceLegMe);
+        CHECK(l[0].bridged);
+    }
+    // 2. Everything known: all legs solid (the old drawing, unchanged).
+    {
+        const bool h[2] = {true, true};
+        CHECK_EQ(tracePathLegs(true, h, 2, true, l, 8), 3);
+        CHECK(!l[0].bridged && !l[1].bridged && !l[2].bridged);
+        CHECK_EQ(l[0].from, kTraceLegSender); CHECK_EQ(l[0].to, 0);
+        CHECK_EQ(l[1].from, 0);               CHECK_EQ(l[1].to, 1);
+        CHECK_EQ(l[2].from, 1);               CHECK_EQ(l[2].to, kTraceLegMe);
+    }
+    // 3. A gap in the middle: sender -> h0 solid, h0 -> h2 bridged, h2 -> me solid.
+    {
+        const bool h[3] = {true, false, true};
+        CHECK_EQ(tracePathLegs(true, h, 3, true, l, 8), 3);
+        CHECK(!l[0].bridged);
+        CHECK_EQ(l[1].from, 0); CHECK_EQ(l[1].to, 2); CHECK(l[1].bridged);
+        CHECK(!l[2].bridged);
+    }
+    // 4. Unknown sender: the line starts at the first known hop, nothing bridged from nowhere.
+    {
+        const bool h[2] = {false, true};
+        CHECK_EQ(tracePathLegs(false, h, 2, true, l, 8), 1);
+        CHECK_EQ(l[0].from, 1); CHECK_EQ(l[0].to, kTraceLegMe); CHECK(!l[0].bridged);
+    }
+    // 5. No me: the line ends at the last known point; an unknown last hop is not bridged to nothing.
+    {
+        const bool h[2] = {true, false};
+        CHECK_EQ(tracePathLegs(true, h, 2, false, l, 8), 1);
+        CHECK(!l[0].bridged);
+    }
+    // 6. Direct row: sender -> me, solid; with me unset, nothing at all.
+    CHECK_EQ(tracePathLegs(true, nullptr, 0, true, l, 8), 1);
+    CHECK(!l[0].bridged);
+    CHECK_EQ(tracePathLegs(true, nullptr, 0, false, l, 8), 0);
+    // 7. Only one known point anywhere: no leg.
+    {
+        const bool h[2] = {false, false};
+        CHECK_EQ(tracePathLegs(false, h, 2, true, l, 8), 0);
+    }
+    // 8. The output cap is respected.
+    {
+        const bool h[3] = {true, true, true};
+        CHECK_EQ(tracePathLegs(true, h, 3, true, l, 2), 2);
+    }
+}
+
 int main() {
+    testPathLegs();
     testScreenPointInvariant();
     testReanchor();
     testSavedView();

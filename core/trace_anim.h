@@ -191,5 +191,45 @@ inline bool traceDashLit(int phase) {
     return p < kTraceDashOn;
 }
 
+// S528 (Filip, option a: "so some of the real path is still shown"): the legs of a SELECTED HEARD row's path.
+// The chain is sender, hop 0 .. hop count-1 (path order, last nearest us), me. Every KNOWN point is joined to the
+// previous known one: SOLID when they are neighbours in the real chain, BRIDGED (drawn dashed) when one or more
+// unpositioned points lie between them, so the real part stays solid and the unknown part reads as unknown. An
+// unknown sender or an unknown me is never bridged FROM or TO: the line starts at the first known point and ends
+// at the last one. A direct row (count 0) with both ends known is one solid leg sender -> me (heard directly).
+constexpr int kTraceLegSender = -1;
+constexpr int kTraceLegMe     = -2;
+struct TracePathLeg {
+    int  from    = 0;      // kTraceLegSender, kTraceLegMe or a hop index
+    int  to      = 0;
+    bool bridged = false;  // true = unpositioned hop(s) in between: dashed
+};
+inline int tracePathLegs(bool sender_ok, const bool* hop_ok, int count, bool me_ok, TracePathLeg* out, int max) {
+    if (out == nullptr || max <= 0 || count < 0 || (count > 0 && hop_ok == nullptr)) return 0;
+    int  n    = 0;
+    bool have = false;   // a known point has been seen
+    int  prev = 0;
+    bool gap  = false;   // an unknown point since `prev`
+    auto visit = [&](int id, bool known) {
+        if (!known) {
+            if (have) gap = true;
+            return;
+        }
+        if (have && n < max) {
+            out[n].from    = prev;
+            out[n].to      = id;
+            out[n].bridged = gap;
+            ++n;
+        }
+        have = true;
+        prev = id;
+        gap  = false;
+    };
+    visit(kTraceLegSender, sender_ok);
+    for (int i = 0; i < count; ++i) visit(i, hop_ok[i]);
+    visit(kTraceLegMe, me_ok);
+    return n;
+}
+
 }  // namespace ui
 }  // namespace om
