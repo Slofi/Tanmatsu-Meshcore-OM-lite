@@ -1126,6 +1126,11 @@ int          g_rptr_set_tx = 0;                      // the +/- draft on the TX 
 char         g_rptr_set_line[128] = "";              // the exact line the open confirm will send
 char         g_rptr_set_line2[128] = "";             // its second half ("set lon ..."); empty for most rows
 uint32_t     g_rptr_answer_seen = 0;                 // the last answer already shown as a notice
+// S528 v113: the Default region picker. Its choices are the parsed region rows (read under the lock) plus
+// one "<null> (no default)"; there is no text field, so a default can never be typed.
+bool         g_rptr_region_pick = false;
+int          g_rptr_region_pick_focus = 0;
+om::rptr::Settings g_rptr_set_copy;                  // main task only: one copy for the key decisions
 
 ChatSub     g_chat_sub         = ChatSub::None;
 ChatField   g_chat_field       = ChatField::None;
@@ -3930,6 +3935,8 @@ extern "C" void app_main(void) {
         rv.set_edit_len  = g_rptr_set_text_len;
         rv.set_edit_cursor = g_rptr_set_cursor;
         rv.set_tx_draft  = g_rptr_set_tx;
+        rv.region_pick   = g_rptr_region_pick;               // S528 v113
+        rv.region_pick_focus = g_rptr_region_pick_focus;
         if (g_rptr_mode == 1) {
             if (g_rptr_note[0] != '\0')
                 rv.note = g_rptr_note;
@@ -4772,8 +4779,51 @@ extern "C" void app_main(void) {
                             // EST-470 item 3: the status view's SETTINGS rows. Enter edits (the shared text
                             // field, a toggle, `+`/`-`, or an action), and EVERY change goes through the shared
                             // confirm sheet, which names the exact CLI line it will send.
-                            const int row_count = (int)om::rptr::kSetRowCount;
-                            if (settings_frame.confirmOpen() && g_confirm_target == ConfirmTarget::RptrSetting) {
+                            // S528 v113: the list position follows the parsed region count; the core skips the
+                            // hidden region slots and keeps Up from the first row on the stats page.
+                            if (g_rptr_region_pick) {
+                                // S528 v113: the Default region picker. It owns every key while it is up;
+                                // only a name the repeater ANSWERED (or the null row) can be chosen.
+                                handled = true;
+                                dirty   = true;
+                                om::rptrlink::lock();
+                                g_rptr_set_copy = om::rptrlink::settings();
+                                om::rptrlink::unlock();
+                                const int named = om::rptr::regionSelectableCount(g_rptr_set_copy.regions);
+                                if (k == tm::Key::Esc) {
+                                g_rptr_region_pick = false;
+                                } else if (k == tm::Key::Up) {
+                                    if (g_rptr_region_pick_focus > 0) --g_rptr_region_pick_focus;
+                                } else if (k == tm::Key::Down) {
+                                    if (g_rptr_region_pick_focus < named) ++g_rptr_region_pick_focus;
+                                } else if (k == tm::Key::Enter) {
+                                    char line[64] = "";
+                                    const int pick = g_rptr_region_pick_focus;
+                                    const bool is_null = (pick == named);
+                                    const char* picked = nullptr;
+                                    if (!is_null)
+                                        om::rptr::regionSelectableName(g_rptr_set_copy.regions, pick, &picked);
+                                    const int n = om::rptr::cliRegionDefaultPick(
+                                        line, sizeof(line), g_rptr_set_copy.regions, pick);
+                                    if (n > 0 && (is_null || picked != nullptr)) {
+                                        char text[192] = "";
+                                        om::rptr::confirmRegionDefaultText(text, sizeof(text), !is_null,
+                                                                           picked);
+                                        snprintf(g_rptr_set_line, sizeof(g_rptr_set_line), "%s", line);
+                                        g_rptr_set_line2[0] = '\0';
+                                        snprintf(g_confirm_title, sizeof(g_confirm_title), "Default region");
+                                        snprintf(g_confirm_text, sizeof(g_confirm_text), "%s", text);
+                                        snprintf(g_confirm_apply, sizeof(g_confirm_apply), "%s",
+                                                 is_null ? "Clear" : "Make default");
+                                        g_confirm_danger = false;
+                                        g_confirm_target = ConfirmTarget::RptrSetting;
+                                        settings_frame.beginConfirm((int)om::rptr::SetRow::RegionDefault);
+                                    } else {
+                                        om::ui::noticeSet("No region chosen; nothing sent", 3000);
+                                    }
+                                    g_rptr_region_pick = false;
+                                }
+                            } else if (settings_frame.confirmOpen() && g_confirm_target == ConfirmTarget::RptrSetting) {
                                 // The sheet owns every key: it opens on Cancel, Left/Right move to Send, Esc
                                 // cancels. Nothing behind it moves.
                                 handled = true;
@@ -4799,6 +4849,7 @@ extern "C" void app_main(void) {
                                                           4000);
                                         g_rptr_mode      = 0;
                                         g_rptr_set_focus = -1;
+                                        g_rptr_region_pick = false;   // S528 v113: no picker survives leaving the section
                                         g_rptr_set_edit  = false;
                                         om::rptrlink::logout();
                                     } else {
@@ -4930,16 +4981,20 @@ extern "C" void app_main(void) {
                                 g_rptr_pw_len = 0;
                                 g_rptr_pw_cursor = 0;
                                 g_rptr_set_focus = -1;
+                                g_rptr_region_pick = false;   // S528 v113: no picker survives leaving the section
                                 g_rptr_set_edit  = false;
                                 om::rptrlink::logout();
                                 dirty = true;
                             } else if (k == tm::Key::Up || k == tm::Key::Down) {
                                 const int step = k == tm::Key::Down ? 1 : -1;
-                                g_rptr_set_focus += step;
+                                om::rptrlink::lock();
+                                g_rptr_set_copy = om::rptrlink::settings();
+                                om::rptrlink::unlock();
                                 // S526 v105 (Claude; Filip: "when I scroll to the top of the RPTR mng list, this
                                 // info page is seen"): Up from the first settings row goes back to -1, the stats.
-                                if (g_rptr_set_focus < -1) g_rptr_set_focus = -1;
-                                if (g_rptr_set_focus >= row_count) g_rptr_set_focus = row_count - 1;
+                                // S528 v113: the core skips the region slots the current answers do not fill.
+                                g_rptr_set_focus =
+                                    om::rptr::settingsRowStep(g_rptr_set_copy, g_rptr_set_focus, step);
                                 // The TX power draft starts from the repeater's OWN value; unread stays unread
                                 // (-1) until the first step, so the row cannot show a number nobody answered.
                                 if (g_rptr_set_focus == (int)om::rptr::SetRow::TxPower) {
@@ -4969,7 +5024,81 @@ extern "C" void app_main(void) {
                                 dirty = true;
                             } else if (k == tm::Key::Enter && g_rptr_set_focus >= 0) {
                                 const int row = g_rptr_set_focus;
-                                if (om::rptr::setRowIsPassword(row)) {
+                                if (om::rptr::setRowIsRegionHeading(row)) {
+                                    // S528 v113: Enter on the heading is the REGIONS read (three lines).
+                                    if (!om::rptrlink::regionsReadStart())
+                                        om::ui::noticeSet("Not read: the repeater is not logged in", 3000);
+                                } else if (om::rptr::setRowIsRegionDefault(row)) {
+                                    // The picker's choices are ONLY the names the repeater answered, plus
+                                    // "<null> (no default)". Nothing is typed and nothing is sent yet.
+                                    om::rptrlink::lock();
+                                    g_rptr_set_copy = om::rptrlink::settings();
+                                    om::rptrlink::unlock();
+                                    const om::rptr::Regions& regs = g_rptr_set_copy.regions;
+                                    if (!regs.haveAllowed || !regs.haveDenied) {
+                                        om::ui::noticeSet("Read the regions first: Enter on REGIONS", 3000);
+                                    } else {
+                                        const int named = om::rptr::regionSelectableCount(regs);
+                                        int focus = named;   // "<null> (no default)" is the last row
+                                        if (regs.defaultKnown && regs.hasDefault) {
+                                            for (int i = 0; i < named; ++i) {
+                                                const char* nm = nullptr;
+                                                if (om::rptr::regionSelectableName(regs, i, &nm) && nm != nullptr &&
+                                                    strcmp(nm, regs.defaultName) == 0) {
+                                                    focus = i;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        g_rptr_region_pick_focus = focus;
+                                        g_rptr_region_pick       = true;
+                                    }
+                                } else if (om::rptr::setRowIsRegionSave(row)) {
+                                    // The ONE line that persists allowf/denyf (`region save`).
+                                    snprintf(g_rptr_set_line, sizeof(g_rptr_set_line), "%s",
+                                             om::rptr::kCliRegionSave);
+                                    g_rptr_set_line2[0] = '\0';
+                                    snprintf(g_confirm_title, sizeof(g_confirm_title), "Save regions");
+                                    snprintf(g_confirm_text, sizeof(g_confirm_text), "%s",
+                                             om::rptr::kRegionSaveQuestion);
+                                    snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Save");
+                                    g_confirm_danger = false;
+                                    g_confirm_target = ConfirmTarget::RptrSetting;
+                                    settings_frame.beginConfirm(row);   // opens on Cancel
+                                } else if (om::rptr::setRowIsRegionSlot(row)) {
+                                    // A named region toggles flood (behind the shared sheet). The wildcard is
+                                    // READ-ONLY: denying it would stop every unscoped flood, so Enter only says so.
+                                    om::rptrlink::lock();
+                                    g_rptr_set_copy = om::rptrlink::settings();
+                                    om::rptrlink::unlock();
+                                    const int slot = row - (int)om::rptr::SetRow::RegionFirst;
+                                    if (slot < 0 || slot >= g_rptr_set_copy.regions.count) {
+                                        om::ui::noticeSet("This region is not read yet", 2500);
+                                    } else {
+                                        const om::rptr::RegionRow& rr = g_rptr_set_copy.regions.rows[slot];
+                                        if (rr.wildcard) {
+                                            om::ui::noticeSet(
+                                                "* is read-only: it repeats every other region's flood", 3500);
+                                        } else {
+                                            char line[64] = "";
+                                            char text[192] = "";
+                                            if (om::rptr::cliRegionToggle(line, sizeof(line), rr) > 0 &&
+                                                om::rptr::confirmRegionFloodText(text, sizeof(text), rr.name,
+                                                                                 rr.floodOn) > 0) {
+                                                snprintf(g_rptr_set_line, sizeof(g_rptr_set_line), "%s", line);
+                                                g_rptr_set_line2[0] = '\0';
+                                                snprintf(g_confirm_title, sizeof(g_confirm_title),
+                                                         "Region flood");
+                                                snprintf(g_confirm_text, sizeof(g_confirm_text), "%s", text);
+                                                snprintf(g_confirm_apply, sizeof(g_confirm_apply), "%s",
+                                                         rr.floodOn ? "Stop" : "Allow");
+                                                g_confirm_danger = false;
+                                                g_confirm_target = ConfirmTarget::RptrSetting;
+                                                settings_frame.beginConfirm(row);   // opens on Cancel
+                                            }
+                                        }
+                                    }
+                                } else if (om::rptr::setRowIsPassword(row)) {
                                     // S526 rE: the field opens EMPTY and is drawn as dots; the stored password
                                     // is never read back into it.
                                     g_rptr_set_text[0]  = '\0';
@@ -6834,6 +6963,7 @@ extern "C" void app_main(void) {
                 // S527 v109: the login reads part 2a + radio only; `r` reads the 2b rows (see kSetReadLoginCount).
                 om::rptrlink::settingsReadStart(false);
                 g_rptr_set_focus = -1;
+                g_rptr_region_pick = false;   // S528 v113: no picker survives leaving the section
                 g_rptr_set_edit  = false;
                 dirty = true;
             }
@@ -6872,6 +7002,7 @@ extern "C" void app_main(void) {
             } else {
                 // Leaving the status view (Esc, a reboot, a logout) drops the section's cursor and its draft.
                 g_rptr_set_focus = -1;
+                g_rptr_region_pick = false;   // S528 v113: no picker survives leaving the section
                 g_rptr_set_edit  = false;
             }
             static uint32_t last_scan_serial = 0;

@@ -212,7 +212,17 @@ void drawSetRow(Screen& s, const RptrView& v, int x, int rw, int row, int y0) {
     }
     // S526 (Claude): drawText takes the BASELINE, so y0 + 5 drew the label above its own band (Filip: "the
     // selection box is miss-aligned"). Centre both texts in the row the way the text fields do.
-    drawText(s, Face::Body, x, textBaseline(s, Face::Body, y0, kSetRowH), om::rptr::setRowLabel(row),
+    char label[48];
+    if (om::rptr::setRowIsRegionSlot(row) && v.set != nullptr) {
+        const int slot = row - (int)om::rptr::SetRow::RegionFirst;
+        if (slot >= 0 && slot < v.set->regions.count)
+            om::rptr::regionRowLabel(v.set->regions.rows[slot], label, sizeof(label));
+        else
+            label[0] = '\0';
+    } else {
+        snprintf(label, sizeof(label), "%s", om::rptr::setRowLabel(row));
+    }
+    drawText(s, Face::Body, x, textBaseline(s, Face::Body, y0, kSetRowH), label,
              focused ? kAccInk : kInk);
 
     char value[64] = "\xe2\x80\xa6";   // U+2026: "not read yet", the ticket's own glyph
@@ -222,8 +232,11 @@ void drawSetRow(Screen& s, const RptrView& v, int x, int rw, int row, int y0) {
         } else if (om::rptr::setRowIsAction(row)) {
             snprintf(value, sizeof(value), "%s", row == (int)om::rptr::SetRow::Reboot ? "reboot" : "send");
         } else if (!om::rptr::settingsRowValue(*v.set, row, value, sizeof(value))) {
+            // S528 v113: the REGIONS read is Enter on the heading (not `r`), so say that before the first read.
+            if (row == (int)om::rptr::SetRow::RegionsHeading)
+                snprintf(value, sizeof(value), "Enter reads");
             // S527 v109: a 2b row the login does not read says how to read it, unless an `r` pass is filling it.
-            if (om::rptr::setRowReadOnDemand(row) && !v.set_reading_all)
+            else if (om::rptr::setRowReadOnDemand(row) && !v.set_reading_all)
                 snprintf(value, sizeof(value), "r reads");
             else
                 snprintf(value, sizeof(value), "\xe2\x80\xa6");
@@ -231,6 +244,41 @@ void drawSetRow(Screen& s, const RptrView& v, int x, int rw, int row, int y0) {
     }
     drawTextClipped(s, Face::Kv, x + 150, textBaseline(s, Face::Kv, y0, kSetRowH), right - (x + 150) - 6, value,
                     focused ? kAcc : kDim);
+}
+
+// S528 v113: the Default region picker. It draws ONLY the names the repeater answered (plus one
+// "<null> (no default)" row), so a default can never be a typed invention. It sits over the status pane;
+// the key handling is main.cpp's, with the same regionSelectable* mapping the core host-tests.
+void drawRegionPicker(Screen& s, const RptrView& v, int x, int rw, int top) {
+    if (v.set == nullptr) return;
+    const om::rptr::Regions& regs = v.set->regions;
+    const int named = om::rptr::regionSelectableCount(regs);
+    const int total = named + 1;   // the last row is "<null> (no default)"
+    const int row_h = 30;
+    const int box_x = x - 10;
+    const int box_y = top + 10;
+    const int box_w = rw + 10;
+    const int box_h = 38 + total * row_h + 8;
+    s.fillRect(box_x, box_y, box_w, box_h, kFieldBg);
+    s.frame(box_x, box_y, box_w, box_h, 2, kAcc);
+    drawText(s, Face::Title, box_x + 12, box_y + 24, "Default region", kInk);
+    for (int i = 0; i < total; ++i) {
+        const int ry = box_y + 30 + i * row_h;
+        const bool focused = (i == v.region_pick_focus);
+        if (focused) {
+            s.fillRect(box_x + 6, ry, box_w - 12, row_h, kSelBg);
+            s.frame(box_x + 6, ry, box_w - 12, row_h, 2, kAcc);
+        }
+        char label[40];
+        const char* name = nullptr;
+        if (i < named && om::rptr::regionSelectableName(regs, i, &name) && name != nullptr)
+            snprintf(label, sizeof(label), "#%s", name);
+        else
+            snprintf(label, sizeof(label), "<null> (no default)");
+        drawTextClipped(s, Face::Row, box_x + 18, ry + 21, box_w - 36, label,
+                        focused ? kAccInk : kInk);
+    }
+    drawText(s, Face::Hint, box_x + 12, box_y + box_h - 10, "Enter chooses · Esc cancels", kDimmer);
 }
 
 void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
@@ -327,15 +375,21 @@ void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
         const int rows_bot = pane_bot - 46;
         int       visible  = (rows_bot - rows_top) / kSetRowH;
         if (visible < 1) visible = 1;
-        if (v.set_focus >= 0) {
-            if (v.set_focus < s_set_first) s_set_first = v.set_focus;
-            if (v.set_focus >= s_set_first + visible) s_set_first = v.set_focus - visible + 1;
+        // S528 v113: the REGIONS slots are dynamic, so the list index and the SetRow are no longer the
+        // same number. The core owns both directions; an empty region slot is hidden.
+        const int count = v.set != nullptr ? om::rptr::settingsRowCount(*v.set) : 0;
+        const int focus_index =
+            v.set != nullptr ? om::rptr::settingsListIndex(*v.set, v.set_focus) : v.set_focus;
+        if (focus_index >= 0) {
+            if (focus_index < s_set_first) s_set_first = focus_index;
+            if (focus_index >= s_set_first + visible) s_set_first = focus_index - visible + 1;
         }
-        const int count = (int)om::rptr::kSetRowCount;
         if (s_set_first > count - visible) s_set_first = count - visible;
         if (s_set_first < 0) s_set_first = 0;
-        for (int row = s_set_first; row < count && row < s_set_first + visible; ++row) {
-            const int cy = rows_top + (row - s_set_first) * kSetRowH;
+        for (int i = s_set_first; i < count && i < s_set_first + visible; ++i) {
+            const int row = v.set != nullptr ? om::rptr::settingsRowAtIndex(*v.set, i) : i;
+            if (row < 0) continue;
+            const int cy = rows_top + (i - s_set_first) * kSetRowH;
             if (cy + kSetRowH <= y0 || cy >= pane_bot) continue;
             drawSetRow(s, v, x, rw, row, cy);
         }
@@ -400,6 +454,7 @@ void drawRptr(Screen& s, const RptrView& v) {
     if (v.mode == RptrMode::Status) {
         const int fx = kTmPad + 8;
         drawStatusDetail(s, v, fx, W - kTmPad - fx, work_top);
+        if (v.region_pick) drawRegionPicker(s, v, fx, W - kTmPad - fx, work_top);
     } else {
     drawFoundRows(s, v, list_x0, list_x1, work_top + 44);
     drawText(s, Face::Meta, list_x0, work_top + 18, "REPEATERS", kDim);
@@ -445,20 +500,31 @@ void drawRptr(Screen& s, const RptrView& v) {
         hints[n++] = {"esc", "back"};
     } else {
         // EST-470: the status view's settings rows. Left/Right is the TX power draft, the only stepper here.
-        if (v.set_edit) {
+        // S528 v113: the wildcard region row is read-only, and the REGIONS heading's Enter is a READ.
+        bool region_ro = false;
+        if (v.set != nullptr && om::rptr::setRowIsRegionSlot(v.set_focus)) {
+            const int slot = v.set_focus - (int)om::rptr::SetRow::RegionFirst;
+            region_ro = slot >= 0 && slot < v.set->regions.count && v.set->regions.rows[slot].wildcard;
+        }
+        if (v.region_pick) {
+            hints[n++] = {"Enter", "choose"};
+        } else if (v.set_edit) {
             hints[n++] = {"Enter", "send"};
             hints[n++] = {"bksp", "delete"};
         } else if (v.set_focus == (int)om::rptr::SetRow::TxPower) {
             hints[n++] = {"l/r", "dBm"};
             hints[n++] = {"Enter", "send"};
-        } else if (v.set_focus >= 0 && om::rptr::setRowIsReadOnly(v.set_focus)) {
+        } else if (v.set_focus == (int)om::rptr::SetRow::RegionsHeading) {
+            hints[n++] = {"Enter", "read"};
+            hints[n++] = {"r", "re-read"};
+        } else if (region_ro || (v.set_focus >= 0 && om::rptr::setRowIsReadOnly(v.set_focus))) {
             hints[n++] = {"Enter", "read-only"};
             hints[n++] = {"r", "re-read"};
         } else {
             hints[n++] = {"Enter", "change"};
             hints[n++] = {"r", "re-read"};
         }
-        hints[n++] = {"esc", v.set_edit ? "cancel" : "log out"};
+        hints[n++] = {"esc", v.region_pick || v.set_edit ? "cancel" : "log out"};
     }
     drawHintBar(s, tm::Page::Rptr, hints, n);
 }

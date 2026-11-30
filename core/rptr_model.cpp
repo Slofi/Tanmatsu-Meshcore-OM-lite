@@ -498,7 +498,12 @@ const char* const kLabels[kSetRowCount] = {
     "Radio freq", "Radio BW", "Radio SF", "Radio CR",
     "RX delay", "TX delay", "Direct TX delay", "Airtime factor", "Flood max", "Loop detect",
     "Multi acks", "Advert interval", "Flood advert interval", "Path hash mode",
-    "Int threshold", "AGC reset interval", "CAD", "RX gain", "Duty cycle"};
+    "Int threshold", "AGC reset interval", "CAD", "RX gain", "Duty cycle",
+    // S528 v113: the REGIONS section. A region slot's label is dynamic (regionRowLabel), so its entry here is
+    // empty; an empty slot is never drawn or focused.
+    "REGIONS", "Default region",
+    "", "", "", "", "", "", "", "",
+    "Save regions"};
 
 // A tiny strict parser: digits, one optional '.', digits. No signs, no exponents. Used by the coordinate and the
 // TX-power readers, so a stray answer ("OK", "Error...") is refused rather than read as a number.
@@ -546,7 +551,11 @@ const char* const kRanges[kSetRowCount] = {
     nullptr, nullptr, nullptr, nullptr,                                  // RadioFreq..RadioCr (read-only)
     "0-20 seconds", "0-2 seconds", "0-2 seconds", "0-9", "0-64",
     "off, minimal, moderate or strict", "on or off", "0 or 60-240 minutes", "0 or 3-168 hours",
-    "0, 1 or 2", "0-255", "0-1020", "on or off", "on or off", "1-100"};
+    "0, 1 or 2", "0-255", "0-1020", "on or off", "on or off", "1-100",
+    // S528 v113: no numeric range for the REGIONS rows (the default picker and the confirm own them).
+    nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr};
 
 const char* const kLoopText[4] = {"off", "minimal", "moderate", "strict"};
 const char* const kLoopCmd[4] = {"set loop.detect off", "set loop.detect minimal",
@@ -664,6 +673,447 @@ int setReadRow(const char* cmd) {
   return -1;
 }
 
+// =============================================================================== S528 v113: regions
+namespace {
+
+// RegionMap.cpp:52-55: '-' '$' '#' digits and c >= 'A' (so lowercase and UTF-8 bytes pass too).
+bool regionNameChar(char c) {
+  const unsigned char u = (unsigned char)c;   // upstream takes uint8_t, so UTF-8 bytes pass
+  return u == '-' || u == '$' || u == '#' || (u >= '0' && u <= '9') || u >= 'A';
+}
+
+// A name the CLI can send: 1..kRegionNameMax bytes, RegionMap's own alphabet, and never the wildcard.
+bool regionNameValid(const char* name) {
+  if (name == nullptr || name[0] == '\0' || strcmp(name, "*") == 0) return false;
+  int n = 0;
+  for (const char* p = name; *p != '\0'; ++p) {
+    if (++n > kRegionNameMax || !regionNameChar(*p)) return false;
+  }
+  return true;
+}
+
+// The list writer emits `name,name,...,name` with no spaces, '*' for the wildcard and "-none-" when empty
+// (RegionMap.cpp:319-345). One token at a time; empty items and a trailing comma are simply skipped.
+struct RegionIter {
+  const char* p = nullptr;
+  char        name[kRegionNameMax + 1] = "";
+  bool        wildcard = false;
+  bool        valid = false;
+};
+
+bool regionIterNext(RegionIter* it) {
+  if (it == nullptr || it->p == nullptr) return false;
+  while (*it->p != '\0') {
+    const char* comma = strchr(it->p, ',');
+    const size_t len  = comma != nullptr ? (size_t)(comma - it->p) : strlen(it->p);
+    const char*  tok  = it->p;
+    it->p = comma != nullptr ? comma + 1 : it->p + len;
+    it->valid    = true;
+    it->wildcard = false;
+    it->name[0]  = '\0';
+    if (len == 0) continue;                                      // an empty item
+    if (len == 6 && memcmp(tok, "-none-", 6) == 0) continue;     // CommonCLI.cpp:1014
+    if (len == 1 && tok[0] == '*') {
+      it->wildcard = true;
+      return true;
+    }
+    if (len > (size_t)kRegionNameMax) {
+      it->valid = false;
+      return true;
+    }
+    for (size_t i = 0; i < len; ++i) {
+      if (!regionNameChar(tok[i])) {
+        it->valid = false;
+        return true;
+      }
+    }
+    memcpy(it->name, tok, len);
+    it->name[len] = '\0';
+    return true;
+  }
+  return false;
+}
+
+bool regionListScanOk(const char* list, bool* hasWildcard) {
+  if (hasWildcard != nullptr) *hasWildcard = false;
+  RegionIter it{list};
+  while (regionIterNext(&it)) {
+    if (!it.valid) return false;
+    if (it.wildcard && hasWildcard != nullptr) *hasWildcard = true;
+  }
+  return true;
+}
+
+bool regionListHasName(const char* list, const char* want, bool* wildcard) {
+  if (wildcard != nullptr) *wildcard = false;
+  RegionIter it{list};
+  while (regionIterNext(&it)) {
+    if (!it.valid) return false;
+    if (it.wildcard) {
+      if (wildcard != nullptr) *wildcard = true;
+      continue;
+    }
+    if (strcmp(it.name, want) == 0) return true;
+  }
+  return false;
+}
+
+void regionAddRow(Regions* r, const char* name, bool wildcard, bool on) {
+  for (int i = 0; i < r->count; ++i) {
+    if (r->rows[i].wildcard == wildcard &&
+        (wildcard || strcmp(r->rows[i].name, name) == 0))
+      return;
+  }
+  if (r->count >= kMaxRegionRows) {
+    ++r->more;
+    return;
+  }
+  RegionRow& row = r->rows[r->count++];
+  row = RegionRow();
+  if (!wildcard) snprintf(row.name, sizeof(row.name), "%s", name);
+  row.wildcard = wildcard;
+  row.floodOn  = on;
+}
+
+// Rebuild the page's rows from the two raw list answers. False = a list (or the pair) is not usable; the
+// caller's note then carries the raw answer and NO row is guessed.
+bool regionRebuild(Regions* r) {
+  r->incomplete = false;
+  r->note[0]    = '\0';
+  r->noteBad    = false;
+  r->count      = 0;
+  r->more       = 0;
+  if (!r->haveAllowed || !r->haveDenied) return true;
+
+  // RegionMap.cpp:337 appends only when (used + name_len + 2) < 160. The longest name is 30 bytes, so a
+  // reply of 128 bytes or more may have had one silently skipped. This is the exact fit test, not a guess.
+  const size_t alen = strlen(r->allowed);
+  const size_t dlen = strlen(r->denied);
+  r->incomplete = alen + (size_t)kRegionNameMax + 2 >= (size_t)kRegionReplyBytes ||
+                  dlen + (size_t)kRegionNameMax + 2 >= (size_t)kRegionReplyBytes;
+
+  bool aw = false, dw = false;
+  if (!regionListScanOk(r->allowed, &aw)) {
+    snprintf(r->note, sizeof(r->note), "%s", r->allowed);
+    r->noteBad = true;
+    return false;
+  }
+  if (!regionListScanOk(r->denied, &dw)) {
+    snprintf(r->note, sizeof(r->note), "%s", r->denied);
+    r->noteBad = true;
+    return false;
+  }
+  // A name in BOTH lists (or the wildcard in both) is an inconsistent pair: show the raw answer, guess nothing.
+  if (aw && dw) {
+    snprintf(r->note, sizeof(r->note), "%s", r->allowed);
+    r->noteBad = true;
+    return false;
+  }
+  {
+    RegionIter a{r->allowed};
+    while (regionIterNext(&a)) {
+      if (!a.valid) {
+        snprintf(r->note, sizeof(r->note), "%s", r->allowed);
+        r->noteBad = true;
+        return false;
+      }
+      if (a.wildcard) continue;
+      if (regionListHasName(r->denied, a.name, nullptr)) {
+        snprintf(r->note, sizeof(r->note), "%s", r->allowed);
+        r->noteBad = true;
+        return false;
+      }
+    }
+  }
+
+  // The wildcard row first (RegionMap.cpp:321-325 writes it first), then the allowed names, then the
+  // denied-only names, each in the repeater's own order.
+  if (aw || dw) regionAddRow(r, "", true, aw);
+  {
+    RegionIter a{r->allowed};
+    while (regionIterNext(&a)) {
+      if (a.valid && !a.wildcard) regionAddRow(r, a.name, false, true);
+    }
+  }
+  {
+    RegionIter d{r->denied};
+    while (regionIterNext(&d)) {
+      if (d.valid && !d.wildcard) regionAddRow(r, d.name, false, false);
+    }
+  }
+  return true;
+}
+
+bool regionParseDefault(const char* reply, bool* has, char* name, size_t cap) {
+  static const char kPrefix[] = " default scope is ";   // CommonCLI.cpp: " default scope is %s"
+  const size_t pl = sizeof(kPrefix) - 1;
+  if (reply == nullptr || strncmp(reply, kPrefix, pl) != 0) return false;
+  const char* v = reply + pl;
+  if (strcmp(v, "<null>") == 0) {
+    *has = false;
+    if (cap > 0) name[0] = '\0';
+    return true;
+  }
+  if (!regionNameValid(v)) return false;
+  *has = true;
+  snprintf(name, cap, "%s", v);
+  return true;
+}
+
+int buildRegionNameCmd(char* out, size_t cap, const char* verb, const char* name) {
+  if (out == nullptr || cap == 0 || !regionNameValid(name)) {
+    if (out != nullptr && cap > 0) out[0] = '\0';
+    return 0;
+  }
+  const int n = snprintf(out, cap, "region %s %s", verb, name);
+  if (n <= 0 || (size_t)n >= cap) {
+    out[0] = '\0';
+    return 0;
+  }
+  return n;
+}
+
+}  // namespace
+
+RegionCmd regionCmdKind(const char* line) {
+  if (line == nullptr) return RegionCmd::None;
+  if (strcmp(line, kCliRegionListAllowed) == 0) return RegionCmd::ListAllowed;
+  if (strcmp(line, kCliRegionListDenied) == 0) return RegionCmd::ListDenied;
+  if (strcmp(line, kCliRegionDefaultRead) == 0) return RegionCmd::DefaultRead;
+  if (strcmp(line, kCliRegionSave) == 0) return RegionCmd::Save;
+  if (strncmp(line, "region allowf ", 14) == 0 && line[14] != '\0') return RegionCmd::AllowFlood;
+  if (strncmp(line, "region denyf ", 13) == 0 && line[13] != '\0') return RegionCmd::DenyFlood;
+  if (strncmp(line, "region default ", 15) == 0 && line[15] != '\0')
+    return strcmp(line + 15, "<null>") == 0 ? RegionCmd::DefaultClear : RegionCmd::DefaultSet;
+  return RegionCmd::None;
+}
+
+bool regionCmdIsRead(RegionCmd c) {
+  return c == RegionCmd::ListAllowed || c == RegionCmd::ListDenied || c == RegionCmd::DefaultRead;
+}
+
+bool regionCmdIsFlood(RegionCmd c) { return c == RegionCmd::AllowFlood || c == RegionCmd::DenyFlood; }
+
+bool regionChangeAnswerOk(RegionCmd c, const char* reply) {
+  if (reply == nullptr) return false;
+  if (c == RegionCmd::DefaultSet || c == RegionCmd::DefaultClear) {
+    // CommonCLI.cpp:962/973: " default scope is now <name>" / " default scope is now <null>".
+    static const char kNow[] = " default scope is now ";
+    const size_t      pl     = sizeof(kNow) - 1;
+    return strncmp(reply, kNow, pl) == 0 && reply[pl] != '\0';
+  }
+  if (c == RegionCmd::AllowFlood || c == RegionCmd::DenyFlood || c == RegionCmd::Save)
+    return strcmp(reply, "OK") == 0;   // CommonCLI.cpp:917/922/930 — exactly "OK"
+  return false;
+}
+
+const char* regionReadCmd(int i) {
+  switch (i) {
+    case 0: return kCliRegionListAllowed;
+    case 1: return kCliRegionListDenied;
+    case 2: return kCliRegionDefaultRead;
+    default: return nullptr;
+  }
+}
+
+bool regionApplyAnswer(Settings* s, const char* read_cmd, const char* reply) {
+  if (s == nullptr || read_cmd == nullptr || reply == nullptr) return false;
+  Regions&    r = s->regions;
+  const RegionCmd c = regionCmdKind(read_cmd);
+  if (c == RegionCmd::ListAllowed || c == RegionCmd::ListDenied) {
+    // A single unusable list is refused AT ONCE (its raw answer stays for the REGIONS row), rather than
+    // waiting for the other list to arrive.
+    bool wildcard = false;
+    const bool ok = regionListScanOk(reply, &wildcard);
+    if (c == RegionCmd::ListAllowed) {
+      snprintf(r.allowed, sizeof(r.allowed), "%s", reply);
+      r.haveAllowed = true;
+    } else {
+      snprintf(r.denied, sizeof(r.denied), "%s", reply);
+      r.haveDenied = true;
+    }
+    if (!ok) {
+      r.count   = 0;
+      r.more    = 0;
+      snprintf(r.note, sizeof(r.note), "%s", reply);
+      r.noteBad = true;
+      return false;
+    }
+    return regionRebuild(&r);
+  }
+  if (c == RegionCmd::DefaultRead) {
+    r.haveDefaultRead = true;
+    snprintf(r.defaultRaw, sizeof(r.defaultRaw), "%s", reply);
+    bool has = false;
+    char name[kRegionNameMax + 1] = "";
+    if (!regionParseDefault(reply, &has, name, sizeof(name))) {
+      r.defaultBad   = true;
+      r.defaultKnown = false;
+      r.hasDefault   = false;
+      r.defaultName[0] = '\0';
+      return false;
+    }
+    r.defaultBad   = false;
+    r.defaultKnown = true;
+    r.hasDefault   = has;
+    snprintf(r.defaultName, sizeof(r.defaultName), "%s", name);
+    return true;
+  }
+  return false;
+}
+
+int cliRegionAllow(char* out, size_t cap, const char* name) {
+  return buildRegionNameCmd(out, cap, "allowf", name);
+}
+int cliRegionDeny(char* out, size_t cap, const char* name) {
+  return buildRegionNameCmd(out, cap, "denyf", name);
+}
+int cliRegionDefault(char* out, size_t cap, bool has_default, const char* name) {
+  if (out == nullptr || cap == 0) return 0;
+  out[0] = '\0';
+  if (!has_default) {
+    const int n = snprintf(out, cap, "region default <null>");
+    return n > 0 && (size_t)n < cap ? n : 0;
+  }
+  if (!regionNameValid(name)) return 0;
+  const int n = snprintf(out, cap, "region default %s", name);
+  if (n <= 0 || (size_t)n >= cap) {
+    out[0] = '\0';
+    return 0;
+  }
+  return n;
+}
+int cliRegionToggle(char* out, size_t cap, const RegionRow& row) {
+  if (out != nullptr && cap > 0) out[0] = '\0';
+  if (row.wildcard) return 0;   // NEVER a command: denying '*' would stop every unscoped flood
+  return row.floodOn ? cliRegionDeny(out, cap, row.name) : cliRegionAllow(out, cap, row.name);
+}
+
+int regionSelectableCount(const Regions& r) {
+  int n = 0;
+  for (int i = 0; i < r.count; ++i)
+    if (!r.rows[i].wildcard) ++n;
+  return n;
+}
+
+bool regionSelectableName(const Regions& r, int pick, const char** name) {
+  if (name != nullptr) *name = nullptr;
+  if (pick < 0) return false;
+  int n = 0;
+  for (int i = 0; i < r.count; ++i) {
+    if (r.rows[i].wildcard) continue;
+    if (n == pick) {
+      if (name != nullptr) *name = r.rows[i].name;
+      return true;
+    }
+    ++n;
+  }
+  return false;
+}
+
+int cliRegionDefaultPick(char* out, size_t cap, const Regions& r, int pick) {
+  const int n = regionSelectableCount(r);
+  if (pick == n) return cliRegionDefault(out, cap, false, nullptr);   // "<null> (no default)"
+  const char* name = nullptr;
+  if (!regionSelectableName(r, pick, &name)) {
+    if (out != nullptr && cap > 0) out[0] = '\0';
+    return 0;
+  }
+  return cliRegionDefault(out, cap, true, name);
+}
+
+int settingsRowCount(const Settings& s) {
+  int n = s.regions.count;
+  if (n < 0) n = 0;
+  if (n > kMaxRegionRows) n = kMaxRegionRows;
+  return (int)SetRow::RegionFirst + n + 1;   // the empty slots are hidden; Save follows the count
+}
+
+int settingsListIndex(const Settings& s, int row) {
+  if (row < 0) return -1;
+  if (row < (int)SetRow::RegionFirst) return row < kSetRowCount ? row : -1;
+  if (row <= (int)SetRow::RegionLast) {
+    const int slot = row - (int)SetRow::RegionFirst;
+    return slot < s.regions.count ? row : -1;
+  }
+  if (row == (int)SetRow::SaveRegions) return (int)SetRow::RegionFirst + s.regions.count;
+  return -1;
+}
+
+int settingsRowAtIndex(const Settings& s, int index) {
+  if (index < 0) return -1;
+  int n = s.regions.count;
+  if (n < 0) n = 0;
+  if (n > kMaxRegionRows) n = kMaxRegionRows;
+  if (index < (int)SetRow::RegionFirst) return index < kSetRowCount ? index : -1;
+  if (index < (int)SetRow::RegionFirst + n) return index;
+  if (index == (int)SetRow::RegionFirst + n) return (int)SetRow::SaveRegions;
+  return -1;
+}
+
+int settingsRowStep(const Settings& s, int row, int dir) {
+  if (row < 0) return dir > 0 ? settingsRowAtIndex(s, 0) : -1;   // Up from the stats stays on the stats
+  int idx = settingsListIndex(s, row);
+  if (idx < 0) {
+    if (row >= (int)SetRow::RegionFirst && row <= (int)SetRow::RegionLast) {
+      // A region slot that a newer answer no longer fills: step from just before Save, so Down lands
+      // on Save and Up on the last visible slot (or Default when there is none).
+      idx = (int)SetRow::RegionFirst + s.regions.count;
+    } else {
+      idx = dir > 0 ? -1 : settingsRowCount(s);                   // a stale/hidden row is normalised
+    }
+  }
+  idx += dir;
+  if (idx < 0) return -1;
+  if (idx >= settingsRowCount(s)) idx = settingsRowCount(s) - 1;
+  return settingsRowAtIndex(s, idx);
+}
+
+const char* regionRowLabel(const RegionRow& row, char* out, size_t cap) {
+  if (out == nullptr || cap == 0) return "";
+  if (row.wildcard)
+    snprintf(out, cap, "* all other traffic");
+  else
+    snprintf(out, cap, "#%s", row.name);
+  return out;
+}
+
+bool setRowIsRegionHeading(int row) { return row == (int)SetRow::RegionsHeading; }
+bool setRowIsRegionDefault(int row) { return row == (int)SetRow::RegionDefault; }
+bool setRowIsRegionSave(int row) { return row == (int)SetRow::SaveRegions; }
+bool setRowIsRegionSlot(int row) {
+  return row >= (int)SetRow::RegionFirst && row <= (int)SetRow::RegionLast;
+}
+
+int confirmRegionFloodText(char* out, size_t cap, const char* name, bool turning_off) {
+  if (out == nullptr || cap == 0) return 0;
+  out[0] = '\0';
+  if (!regionNameValid(name)) return 0;
+  const int n = turning_off
+                    ? snprintf(out, cap,
+                               "Stop repeating floods scoped to #%s? Takes effect now, kept after a reboot "
+                               "only after Save regions.",
+                               name)
+                    : snprintf(out, cap,
+                               "Repeat floods scoped to #%s again? Takes effect now, kept after a reboot "
+                               "only after Save regions.",
+                               name);
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+
+int confirmRegionDefaultText(char* out, size_t cap, bool has_default, const char* name) {
+  if (out == nullptr || cap == 0) return 0;
+  out[0] = '\0';
+  int n = 0;
+  if (has_default) {
+    if (!regionNameValid(name)) return 0;
+    n = snprintf(out, cap, "Make #%s the default scope? The repeater saves this at once.", name);
+  } else {
+    n = snprintf(out, cap, "Clear the default scope? The repeater saves this at once.");
+  }
+  return n > 0 && (size_t)n < cap ? n : 0;
+}
+
 int degreesText(char* out, size_t cap, int32_t e6) {
   if (out == nullptr || cap == 0) return 0;
   const bool neg = e6 < 0;
@@ -762,6 +1212,13 @@ bool parseGetRadio(const char* reply, Settings* s) {
 bool settingsRowValue(const Settings& s, int row, char* out, size_t cap) {
   if (out == nullptr || cap == 0) return false;
   out[0] = '\0';
+  // S528 v113: the dynamic region slots (empty slots are never shown by the page).
+  if (setRowIsRegionSlot(row)) {
+    const int slot = row - (int)SetRow::RegionFirst;
+    if (slot < 0 || slot >= s.regions.count) return false;
+    snprintf(out, cap, "%s", s.regions.rows[slot].floodOn ? "flood on" : "flood off");
+    return true;
+  }
   switch ((SetRow)row) {
     case SetRow::Name:
       if (!s.nameOk) return false;
@@ -872,6 +1329,39 @@ bool settingsRowValue(const Settings& s, int row, char* out, size_t cap) {
       // NEVER a password: four bullets until the repeater answers "password now:", then the notice.
       snprintf(out, cap, "%s", s.passwordChanged ? "password changed" : "\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2");
       return true;
+    // ---- S528 v113
+    case SetRow::RegionsHeading:
+      if (!s.regions.haveAllowed || !s.regions.haveDenied) return false;
+      if (s.regions.unsaved) {
+        snprintf(out, cap, "Unsaved changes");
+      } else if (s.regions.note[0] != '\0') {
+        // An unusable answer is shown VERBATIM, even if the reply also looked full: the raw text is the
+        // honest note and no row was guessed from it.
+        snprintf(out, cap, "%s", s.regions.note);
+      } else if (s.regions.incomplete) {
+        snprintf(out, cap, "List may be incomplete (the repeater's reply is full)");
+      } else if (s.regions.more > 0) {
+        snprintf(out, cap, "%d regions · +%d more", s.regions.count + s.regions.more, s.regions.more);
+      } else if (s.regions.count == 1) {
+        snprintf(out, cap, "1 region");
+      } else {
+        snprintf(out, cap, "%d regions", s.regions.count);
+      }
+      return true;
+    case SetRow::RegionDefault:
+      if (s.regions.defaultBad) {
+        snprintf(out, cap, "%s", s.regions.defaultRaw);
+        return true;
+      }
+      if (!s.regions.defaultKnown) return false;
+      if (!s.regions.hasDefault)
+        snprintf(out, cap, "<null>");
+      else
+        snprintf(out, cap, "#%s", s.regions.defaultName);
+      return true;
+    case SetRow::SaveRegions:
+      snprintf(out, cap, "%s", s.regions.unsaved ? "save now" : "save");
+      return true;
     default:
       return false;
   }
@@ -879,6 +1369,8 @@ bool settingsRowValue(const Settings& s, int row, char* out, size_t cap) {
 
 bool settingsApplyRead(Settings* s, const char* read_cmd, const char* reply) {
   if (s == nullptr || read_cmd == nullptr || reply == nullptr) return false;
+  // S528 v113: the region reads have their own small state and rebuild their rows from both raw lists.
+  if (regionCmdKind(read_cmd) != RegionCmd::None) return regionApplyAnswer(s, read_cmd, reply);
   if (strcmp(read_cmd, kCliGetName) == 0) {
     char v[kNameMax + 1];
     if (!cliStripPrefix(reply, v, sizeof(v))) return false;

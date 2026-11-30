@@ -64,6 +64,10 @@ struct RptrView {
     size_t       set_edit_len = 0;
     size_t       set_edit_cursor = 0;   // S526 rG: caret position in the draft (UTF-8 safe)
     int          set_tx_draft = 0;      // the +/- draft on the TX power row
+    // S528 v113: the Default region picker, drawn over the status pane. The choices come from
+    // `set->regions` (the names the repeater answered) plus one "<null> (no default)" row; never free text.
+    bool         region_pick = false;
+    int          region_pick_focus = 0;
 };
 
 void drawRptr(Screen& s, const RptrView& v);

@@ -23,6 +23,51 @@ constexpr int kPasswordMax = 15;     // MeshCore's sendLogin() truncates at 15 c
 constexpr int kNameMax = 31;         // NodePrefs::node_name[32]
 constexpr int kPubKeyBytes = 32;     // MeshCore's full public key
 
+// ---------------------------------------------------------------------------------- S528 v113: regions
+// Every number here is upstream's, read from the source of truth:
+//   RegionMap.h:8   MAX_REGION_ENTRIES 32
+//   RegionMap.h:18  char name[31]  (so a name is at most 30 bytes)
+//   CommonCLI.cpp:890-1025 writes every region answer into `reply[160]`
+// RegionMap.cpp:319-345 is the list writer: wildcard first ("*"), names WITHOUT '#', comma-separated,
+// "-none-" when empty, and a name is SILENTLY skipped when it no longer fits (line 337).
+constexpr int kRegionNameMax = 30;        // Room for the NUL in RegionEntry::name[31]
+constexpr int kRegionReplyBytes = 160;    // the repeater's `reply` buffer
+constexpr int kMaxRegionNames = 32;       // MAX_REGION_ENTRIES
+// S528 rC choice: EIGHT region rows at most (the wildcard counts as one), then "+N more" on the REGIONS
+// row's value. Small enough that the section stays a page, large enough for a normal region map.
+constexpr int kMaxRegionRows = 8;
+
+// One region as the two lists describe it. A '*'-only name is the wildcard row and is READ-ONLY on the
+// page (denying it would stop the repeater relaying every unscoped flood: RegionMap.cpp:319-345).
+struct RegionRow {
+  char name[kRegionNameMax + 1] = "";   // as `region list` answered it, i.e. WITHOUT '#'
+  bool wildcard = false;                // the '*' row
+  bool floodOn = false;                 // in `region list allowed`
+};
+
+// The REGIONS section's state. It holds the THREE answers' raw text so the rows are rebuilt by a pure
+// function every time one of them changes; no row is ever guessed from a partial answer.
+struct Regions {
+  bool haveAllowed = false;             // the `region list allowed` answer has arrived
+  bool haveDenied = false;              // the `region list denied` answer has arrived
+  char allowed[kRegionReplyBytes + 1] = "";
+  char denied[kRegionReplyBytes + 1] = "";
+  bool incomplete = false;              // a name may have been skipped (the reply was full)
+  char note[kRegionReplyBytes + 1] = "";   // the raw answer when the lists are not usable
+  bool noteBad = false;
+  int  count = 0;                       // rows shown (<= kMaxRegionRows)
+  int  more = 0;                        // parsed names beyond the cap
+  RegionRow rows[kMaxRegionRows];
+
+  bool haveDefaultRead = false;
+  bool defaultKnown = false;            // the `region default` answer parsed
+  bool hasDefault = false;              // false = "<null>"
+  char defaultName[kRegionNameMax + 1] = "";
+  char defaultRaw[kRegionReplyBytes + 1] = "";   // shown verbatim when the answer did not parse
+  bool defaultBad = false;
+  bool unsaved = false;                 // a successful allowf/denyf since the last `region save`
+};
+
 // Discovery keeps listening this long after the request goes out. The request is zero-hop, so every
 // repeater in range answers once with a random delay (rptr_model.h of the L2, EST-358).
 constexpr uint32_t kScanWindowMs = 20000;
@@ -291,6 +336,16 @@ enum class SetRow : uint8_t {
   Cad,
   RxGain,
   Dutycycle,
+  // ===================================================================================== S528 v113: regions
+  // The user's "look and switch" option. Regions are NOT in the login ladder: Enter on the REGIONS heading
+  // (or `r`) reads the three lines. The heading, the default and Save are fixed rows; RegionFirst..RegionLast
+  // are the page's capped region slots (a slot past Regions::count is hidden). SaveRegions keeps its OWN
+  // value after the slots, so its enum value is fixed while its LIST position follows the parsed count.
+  RegionsHeading,
+  RegionDefault,
+  RegionFirst,
+  RegionLast = RegionFirst + kMaxRegionRows - 1,
+  SaveRegions,
   Count
 };
 constexpr int kSetRowCount = (int)SetRow::Count;
@@ -368,6 +423,8 @@ struct Settings {
   bool    rxGain = false;
   bool    dutycycleOk = false;
   double  dutycycle = 0;            // percent, 1..100
+  // ---- S528 v113: the REGIONS section. Its rows are rebuilt from the three raw answers (below).
+  Regions regions;
   void    reset() { *this = Settings(); }
   bool    positionOk() const { return latOk && lonOk; }
 };
@@ -392,6 +449,69 @@ int         setReadRow(const char* cmd);       // the SetRow a read fills, -1 wh
 // row, and only the line says which half this answer is). Returns false when the text is not that line's
 // format (a stray answer, an error line), in which case the row keeps what it had.
 bool settingsApplyRead(Settings* s, const char* read_cmd, const char* reply);
+
+// --------------------------------------------------------------------------------- S528 v113: regions
+// The three read lines, the two flood switches, the default and the save, exactly as upstream's region
+// handler parses them (CommonCLI.cpp:890-1025). The names are sent WITHOUT '#' (the list answers have none;
+// findByNamePrefix skips a '#' anyway, RegionMap.cpp:219-237).
+constexpr const char* kCliRegionListAllowed = "region list allowed";
+constexpr const char* kCliRegionListDenied = "region list denied";
+constexpr const char* kCliRegionDefaultRead = "region default";
+constexpr const char* kCliRegionSave = "region save";
+
+enum class RegionCmd : uint8_t {
+  None = 0,
+  ListAllowed,     // `region list allowed` (read)
+  ListDenied,      // `region list denied` (read)
+  DefaultRead,     // `region default` (read)
+  AllowFlood,      // `region allowf <name>` (change)
+  DenyFlood,       // `region denyf <name>` (change)
+  DefaultSet,      // `region default <name>` (change; auto-creates AND saves)
+  DefaultClear,    // `region default <null>` (change; saves)
+  Save             // `region save` (change)
+};
+RegionCmd regionCmdKind(const char* line);
+bool      regionCmdIsRead(RegionCmd c);
+bool      regionCmdIsFlood(RegionCmd c);
+// The read script: 0 allowed, 1 denied, 2 default. nullptr out of range.
+const char* regionReadCmd(int i);
+constexpr int kRegionReadCount = 3;
+
+// The pure parsers. regionApplyAnswer stores a raw answer and rebuilds the rows; false = the answer (or the
+// pair) could not be used, in which case Regions::note holds the raw text and NO row is guessed.
+bool regionApplyAnswer(Settings* s, const char* read_cmd, const char* reply);
+
+// The command builders. 0 = refused (empty name, '*', spaces, > kRegionNameMax).
+int cliRegionAllow(char* out, size_t cap, const char* name);
+int cliRegionDeny(char* out, size_t cap, const char* name);
+int cliRegionDefault(char* out, size_t cap, bool has_default, const char* name);
+int cliRegionToggle(char* out, size_t cap, const RegionRow& row);   // wildcard -> 0: NEVER a command
+int cliRegionDefaultPick(char* out, size_t cap, const Regions& r, int pick);  // names, then `<null>`
+// A change's success test: allowf/denyf/save answer exactly "OK"; a default change answers
+// " default scope is now <name>"/"<null>" (CommonCLI.cpp:961-973). Anything else is the repeater's error.
+bool regionChangeAnswerOk(RegionCmd c, const char* reply);
+
+// The default picker's rows are the NAMED parsed regions only (the wildcard and stale text can never be
+// picked); pick == regionSelectableCount() is the "<null> (no default)" choice.
+int  regionSelectableCount(const Regions& r);
+bool regionSelectableName(const Regions& r, int pick, const char** name);
+
+// The REGIONS rows: the dynamic slot label ("" for an empty slot), and the section's list arithmetic.
+// A slot past the parsed count is hidden, so SaveRegions' LIST position follows the count while its enum
+// value stays fixed.
+int  settingsRowCount(const Settings& s);          // (int)SetRow::RegionFirst + count + 1 (Save)
+int  settingsListIndex(const Settings& s, int row);// -1 when a dynamic slot is hidden
+int  settingsRowAtIndex(const Settings& s, int index);  // list index -> SetRow, -1 out of range
+int  settingsRowStep(const Settings& s, int row, int dir);  // -1 = the stats page
+const char* regionRowLabel(const RegionRow& row, char* out, size_t cap);  // "* all other traffic" or "#name"
+constexpr const char* kRegionSaveQuestion = "Save the region settings on the repeater?";
+bool setRowIsRegionHeading(int row);
+bool setRowIsRegionDefault(int row);
+bool setRowIsRegionSave(int row);
+bool setRowIsRegionSlot(int row);
+// The confirm sheet's plain sentences (S528 rC's own words).
+int confirmRegionFloodText(char* out, size_t cap, const char* name, bool turning_off);
+int confirmRegionDefaultText(char* out, size_t cap, bool has_default, const char* name);
 
 // ------------------------------------------------------------------------------------- the CLI line builders
 // Each writes the exact line and returns its length, or 0 for a refused argument (out left empty).

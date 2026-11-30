@@ -1412,6 +1412,267 @@ void testRptr2bRows() {
     CHECK_STR(om::rptr::setRowLabel((int)SetRow::Count), "");
 }
 
+void testRptrRegions() {
+    using om::rptr::RegionCmd;
+    using om::rptr::Settings;
+    using om::rptr::SetRow;
+    char line[192];
+
+    // --- the command strings, exactly as CommonCLI.cpp:890-1025 parses them -------------------------
+    CHECK_STR(om::rptr::kCliRegionListAllowed, "region list allowed");
+    CHECK_STR(om::rptr::kCliRegionListDenied, "region list denied");
+    CHECK_STR(om::rptr::kCliRegionDefaultRead, "region default");
+    CHECK_STR(om::rptr::kCliRegionSave, "region save");
+    CHECK_STR(om::rptr::regionReadCmd(0), "region list allowed");
+    CHECK_STR(om::rptr::regionReadCmd(1), "region list denied");
+    CHECK_STR(om::rptr::regionReadCmd(2), "region default");
+    CHECK(om::rptr::regionReadCmd(3) == nullptr);
+    CHECK_EQ((int)om::rptr::regionCmdKind("region list allowed"), (int)RegionCmd::ListAllowed);
+    CHECK_EQ((int)om::rptr::regionCmdKind("region list denied"), (int)RegionCmd::ListDenied);
+    CHECK_EQ((int)om::rptr::regionCmdKind("region default"), (int)RegionCmd::DefaultRead);
+    CHECK_EQ((int)om::rptr::regionCmdKind("region allowf si"), (int)RegionCmd::AllowFlood);
+    CHECK_EQ((int)om::rptr::regionCmdKind("region denyf si"), (int)RegionCmd::DenyFlood);
+    CHECK_EQ((int)om::rptr::regionCmdKind("region default si"), (int)RegionCmd::DefaultSet);
+    CHECK_EQ((int)om::rptr::regionCmdKind("region default <null>"), (int)RegionCmd::DefaultClear);
+    CHECK_EQ((int)om::rptr::regionCmdKind("region save"), (int)RegionCmd::Save);
+    CHECK_EQ((int)om::rptr::regionCmdKind("region list other"), (int)RegionCmd::None);
+    CHECK(om::rptr::regionCmdIsRead(RegionCmd::ListAllowed));
+    CHECK(om::rptr::regionCmdIsRead(RegionCmd::DefaultRead));
+    CHECK(!om::rptr::regionCmdIsRead(RegionCmd::Save));
+    CHECK(om::rptr::regionCmdIsFlood(RegionCmd::AllowFlood));
+    CHECK(om::rptr::regionCmdIsFlood(RegionCmd::DenyFlood));
+    CHECK(!om::rptr::regionCmdIsFlood(RegionCmd::DefaultSet));
+    // A change's answer: allowf/denyf/save only "OK"; a default change only the "now" sentence.
+    CHECK(om::rptr::regionChangeAnswerOk(RegionCmd::AllowFlood, "OK"));
+    CHECK(om::rptr::regionChangeAnswerOk(RegionCmd::DenyFlood, "OK"));
+    CHECK(om::rptr::regionChangeAnswerOk(RegionCmd::Save, "OK"));
+    CHECK(!om::rptr::regionChangeAnswerOk(RegionCmd::AllowFlood, "Err - unknown region"));
+    CHECK(!om::rptr::regionChangeAnswerOk(RegionCmd::Save, "Err - save failed"));
+    CHECK(om::rptr::regionChangeAnswerOk(RegionCmd::DefaultSet, " default scope is now si"));
+    CHECK(om::rptr::regionChangeAnswerOk(RegionCmd::DefaultClear, " default scope is now <null>"));
+    CHECK(!om::rptr::regionChangeAnswerOk(RegionCmd::DefaultSet, "Err - region table full"));
+    CHECK(!om::rptr::regionChangeAnswerOk(RegionCmd::DefaultSet, " default scope is si"));
+
+    CHECK(om::rptr::cliRegionAllow(line, sizeof(line), "si") > 0);
+    CHECK_STR(line, "region allowf si");
+    CHECK(om::rptr::cliRegionDeny(line, sizeof(line), "si") > 0);
+    CHECK_STR(line, "region denyf si");
+    CHECK(om::rptr::cliRegionDefault(line, sizeof(line), true, "si") > 0);
+    CHECK_STR(line, "region default si");
+    CHECK(om::rptr::cliRegionDefault(line, sizeof(line), false, nullptr) > 0);
+    CHECK_STR(line, "region default <null>");
+    // A name that is not RegionMap's alphabet, the wildcard, an empty name or >30 bytes is refused.
+    CHECK_EQ(om::rptr::cliRegionAllow(line, sizeof(line), "*"), 0);
+    CHECK_STR(line, "");
+    CHECK_EQ(om::rptr::cliRegionAllow(line, sizeof(line), "a b"), 0);
+    CHECK_EQ(om::rptr::cliRegionDeny(line, sizeof(line), ""), 0);
+    char too_long[40];
+    memset(too_long, 'a', 31);
+    too_long[31] = '\0';
+    CHECK_EQ(om::rptr::cliRegionDefault(line, sizeof(line), true, too_long), 0);
+
+    // --- the normal lists: names without '#', '*' first, flood state from the list it is in ---------
+    Settings st;
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliRegionListAllowed, "b,a"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliRegionListDenied, "c"));
+    CHECK(om::rptr::settingsApplyRead(&st, om::rptr::kCliRegionDefaultRead, " default scope is b"));
+    CHECK_EQ(st.regions.count, 3);
+    CHECK_EQ(st.regions.more, 0);
+    CHECK(!st.regions.incomplete);
+    CHECK_STR(st.regions.rows[0].name, "b");
+    CHECK(st.regions.rows[0].floodOn);
+    CHECK(!st.regions.rows[0].wildcard);
+    CHECK_STR(st.regions.rows[1].name, "a");
+    CHECK(st.regions.rows[1].floodOn);
+    CHECK_STR(st.regions.rows[2].name, "c");
+    CHECK(!st.regions.rows[2].floodOn);
+    CHECK(st.regions.defaultKnown);
+    CHECK(st.regions.hasDefault);
+    CHECK_STR(st.regions.defaultName, "b");
+    CHECK(!st.regions.unsaved);
+    CHECK(om::rptr::settingsRowValue(st, (int)SetRow::RegionDefault, line, sizeof(line)));
+    CHECK_STR(line, "#b");
+    CHECK(om::rptr::settingsRowValue(st, (int)SetRow::RegionFirst, line, sizeof(line)));
+    CHECK_STR(line, "flood on");
+    CHECK(om::rptr::settingsRowValue(st, (int)SetRow::RegionFirst + 2, line, sizeof(line)));
+    CHECK_STR(line, "flood off");
+    CHECK(om::rptr::settingsRowValue(st, (int)SetRow::RegionsHeading, line, sizeof(line)));
+    CHECK_STR(line, "3 regions");
+    st.regions.unsaved = true;
+    CHECK(om::rptr::settingsRowValue(st, (int)SetRow::RegionsHeading, line, sizeof(line)));
+    CHECK_STR(line, "Unsaved changes");
+    CHECK(om::rptr::settingsRowValue(st, (int)SetRow::SaveRegions, line, sizeof(line)));
+    CHECK_STR(line, "save now");
+
+    // --- '*' is the first row, read-only, and can never be a default or a toggle command -------------
+    Settings wild;
+    CHECK(om::rptr::settingsApplyRead(&wild, om::rptr::kCliRegionListAllowed, "*,rt"));
+    CHECK(om::rptr::settingsApplyRead(&wild, om::rptr::kCliRegionListDenied, "x"));
+    CHECK_EQ(wild.regions.count, 3);
+    CHECK(wild.regions.rows[0].wildcard);
+    CHECK(wild.regions.rows[0].floodOn);
+    CHECK_STR(om::rptr::regionRowLabel(wild.regions.rows[0], line, sizeof(line)), "* all other traffic");
+    CHECK_STR(om::rptr::regionRowLabel(wild.regions.rows[1], line, sizeof(line)), "#rt");
+    CHECK_EQ(om::rptr::cliRegionToggle(line, sizeof(line), wild.regions.rows[0]), 0);
+    CHECK_STR(line, "");
+    CHECK(om::rptr::cliRegionToggle(line, sizeof(line), wild.regions.rows[1]) > 0);   // flood on -> deny
+    CHECK_STR(line, "region denyf rt");
+    CHECK(om::rptr::cliRegionToggle(line, sizeof(line), wild.regions.rows[2]) > 0);   // flood off -> allow
+    CHECK_STR(line, "region allowf x");
+    CHECK_EQ(om::rptr::regionSelectableCount(wild.regions), 2);   // never the wildcard
+    const char* nm = nullptr;
+    CHECK(om::rptr::regionSelectableName(wild.regions, 0, &nm));
+    CHECK_STR(nm, "rt");
+    CHECK(om::rptr::regionSelectableName(wild.regions, 1, &nm));
+    CHECK_STR(nm, "x");
+    CHECK(!om::rptr::regionSelectableName(wild.regions, 2, &nm));
+    CHECK_EQ(om::rptr::cliRegionDefaultPick(line, sizeof(line), wild.regions, 0), (int)strlen("region default rt"));
+    CHECK_STR(line, "region default rt");
+    CHECK_EQ(om::rptr::cliRegionDefaultPick(line, sizeof(line), wild.regions, 2), (int)strlen("region default <null>"));
+    CHECK_STR(line, "region default <null>");
+    CHECK_EQ(om::rptr::cliRegionDefaultPick(line, sizeof(line), wild.regions, 3), 0);   // only parsed names/null
+    CHECK_STR(line, "");
+
+    // --- "-none-", a trailing comma and empty items ------------------------------------------------
+    Settings none;
+    CHECK(om::rptr::settingsApplyRead(&none, om::rptr::kCliRegionListAllowed, "-none-"));
+    CHECK(om::rptr::settingsApplyRead(&none, om::rptr::kCliRegionListDenied, "-none-"));
+    CHECK(om::rptr::settingsApplyRead(&none, om::rptr::kCliRegionDefaultRead, " default scope is <null>"));
+    CHECK_EQ(none.regions.count, 0);
+    CHECK(none.regions.defaultKnown);
+    CHECK(!none.regions.hasDefault);
+    CHECK(om::rptr::settingsRowValue(none, (int)SetRow::RegionDefault, line, sizeof(line)));
+    CHECK_STR(line, "<null>");
+
+    Settings commas;
+    CHECK(om::rptr::settingsApplyRead(&commas, om::rptr::kCliRegionListAllowed, "a,,b,"));
+    CHECK(om::rptr::settingsApplyRead(&commas, om::rptr::kCliRegionListDenied, ",c,"));
+    CHECK_EQ(commas.regions.count, 3);
+    CHECK_STR(commas.regions.rows[0].name, "a");
+    CHECK_STR(commas.regions.rows[1].name, "b");
+    CHECK_STR(commas.regions.rows[2].name, "c");
+    CHECK(commas.regions.rows[0].floodOn);
+    CHECK(!commas.regions.rows[2].floodOn);
+
+    // --- an unparseable list and a name in BOTH lists: the raw answer, no guessed row ----------------
+    Settings bad;
+    CHECK(!om::rptr::settingsApplyRead(&bad, om::rptr::kCliRegionListAllowed,
+                                       "Err - use 'allowed' or 'denied'"));
+    CHECK_EQ(bad.regions.count, 0);
+    CHECK(bad.regions.noteBad);
+    CHECK_STR(bad.regions.note, "Err - use 'allowed' or 'denied'");
+
+    Settings dup;
+    CHECK(om::rptr::settingsApplyRead(&dup, om::rptr::kCliRegionListAllowed, "a,b"));
+    CHECK(!om::rptr::settingsApplyRead(&dup, om::rptr::kCliRegionListDenied, "b,c"));
+    CHECK_EQ(dup.regions.count, 0);
+    CHECK(dup.regions.noteBad);
+    CHECK_STR(dup.regions.note, "a,b");
+    CHECK(om::rptr::settingsRowValue(dup, (int)SetRow::RegionsHeading, line, sizeof(line)));
+    CHECK_STR(line, "a,b");
+
+    // --- the "may be incomplete" flag uses RegionMap.cpp:337's own fit test --------------------------
+    char list127[160];
+    int  p = 0;
+    for (int i = 0; i < 63; ++i) { list127[p++] = 'a'; list127[p++] = ','; }
+    list127[p++] = 'a';
+    list127[p]   = '\0';
+    CHECK_EQ((int)strlen(list127), 127);
+    Settings fits;
+    CHECK(om::rptr::settingsApplyRead(&fits, om::rptr::kCliRegionListAllowed, list127));
+    CHECK(om::rptr::settingsApplyRead(&fits, om::rptr::kCliRegionListDenied, "-none-"));
+    CHECK(!fits.regions.incomplete);
+    CHECK(om::rptr::settingsRowValue(fits, (int)SetRow::RegionsHeading, line, sizeof(line)));
+    CHECK_STR(line, "1 region");   // the repeated 'a' is one name
+
+    char list128[160];
+    p = 0;
+    for (int i = 0; i < 63; ++i) { list128[p++] = 'a'; list128[p++] = ','; }
+    list128[p++] = 'a';
+    list128[p++] = 'a';
+    list128[p]   = '\0';
+    CHECK_EQ((int)strlen(list128), 128);
+    Settings full;
+    CHECK(om::rptr::settingsApplyRead(&full, om::rptr::kCliRegionListAllowed, list128));
+    CHECK(om::rptr::settingsApplyRead(&full, om::rptr::kCliRegionListDenied, "-none-"));
+    CHECK(full.regions.incomplete);
+    CHECK(om::rptr::settingsRowValue(full, (int)SetRow::RegionsHeading, line, sizeof(line)));
+    CHECK_STR(line, "List may be incomplete (the repeater's reply is full)");
+
+    // --- the row cap: 8 rows, then "+N more" --------------------------------------------------------
+    char many[256];
+    p = 0;
+    for (int i = 0; i < 12; ++i) p += snprintf(many + p, sizeof(many) - (size_t)p, i == 0 ? "r%d" : ",r%d", i);
+    Settings cap;
+    CHECK(om::rptr::settingsApplyRead(&cap, om::rptr::kCliRegionListAllowed, many));
+    CHECK(om::rptr::settingsApplyRead(&cap, om::rptr::kCliRegionListDenied, "-none-"));
+    CHECK_EQ(om::rptr::kMaxRegionRows, 8);
+    CHECK_EQ(cap.regions.count, 8);
+    CHECK_EQ(cap.regions.more, 4);
+    CHECK_STR(cap.regions.rows[7].name, "r7");
+    CHECK(om::rptr::settingsRowValue(cap, (int)SetRow::RegionsHeading, line, sizeof(line)));
+    CHECK_STR(line, "12 regions \xc2\xb7 +4 more");
+
+    // --- the list arithmetic: hidden region slots are skipped, Save follows the parsed count --------
+    CHECK_EQ(om::rptr::settingsRowCount(cap), (int)SetRow::RegionFirst + 8 + 1);
+    CHECK_EQ(om::rptr::settingsListIndex(cap, (int)SetRow::SaveRegions), (int)SetRow::RegionFirst + 8);
+    CHECK_EQ(om::rptr::settingsRowAtIndex(cap, (int)SetRow::RegionFirst + 8), (int)SetRow::SaveRegions);
+    CHECK_EQ(om::rptr::settingsListIndex(cap, (int)SetRow::RegionFirst + 7), (int)SetRow::RegionFirst + 7);
+    CHECK_EQ(om::rptr::settingsRowStep(cap, (int)SetRow::SaveRegions, -1), (int)SetRow::RegionFirst + 7);
+    CHECK_EQ(om::rptr::settingsRowStep(cap, (int)SetRow::RegionFirst, -1), (int)SetRow::RegionDefault);
+    CHECK_EQ(om::rptr::settingsRowStep(cap, -1, -1), -1);
+    CHECK_EQ(om::rptr::settingsRowStep(cap, -1, 1), 0);
+    Settings empty;
+    CHECK(om::rptr::settingsApplyRead(&empty, om::rptr::kCliRegionListAllowed, "-none-"));
+    CHECK(om::rptr::settingsApplyRead(&empty, om::rptr::kCliRegionListDenied, "-none-"));
+    CHECK_EQ(om::rptr::settingsRowCount(empty), (int)SetRow::RegionFirst + 1);
+    CHECK_EQ(om::rptr::settingsRowStep(empty, (int)SetRow::RegionDefault, 1), (int)SetRow::SaveRegions);
+    CHECK_EQ(om::rptr::settingsRowStep(empty, (int)SetRow::SaveRegions, -1), (int)SetRow::RegionDefault);
+
+    // --- the default answer's exact prefix: the READ form, never the SET form ------------------------
+    Settings def;
+    CHECK(om::rptr::settingsApplyRead(&def, om::rptr::kCliRegionDefaultRead, " default scope is si"));
+    CHECK(def.regions.defaultKnown);
+    CHECK(def.regions.hasDefault);
+    CHECK_STR(def.regions.defaultName, "si");
+    CHECK(!def.regions.defaultBad);
+    Settings defnull;
+    CHECK(om::rptr::settingsApplyRead(&defnull, om::rptr::kCliRegionDefaultRead, " default scope is <null>"));
+    CHECK(defnull.regions.defaultKnown);
+    CHECK(!defnull.regions.hasDefault);
+    Settings defbad;
+    CHECK(!om::rptr::settingsApplyRead(&defbad, om::rptr::kCliRegionDefaultRead, " default scope is now si"));
+    CHECK(defbad.regions.defaultBad);
+    CHECK_STR(defbad.regions.defaultRaw, " default scope is now si");
+    CHECK(om::rptr::settingsRowValue(defbad, (int)SetRow::RegionDefault, line, sizeof(line)));
+    CHECK_STR(line, " default scope is now si");
+
+    // --- the confirm sentences, exact ---------------------------------------------------------------
+    CHECK(om::rptr::confirmRegionFloodText(line, sizeof(line), "si", true) > 0);
+    CHECK_STR(line,
+              "Stop repeating floods scoped to #si? Takes effect now, kept after a reboot only after Save regions.");
+    CHECK(om::rptr::confirmRegionFloodText(line, sizeof(line), "si", false) > 0);
+    CHECK_STR(line,
+              "Repeat floods scoped to #si again? Takes effect now, kept after a reboot only after Save regions.");
+    CHECK(om::rptr::confirmRegionDefaultText(line, sizeof(line), true, "si") > 0);
+    CHECK_STR(line, "Make #si the default scope? The repeater saves this at once.");
+    CHECK(om::rptr::confirmRegionDefaultText(line, sizeof(line), false, nullptr) > 0);
+    CHECK_STR(line, "Clear the default scope? The repeater saves this at once.");
+    CHECK_STR(om::rptr::kRegionSaveQuestion, "Save the region settings on the repeater?");
+
+    // --- the rows exist in the list, in the required order ------------------------------------------
+    CHECK_STR(om::rptr::setRowLabel((int)SetRow::RegionsHeading), "REGIONS");
+    CHECK_STR(om::rptr::setRowLabel((int)SetRow::RegionDefault), "Default region");
+    CHECK_STR(om::rptr::setRowLabel((int)SetRow::SaveRegions), "Save regions");
+    CHECK(om::rptr::setRowIsRegionHeading((int)SetRow::RegionsHeading));
+    CHECK(om::rptr::setRowIsRegionDefault((int)SetRow::RegionDefault));
+    CHECK(om::rptr::setRowIsRegionSave((int)SetRow::SaveRegions));
+    CHECK(om::rptr::setRowIsRegionSlot((int)SetRow::RegionFirst));
+    CHECK(om::rptr::setRowIsRegionSlot((int)SetRow::RegionLast));
+    CHECK(!om::rptr::setRowIsRegionSlot((int)SetRow::SaveRegions));
+    CHECK((int)SetRow::RegionsHeading > (int)SetRow::Dutycycle);
+}
+
 }  // namespace
 
 int main() {
@@ -1452,6 +1713,7 @@ int main() {
     testCliTypedPosition();
     testConfirmWords();
     testRptr2bRows();
+    testRptrRegions();
     testCliPending();
     testLateAnswerWindow();
     testJunk();

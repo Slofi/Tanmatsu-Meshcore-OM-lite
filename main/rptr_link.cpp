@@ -67,6 +67,11 @@ uint32_t          s_settingsSerial = 0;
 rptr::CliPending  s_cli;
 int               s_readStep = 0;          // next line of the read ladder
 int               s_readStop = 0;          // where this pass stops (the whole ladder, or one row after a change)
+// S528 v113: the REGIONS section's own THREE-line ladder (allowed, denied, default), kept out of the login
+// ladder so a login still reads eight lines. A change to a list re-reads just the two lists; a default change
+// re-reads just the default; Enter on REGIONS (or `r`) reads all three.
+int               s_regionStep = 0;
+int               s_regionStop = 0;
 bool              s_clock_sync = false;     // EST-470: send `clock sync` once after a login, as OM does
 char              s_second[64] = "";        // the second half of a change (`set lon`), sent only after an OK
 char              s_answer[96] = "";        // the repeater's last words, or "no answer"
@@ -398,6 +403,16 @@ void tick() {
             ++s_readStep;   // the answer (or its deadline) releases the next line
         }
     }
+    // S528 v113: the REGIONS reads run AFTER the ordinary ladder, never before it and never as part of a login.
+    if (status_clear && !s_cli.used && s_login.loggedIn() && s_haveTarget && s_readStep >= s_readStop &&
+        s_regionStep < s_regionStop) {
+        const char* cmd = rptr::regionReadCmd(s_regionStep);
+        if (cmd == nullptr) {
+            s_regionStep = s_regionStop;
+        } else if (sendCliLocked(cmd, (int)rptr::SetRow::RegionsHeading, true, now)) {
+            ++s_regionStep;
+        }
+    }
     unlock();
     static uint32_t last_merge = 0;
     const uint32_t t = nowMs();
@@ -493,6 +508,8 @@ bool loginStartByKey(const uint8_t* prefix6, const char* password) {
     s_cli.clear();
     s_readStep = 0;
     s_readStop = 0;
+    s_regionStep = 0;   // S528 v113: a fresh login starts with no region read queued
+    s_regionStop = 0;
     s_clock_sync = true;   // EST-470: the repeater's clock is synced right after the login, as OM does
     s_statusAsked = false;  // S526 v104: ...but only after the status request (statusRequest sets it)
     snprintf(s_sessionPassword, sizeof(s_sessionPassword), "%s", pw);
@@ -537,6 +554,8 @@ void logout() {
     s_cli.clear();
     s_readStep = 0;
     s_readStop = 0;
+    s_regionStep = 0;   // S528 v113: leaving the repeater drops the region read too
+    s_regionStop = 0;
     s_clock_sync = false;
     s_statusAsked = false;
     memset(s_sessionPassword, 0, sizeof(s_sessionPassword));
@@ -913,11 +932,32 @@ bool settingsReadStart(bool all) {
     // late window (16 s) — the page already says it is waiting.
     s_readStep = 0;
     s_readStop = all ? rptr::kSetReadCount : rptr::kSetReadLoginCount;
+    // S528 v113: `r` reads all means the REGIONS three lines too, at the END of this ladder. A login
+    // (all == false) never queues them, so the login stays at kSetReadLoginCount lines.
+    s_regionStep = 0;
+    s_regionStop = all ? rptr::kRegionReadCount : 0;
     const int  lines = s_readStop;
     const bool held = s_cli.used;   // read under the lock; the log line below says whether the re-read waits
     unlock();
     ESP_LOGI("rptr", "settings: reading %d of the repeater's %d value line(s)%s", lines, rptr::kSetReadCount,
              held ? " (after the line in flight)" : "");
+    if (all) ESP_LOGI("rptr", "regions: %d line(s) queued after the settings ladder", rptr::kRegionReadCount);
+    return true;
+}
+
+// S528 v113: Enter on the REGIONS heading. The three lines go out after any line already in flight (the
+// ordinary ladder, if one is running, first); false only when there is no logged-in target.
+bool regionsReadStart() {
+    lock();
+    if (!s_haveTarget || !s_login.loggedIn()) {
+        unlock();
+        return false;
+    }
+    s_regionStep = 0;
+    s_regionStop = rptr::kRegionReadCount;
+    const bool held = s_cli.used;
+    unlock();
+    ESP_LOGI("rptr", "regions: reading allowed, denied and default%s", held ? " (after the line in flight)" : "");
     return true;
 }
 
@@ -982,6 +1022,12 @@ bool onCliAnswer(const meshcore::View& pkt) {
     const bool    pending = s_cli.used;
     const bool    was_read = s_cli.isRead;
     const uint8_t row = s_cli.row;
+    // S528 v113: the line is inspected BEFORE the slot is cleared, because a region change schedules its
+    // own small re-read from here.
+    char region_line[sizeof(s_cli.line)] = "";
+    if (pending) snprintf(region_line, sizeof(region_line), "%s", s_cli.line);
+    const rptr::RegionCmd region_cmd = pending ? rptr::regionCmdKind(region_line) : rptr::RegionCmd::None;
+    const bool region_read = was_read && rptr::regionCmdIsRead(region_cmd);
     // S526 rE: the password command's reply ECHOES the password ("password now: <pw>"). Recognise it from
     // the pending line AND from the reply itself, so even a reply that arrives after the late window closed
     // is logged masked and never becomes a notice.
@@ -991,7 +1037,7 @@ bool onCliAnswer(const meshcore::View& pkt) {
     // S526 rG (3): only `clock sync` may turn this one answer into a calm note. Everything else keeps the
     // old Error verdict, so the same text on another line is still red.
     const bool clock_already = pending && rptr::cliClockAlreadySet(s_cli.line, reply.text);
-    const bool bad      = pw_line ? !pw_ok
+    bool       bad      = pw_line ? !pw_ok
                                   : (rptr::cliAnswerKind(reply.text) != rptr::CliAnswer::Ok && !clock_already);
     char       new_pw[rptr::kPasswordMax + 1] = "";
     if (pw_line && s_cli.line[8] == ' ') {
@@ -1010,8 +1056,17 @@ bool onCliAnswer(const meshcore::View& pkt) {
                               s_sessionPassword[0] != '\0' && new_pw[0] != '\0';
     if (was_read) {
         // A read's answer becomes the row's VALUE - and only when it parses as that line's format.
-        if (rptr::settingsApplyRead(&s_settings, s_cli.line, reply.text)) ++s_settingsSerial;
+        const bool applied = rptr::settingsApplyRead(&s_settings, s_cli.line, reply.text);
+        if (applied || region_read) ++s_settingsSerial;
+        // A valid region list/default answer is a VALUE, not a red notice, even though its text is not
+        // "OK" (cliAnswerKind would call it Unknown). An unusable one stays bad and shows its raw answer.
+        if (region_read) bad = !applied;
     }
+    // S528 v113: a region CHANGE's success is its own text, not cliAnswerKind's: `region default ...`
+    // answers " default scope is now ..." (not "OK"), and only an exact "OK" is success for allowf/
+    // denyf/save. This keeps a successful default change out of the red-error look.
+    if (!was_read && region_cmd != rptr::RegionCmd::None)
+        bad = !rptr::regionChangeAnswerOk(region_cmd, reply.text);
     // A read's own text ("> RPT-Test-A") is not a notice: the VALUE is the feedback. An error on a read is.
     if (pw_line && pw_wants_old) {
         noteAnswer("the repeater wants the old password too, sending again", false);
@@ -1063,7 +1118,27 @@ bool onCliAnswer(const meshcore::View& pkt) {
             // A change: the answer is a notice, and the row is read again so the glass shows the repeater's own
             // new value. Reboot gets no answer at all (CommonCLI.cpp:199-200 never returns), so it is a change
             // with nothing to re-read.
-            if (row == (uint8_t)rptr::SetRow::Reboot) {
+            if (rptr::regionCmdIsFlood(region_cmd)) {
+                // S528 v113: allowf/denyf change RAM only. Mark the section unsaved on OK and re-read the
+                // TWO lists (the default did not change).
+                if (!bad) {
+                    s_settings.regions.unsaved = true;
+                    ++s_settingsSerial;
+                }
+                s_regionStep = 0;
+                s_regionStop = 2;
+            } else if (region_cmd == rptr::RegionCmd::DefaultSet ||
+                       region_cmd == rptr::RegionCmd::DefaultClear) {
+                // The default auto-saves on the repeater, so it is never an "unsaved" change; read just it back.
+                s_regionStep = 2;
+                s_regionStop = 3;
+            } else if (region_cmd == rptr::RegionCmd::Save) {
+                // "OK" clears the mark; an "Err" answer is already on the glass (noteAnswer above) and keeps it.
+                if (!bad) {
+                    s_settings.regions.unsaved = false;
+                    ++s_settingsSerial;
+                }
+            } else if (row == (uint8_t)rptr::SetRow::Reboot) {
                 s_readStep = s_readStop;
             } else {
                 const int idx = readLadderIndex(rptr::setRowReadCmd((int)row));

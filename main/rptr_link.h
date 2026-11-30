@@ -111,6 +111,10 @@ uint32_t                 answerSerial();    // lock() must be held: bumps on eve
 
 bool settingsReadStart(bool all = true);   // S527 v109: false = the login's first kSetReadLoginCount lines only
 bool settingsReadingAll();                 // lock() must be held: an `r` pass over the whole ladder is still running                              // run the read ladder from the top
+// S528 v113: Enter on the REGIONS heading: queue `region list allowed`, `region list denied` and
+// `region default` (three reads, one line at a time, after anything already in flight). False only when
+// there is no logged-in target. `r` queues the same three at the END of its ordinary ladder.
+bool regionsReadStart();
 // Queue ONE line; false when one is already in flight. `second` is the follow-up line a Position change needs
 // (`set lat` and `set lon` are two commands): it goes out only if the first one answers OK, so a refused half
 // never leaves the repeater with a half-applied position.
