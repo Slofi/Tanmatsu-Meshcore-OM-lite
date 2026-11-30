@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-// Host tests for S514/EST-450: the event -> L2 default mapping, Boot Off on this device, the 400 ms
-// rate gate (time passed in, 32-bit wrap pinned), the echo/duplicate/restored refusal, the settings
-// byte round trip and the L2's kRedirect rule for a retired/unknown id.
+// Host tests for S514/EST-450 + S528 round D: the event -> L2 default mapping, Boot Off on this device,
+// Mention (appended, the L2's Chime Bright), the 400 ms rate gate (time passed in, 32-bit wrap pinned),
+// the echo/duplicate/restored refusal, the v1->v2 settings migration and the v2 round trip, the L2's
+// kRedirect rule for a retired/unknown id, and which event an incoming chat line chooses.
 //
 // The synth itself is NOT retested here: the L2's `firmware/test/host/test_est369.cpp` already pins
 // every waveform, edge at zero and headroom, and it compiles the same sound_synth.cpp this suite links.
@@ -10,6 +11,7 @@
 #include <math.h>
 
 #include "sound_events.h"
+#include "chat_mentions.h"
 
 namespace {
 
@@ -56,6 +58,7 @@ void test_event_defaults() {
   printf("test  event -> the L2's default sound; Boot Off here, the L2's Boot is Bell TK-TK\n");
   const SoundSettings s = tm::soundcfg::defaultSettings();
   CHECK(s.master);                                       // Sound On, the ticket's default
+  CHECK(s.even_out);                                     // S528 rD: "Even out volumes" defaults On
   CHECK_EQ(s.volume, 60);                                // the L2's own default (sound_events.cpp)
   CHECK_EQ(s.volume, tm::soundcfg::kDefaultVolume);
 
@@ -64,6 +67,9 @@ void test_event_defaults() {
   CHECK_EQ(s.ids[(int)Event::Sent], om::sound::defaultSound(om::sound::Event::Sent));
   CHECK_EQ(s.ids[(int)Event::Error], om::sound::defaultSound(om::sound::Event::Error));
   CHECK_EQ(s.ids[(int)Event::NewNode], om::sound::defaultSound(om::sound::Event::NewNode));
+  // S528 rD: the SHARED library's own Mention default, Chime Bright (id 69).
+  CHECK_EQ(s.ids[(int)Event::Mention], om::sound::defaultSound(om::sound::Event::Mention));
+  CHECK_EQ(s.ids[(int)Event::Mention], 69);
 
   // Names, so a silent renumbering in the shared library is a red test rather than a wrong chime.
   CHECK_STR(tm::soundcfg::choiceName(s.ids[(int)Event::Message]), "Soft Hi");
@@ -71,6 +77,7 @@ void test_event_defaults() {
   CHECK_STR(tm::soundcfg::choiceName(s.ids[(int)Event::Sent]), "Soft Tick");
   CHECK_STR(tm::soundcfg::choiceName(s.ids[(int)Event::NewNode]), "Soft Lo");
   CHECK_STR(tm::soundcfg::choiceName(s.ids[(int)Event::Error]), "Bell Fall");
+  CHECK_STR(tm::soundcfg::choiceName(s.ids[(int)Event::Mention]), "Chime Bright");
 
   // The L2's own Boot default is the TK-TK phrase; this device's default is deliberately Off (Filip
   // removed the boot advert, so a boot chime would announce nothing).
@@ -81,7 +88,10 @@ void test_event_defaults() {
   CHECK_STR(tm::soundcfg::eventKey(Event::Message), "message");
   CHECK_STR(tm::soundcfg::eventKey(Event::Dm), "dm");
   CHECK_STR(tm::soundcfg::eventKey(Event::NewNode), "newnode");
+  CHECK_STR(tm::soundcfg::eventKey(Event::Mention), "mention");
   CHECK_STR(tm::soundcfg::eventLabel(Event::Dm), "Direct message");
+  CHECK_STR(tm::soundcfg::eventLabel(Event::Mention), "Mention");
+  CHECK_STR(tm::soundcfg::eventTag(Event::Mention), "MENT");
 }
 
 void test_rate_gate() {
@@ -121,25 +131,29 @@ void test_never_for_echo_duplicate_restored() {
 }
 
 void test_settings_round_trip() {
-  printf("test  settings byte round trip, short/long/wrong-version refusal, volume clamp\n");
+  printf("test  v2 settings round trip, volume clamp, short/long/wrong-version refusal\n");
   SoundSettings a = tm::soundcfg::defaultSettings();
   a.master        = false;
   a.volume        = 30;
+  a.even_out      = false;   // S528 rD: must survive the round trip
   tm::soundcfg::setChoice(a, Event::Message, om::sound::libraryId(3));   // a current id
   tm::soundcfg::setChoice(a, Event::NewNode, om::sound::kSoundOff);
 
   uint8_t buf[32];
   CHECK_EQ(tm::soundcfg::encodeSettings(a, buf, sizeof(buf)), tm::soundcfg::kSettingsBytes);
-  CHECK_EQ(tm::soundcfg::kSettingsBytes, 9);   // version + master + volume + six event ids
+  CHECK_EQ(tm::soundcfg::kSettingsBytes, 11);   // v2: version + master + volume + even_out + seven ids
+  CHECK_EQ(buf[0], 2);
+  CHECK_EQ(buf[3], 0);   // even_out off
 
   SoundSettings b;
   CHECK(tm::soundcfg::decodeSettings(buf, tm::soundcfg::kSettingsBytes, &b));
   CHECK_EQ(b.master, a.master);
   CHECK_EQ(b.volume, 30);
+  CHECK_EQ(b.even_out, false);
   for (int i = 0; i < tm::soundcfg::kEventCount; ++i) CHECK_EQ(b.ids[i], a.ids[i]);
 
   // A buffer one byte short is not written at all.
-  uint8_t tiny[8];
+  uint8_t tiny[tm::soundcfg::kSettingsBytes - 1];
   memset(tiny, 0xA5, sizeof(tiny));
   CHECK_EQ(tm::soundcfg::encodeSettings(a, tiny, sizeof(tiny)), 0);
   CHECK_EQ(tiny[0], 0xA5);
@@ -150,7 +164,7 @@ void test_settings_round_trip() {
   CHECK_EQ(untouched.volume, before.volume);
   CHECK(!tm::soundcfg::decodeSettings(buf, tm::soundcfg::kSettingsBytes + 1, &untouched));
 
-  uint8_t bad[16];
+  uint8_t bad[20];
   memcpy(bad, buf, tm::soundcfg::kSettingsBytes);
   bad[0] = (uint8_t)(tm::soundcfg::kSettingsVersion + 1);
   CHECK(!tm::soundcfg::decodeSettings(bad, tm::soundcfg::kSettingsBytes, &untouched));
@@ -159,6 +173,121 @@ void test_settings_round_trip() {
   bad[2] = 200;   // a corrupt volume: clamped, never 200
   CHECK(tm::soundcfg::decodeSettings(bad, tm::soundcfg::kSettingsBytes, &b));
   CHECK_EQ(b.volume, 100);
+}
+
+// S528 rD: the critical migration. A v1 nine-byte save [1][master][volume][6 ids] must decode with EVERY
+// stored value kept, and the two new fields take their defaults; the next encode is v2.
+void test_v1_migration() {
+  printf("test  v1 9-byte blob -> all values kept, Mention + even_out defaults, encode as v2\n");
+  CHECK_EQ(tm::soundcfg::kSettingsBytesV1, 9);
+  const uint8_t v1[9] = {
+      1,     // version
+      0,     // master Off (a stored value that must NOT be reset to On)
+      77,    // volume 77 (not the 60 default)
+      0xFF,  // Boot     = Off          (v1 id order: Boot, Message, Dm, Sent, Error, NewNode)
+      65,    // Message  = Soft Hi
+      68,    // Dm       = Wood Warm
+      56,    // Sent     = Soft Tick
+      77,    // Error    = Bell Fall
+      70,    // NewNode  = Soft Lo
+  };
+  SoundSettings out;
+  out.master = true;
+  out.volume = 3;
+  CHECK(tm::soundcfg::decodeSettings(v1, sizeof(v1), &out));
+  CHECK_EQ(out.master, false);
+  CHECK_EQ(out.volume, 77);
+  CHECK_EQ(out.ids[(int)Event::Message], 65);
+  CHECK_EQ(out.ids[(int)Event::Dm], 68);
+  CHECK_EQ(out.ids[(int)Event::Sent], 56);
+  CHECK_EQ(out.ids[(int)Event::Error], 77);
+  CHECK_EQ(out.ids[(int)Event::NewNode], 70);
+  CHECK_EQ(out.ids[(int)Event::Boot], om::sound::kSoundOff);
+  // New fields: the L2's Mention default and the On default.
+  CHECK_EQ(out.ids[(int)Event::Mention], om::sound::defaultSound(om::sound::Event::Mention));
+  CHECK_EQ(out.ids[(int)Event::Mention], 69);
+  CHECK(out.even_out);
+
+  // The next save is v2 and carries all of it.
+  uint8_t v2[16];
+  CHECK_EQ(tm::soundcfg::encodeSettings(out, v2, sizeof(v2)), 11);
+  CHECK_EQ(v2[0], 2);
+  CHECK_EQ(v2[1], 0);
+  CHECK_EQ(v2[2], 77);
+  CHECK_EQ(v2[3], 1);
+  CHECK_EQ(v2[4 + (int)Event::Message], 65);
+  CHECK_EQ(v2[4 + (int)Event::Mention], 69);
+
+  SoundSettings back;
+  CHECK(tm::soundcfg::decodeSettings(v2, tm::soundcfg::kSettingsBytes, &back));
+  CHECK_EQ(back.master, out.master);
+  CHECK_EQ(back.volume, out.volume);
+  CHECK_EQ(back.even_out, out.even_out);
+  for (int i = 0; i < tm::soundcfg::kEventCount; ++i) CHECK_EQ(back.ids[i], out.ids[i]);
+}
+
+// S528 rD: a wrong length or an unknown version is still refused, and `out` is untouched on failure.
+void test_bad_blobs_refused() {
+  printf("test  wrong length / unknown version refused; v1 length with v2 version refused\n");
+  uint8_t v2[16];
+  SoundSettings src = tm::soundcfg::defaultSettings();
+  CHECK_EQ(tm::soundcfg::encodeSettings(src, v2, sizeof(v2)), 11);
+
+  SoundSettings out = tm::soundcfg::defaultSettings();
+  const SoundSettings before = out;
+  CHECK(!tm::soundcfg::decodeSettings(nullptr, 0, &out));
+  CHECK(!tm::soundcfg::decodeSettings(v2, 0, &out));
+  CHECK(!tm::soundcfg::decodeSettings(v2, 8, &out));
+  CHECK(!tm::soundcfg::decodeSettings(v2, 10, &out));
+  CHECK(!tm::soundcfg::decodeSettings(v2, 12, &out));
+
+  uint8_t bad[16];
+  memcpy(bad, v2, 11);
+  bad[0] = 0;
+  CHECK(!tm::soundcfg::decodeSettings(bad, 11, &out));
+  bad[0] = 3;
+  CHECK(!tm::soundcfg::decodeSettings(bad, 11, &out));
+  bad[0] = 1;   // a v1 header with a v2 length
+  CHECK(!tm::soundcfg::decodeSettings(bad, 11, &out));
+  bad[0] = 2;   // a v2 header with a v1 length
+  CHECK(!tm::soundcfg::decodeSettings(bad, 9, &out));
+
+  CHECK_EQ(out.master, before.master);
+  CHECK_EQ(out.volume, before.volume);
+  CHECK_EQ(out.even_out, before.even_out);
+  for (int i = 0; i < tm::soundcfg::kEventCount; ++i) CHECK_EQ(out.ids[i], before.ids[i]);
+}
+
+// S528 rD: a mention replaces Message/DM only on an INCOMING line, and uses the real mentionsUs().
+void test_mention_choice() {
+  printf("test  mentionsUs true -> Mention over Message/DM; own line -> no event; Off still silences\n");
+  const char* self = "TNMT";
+  CHECK(om::ui::mentionsUs("hi @[TNMT]", self));
+  CHECK(!om::ui::mentionsUs("hi there", self));
+
+  const bool ch_mention = om::ui::mentionsUs("#chat hi @[TNMT]", self);
+  const bool dm_mention = om::ui::mentionsUs("hello @TNMT, ping", self);
+  CHECK(ch_mention);
+  CHECK(dm_mention);
+  CHECK_EQ((int)tm::soundcfg::incomingChatEvent(false, ch_mention, false), (int)Event::Mention);
+  CHECK_EQ((int)tm::soundcfg::incomingChatEvent(true, dm_mention, false), (int)Event::Mention);
+
+  CHECK_EQ((int)tm::soundcfg::incomingChatEvent(false, false, false), (int)Event::Message);
+  CHECK_EQ((int)tm::soundcfg::incomingChatEvent(true, false, false), (int)Event::Dm);
+
+  // Our own line never sounds, even when it contains our name.
+  CHECK_EQ((int)tm::soundcfg::incomingChatEvent(false, true, true), (int)Event::Count);
+  CHECK_EQ((int)tm::soundcfg::incomingChatEvent(true, true, true), (int)Event::Count);
+
+  // The SAME policy door as the replaced event: master Off or a stored Off silences Mention.
+  SoundSettings s = tm::soundcfg::defaultSettings();
+  CHECK(tm::soundcfg::shouldPlay(s, Event::Mention, false, false, false, true));
+  CHECK(!tm::soundcfg::shouldPlay(s, Event::Mention, true, false, false, true));
+  s.master = false;
+  CHECK(!tm::soundcfg::shouldPlay(s, Event::Mention, false, false, false, true));
+  s.master = true;
+  s.ids[(int)Event::Mention] = om::sound::kSoundOff;
+  CHECK(!tm::soundcfg::shouldPlay(s, Event::Mention, false, false, false, true));
 }
 
 void test_unknown_id_redirect() {
@@ -181,7 +310,7 @@ void test_unknown_id_redirect() {
   SoundSettings enc = tm::soundcfg::defaultSettings();
   uint8_t buf[tm::soundcfg::kSettingsBytes];
   tm::soundcfg::encodeSettings(enc, buf, sizeof(buf));
-  buf[3 + (int)Event::Message] = 200;
+  buf[4 + (int)Event::Message] = 200;
   SoundSettings loaded;
   CHECK(tm::soundcfg::decodeSettings(buf, sizeof(buf), &loaded));
   CHECK_EQ(loaded.ids[(int)Event::Message], tm::soundcfg::defaultSoundFor(Event::Message));
@@ -243,6 +372,9 @@ int main() {
   test_rate_gate();
   test_never_for_echo_duplicate_restored();
   test_settings_round_trip();
+  test_v1_migration();
+  test_bad_blobs_refused();
+  test_mention_choice();
   test_unknown_id_redirect();
   test_volume_steps();
   printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);

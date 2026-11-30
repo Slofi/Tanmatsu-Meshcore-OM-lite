@@ -1963,16 +1963,21 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
         }
         // S514/EST-450: a DM to us, after the seen-ring check above dropped our own echo and a
         // duplicate flood copy. Played before the ACK reply is queued so the sound never delays it.
-        // S516/EST-481: the sound stays the DM sound. core/sound_events.h has NO mention event (the L2's shared
-        // synth has one, but this app's event set and its settings blob do not), so per the ticket no mention
-        // sound is added here.
-        om::audioout::playEvent(tm::soundcfg::Event::Dm);
+        // S528 rD: a DM that mentions us plays Mention instead of the DM sound. The choice is one pure
+        // helper; it then goes through the SAME playEvent() door as before, so the 400 ms gate, the Sound
+        // master switch, an Off choice and volume 0 apply exactly as they did to the DM sound. This app
+        // has no per-chat mute or DND setting (grep: none in core/ or main/), so there is no extra rule
+        // to follow. The own_echo branch above never reaches this line.
+        const bool mentions_me = om::ui::mentionsUs(shown_text, nodeName());
+        const tm::soundcfg::Event chat_sound =
+            tm::soundcfg::incomingChatEvent(true, mentions_me, own_echo);
+        if (chat_sound != tm::soundcfg::Event::Count)
+            om::audioout::playEvent(chat_sound);
         // S515/EST-467: the same message as a chrome pop-up. The READER (main task) applies "not while this
         // same chat is open" and "not while the screen is off"; our own echo never got here (seen ring).
         // S516/EST-481: a message that mentions US says so (the "@[<us>]" form or the plain L2 form).
         {
-            const bool mentions_me = om::ui::mentionsUs(shown_text, nodeName());
-            char       head[64];
+            char head[64];
             snprintf(head, sizeof(head), "DM \xc2\xb7 %s%s", peer_name, mentions_me ? " \xc2\xb7 mentions you" : "");
             om::ui::msgPopupOffer(head, shown_text, om::ui::PopupChat::Dm, 0, peer_pub);
         }
@@ -2165,14 +2170,20 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
     }
     // S514/EST-450: a live channel text from someone else. Our own echo and a duplicate flood copy
     // were dropped by the seen ring before this point, so they can never reach the speaker.
-    om::audioout::playEvent(tm::soundcfg::Event::Message);
+    // S528 rD: if the text mentions us it plays Mention instead of the Message sound, through the SAME
+    // playEvent() door (400 ms gate, Sound master, Off choice and volume 0 unchanged). No per-chat mute or
+    // DND state exists on this device (grep: none in core/ or main/), so there is nothing else to consult.
+    const bool mentions_me = om::ui::mentionsUs(text, nodeName());
+    const tm::soundcfg::Event chat_sound =
+        tm::soundcfg::incomingChatEvent(false, mentions_me, false);
+    if (chat_sound != tm::soundcfg::Event::Count)
+        om::audioout::playEvent(chat_sound);
     // S515/EST-467: the pop-up's first line is the channel and the sender, then the text. The main task
     // decides whether this same chat is already on screen; the radio task knows nothing of pages.
     // S516/EST-481: a text that mentions US says "mentions you" on that line, in the same 64-byte buffer: the two
     // names are cut to 20 bytes each, so " · mentions you" still fits with the NUL (1+20+4+20+16+1 = 62).
     {
-        const bool mentions_me = om::ui::mentionsUs(text, nodeName());
-        char       head[64];
+        char head[64];
         snprintf(head, sizeof(head), "#%.20s \xc2\xb7 %.20s%s", g_set.ch[idx].name, sender,
                  mentions_me ? " \xc2\xb7 mentions you" : "");
         om::ui::msgPopupOffer(head, text, om::ui::PopupChat::Channel, (uint8_t)idx, nullptr);

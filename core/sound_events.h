@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Sounds on the Tanmatsu, S514/EST-450: the five notification events, their L2 defaults, the 400 ms
-// rate gate and the stored settings, as plain C++.
+// Sounds on the Tanmatsu, S514/EST-450: the notification events, their L2 defaults, the 400 ms
+// rate gate and the stored settings, as plain C++.  S528 round D adds Mention (the L2's own event,
+// default Chime Bright, id 69) and the v2 settings blob that can carry it without resetting a v1 save.
 //
 // The sound ITSELF is not here. The L2's shared phrase library is the one source for both devices:
 // `firmware/src/sound_synth.h/.cpp` (EST-361/369, plain C++, no allocation) is included/compiled
@@ -29,7 +30,9 @@ namespace tm {
 namespace soundcfg {
 
 // The events this device sounds. The order is this file's own; the L2's ids/names are used for the
-// five shared events, and Boot is the sixth because the settings page still offers it.
+// shared events, and Boot is here because the settings page still offers it. Mention is APPENDED (not
+// inserted after Dm) so every existing event keeps its numeric value — the Settings row ids and the
+// v1 blob's six-id positions are that value. The row ORDER on the page is the page's own (see main.cpp).
 enum class Event : uint8_t {
   Boot = 0,
   Message,
@@ -37,6 +40,7 @@ enum class Event : uint8_t {
   Sent,
   Error,
   NewNode,
+  Mention,
   Count,
 };
 constexpr int kEventCount = (int)Event::Count;
@@ -71,31 +75,8 @@ constexpr uint8_t volumeRegister(uint8_t pct) {
 // BSP value is reg * (100 / 255) / 0.70. Values above 100 are fine: the codec driver clamps its own input.
 constexpr float bspVolumeForRegister(uint8_t reg) { return ((float)reg * 100.0f / 255.0f) / 0.70f; }
 
-constexpr const char* eventKey(Event ev) {
-  switch (ev) {
-    case Event::Boot:    return "boot";
-    case Event::Message: return "message";
-    case Event::Dm:      return "dm";
-    case Event::Sent:    return "sent";
-    case Event::Error:   return "error";
-    case Event::NewNode: return "newnode";
-    default:             return "message";
-  }
-}
-
-constexpr const char* eventLabel(Event ev) {
-  switch (ev) {
-    case Event::Boot:    return "Boot";
-    case Event::Message: return "Message";
-    case Event::Dm:      return "Direct message";
-    case Event::Sent:    return "Sent";
-    case Event::Error:   return "Error";
-    case Event::NewNode: return "New node";
-    default:             return "Message";
-  }
-}
-
-// The L2 event a Tanmatsu event maps to. Boot maps to Boot; the other five are the L2's own events.
+// The L2 event a Tanmatsu event maps to. Every event here is one of the L2's own; Mention was added
+// in S528 round D with the L2's name, tag and default (firmware/src/sound_synth.cpp:235-242).
 constexpr om::sound::Event l2Event(Event ev) {
   switch (ev) {
     case Event::Boot:    return om::sound::Event::Boot;
@@ -104,9 +85,16 @@ constexpr om::sound::Event l2Event(Event ev) {
     case Event::Sent:    return om::sound::Event::Sent;
     case Event::Error:   return om::sound::Event::Error;
     case Event::NewNode: return om::sound::Event::NewNode;
+    case Event::Mention: return om::sound::Event::Mention;
     default:             return om::sound::Event::Message;
   }
 }
+
+// The shared synth owns the words. eventTag is the L2 picker's short tag ("MENT"); the Tanmatsu picker
+// has no tag column today, but the key/label/tag still come from the one table, so they cannot drift.
+inline const char* eventKey(Event ev) { return om::sound::eventKey(l2Event(ev)); }
+inline const char* eventLabel(Event ev) { return om::sound::eventLabel(l2Event(ev)); }
+inline const char* eventTag(Event ev) { return om::sound::eventTag(l2Event(ev)); }
 
 // The L2's default sound for the event — EXCEPT Boot, which the ticket sets Off here (Filip removed the
 // boot advert; a boot chime would be a sound for something that no longer happens). The L2's own Boot
@@ -132,16 +120,28 @@ inline const char* choiceName(uint8_t id) {
 }
 
 // --------------------------------------------------------------------------------------------- settings
-// What the device stores: a master switch, a volume 0..100, and one library id per event.
+// What the device stores: a master switch, a volume 0..100, the "Even out volumes" switch, and one
+// library id per event.
 struct SoundSettings {
-  bool    master = true;          // the ticket's default: Sound On
+  bool    master = true;            // the ticket's default: Sound On
   uint8_t volume = kDefaultVolume;  // the L2's 60
+  bool    even_out = true;          // S528 rD: lift quiet sounds toward -11 dBFS, default On
   uint8_t ids[kEventCount] = {0};
 };
 
-constexpr uint8_t kSettingsVersion = 1;
-// [version][master][volume][ids ...]: 3 + 6 = 9 bytes.
-constexpr size_t kSettingsBytes = 3 + (size_t)kEventCount;
+// v1 (S514) is kept READ-ONLY for migration. It had six events in this order: Boot, Message, Dm, Sent,
+// Error, NewNode. Mention was appended to Event, so those six indices are unchanged — but the migration
+// still spells the mapping out so a future reorder cannot quietly reinterpret an old save.
+constexpr uint8_t kSettingsVersionV1 = 1;
+constexpr int     kEventCountV1      = 6;
+constexpr size_t  kSettingsBytesV1   = 3 + (size_t)kEventCountV1;   // 9
+
+// v2: [version=2][master][volume][even_out][ids ...] = 4 + 7 = 11 bytes.
+constexpr uint8_t kSettingsVersion = 2;
+constexpr size_t  kSettingsBytes   = 4 + (size_t)kEventCount;
+static_assert(kSettingsBytes == 11, "v2 is 11 bytes: version, master, volume, even_out, seven ids");
+// The v1 migration's direct index copy is only correct while Mention stays APPENDED.
+static_assert((int)Event::Mention == kEventCountV1, "Mention must remain the event after the six v1 events");
 
 inline SoundSettings defaultSettings() {
   SoundSettings s;
@@ -157,27 +157,42 @@ inline void setChoice(SoundSettings& s, Event ev, uint8_t id) {
   s.ids[i] = resolveStoredSound(ev, id);
 }
 
-// Encode into a caller's buffer. Returns the number of bytes, or 0 when the buffer is too small.
+// Encode into a caller's buffer. Always v2. Returns the number of bytes, or 0 when the buffer is too small.
 inline size_t encodeSettings(const SoundSettings& s, uint8_t* out, size_t cap) {
   if (out == nullptr || cap < kSettingsBytes) return 0;
   uint8_t volume = s.volume > 100 ? 100 : s.volume;
   out[0] = kSettingsVersion;
   out[1] = s.master ? 1 : 0;
   out[2] = volume;
-  for (int i = 0; i < kEventCount; ++i) out[3 + i] = s.ids[i];
+  out[3] = s.even_out ? 1 : 0;
+  for (int i = 0; i < kEventCount; ++i) out[4 + i] = s.ids[i];
   return kSettingsBytes;
 }
 
-// Decode what the device stored. A wrong length/version is refused (the caller then keeps the defaults),
-// a volume over 100 is clamped, and every id is put through the L2's redirect rule. `settings` is only
-// written on success, so a corrupt blob can never half-apply.
+// Decode what the device stored. BOTH versions are accepted: a v1 nine-byte save keeps master, volume and
+// all six old ids, and gets the NEW fields' defaults (Mention = the L2's Chime Bright, even_out = On).
+// A wrong length or an unknown version is refused (the caller then keeps the defaults). `out` is only
+// written on success, so a corrupt blob can never half-apply. Nothing is written back here: the next real
+// save re-encodes as v2 (main/sound_store.cpp::begin reads only; every setter writes the whole blob).
 inline bool decodeSettings(const uint8_t* in, size_t len, SoundSettings* out) {
-  if (in == nullptr || out == nullptr || len != kSettingsBytes) return false;
-  if (in[0] != kSettingsVersion) return false;
+  if (in == nullptr || out == nullptr) return false;
   SoundSettings s = defaultSettings();
+  if (in[0] == kSettingsVersionV1) {
+    if (len != kSettingsBytesV1) return false;
+    s.master = in[1] != 0;
+    s.volume = in[2] > 100 ? 100 : in[2];
+    // The v1 indices are the same six first events; resolveStoredSound keeps every stored value and the
+    // L2's retired-id rule. Mention (index 6) and even_out keep defaultSettings()'s values.
+    for (int i = 0; i < kEventCountV1; ++i) s.ids[i] = resolveStoredSound((Event)i, in[3 + i]);
+    *out = s;
+    return true;
+  }
+  if (in[0] != kSettingsVersion) return false;
+  if (len != kSettingsBytes) return false;
   s.master = in[1] != 0;
   s.volume = in[2] > 100 ? 100 : in[2];
-  for (int i = 0; i < kEventCount; ++i) s.ids[i] = resolveStoredSound((Event)i, in[3 + i]);
+  s.even_out = in[3] != 0;
+  for (int i = 0; i < kEventCount; ++i) s.ids[i] = resolveStoredSound((Event)i, in[4 + i]);
   *out = s;
   return true;
 }
@@ -219,6 +234,18 @@ inline bool shouldPlay(const SoundSettings& s, Event ev, bool own_echo, bool dup
   if (!s.master) return false;
   if (ev == Event::NewNode && !notice_enabled) return false;
   return choiceAudible(s, ev);
+}
+
+// S528 rD: which sound a chat line asks for. Only an INCOMING line can mention us; our own line returns
+// Event::Count (not an event, so nothing is played). A mention replaces the Message/DM choice, exactly
+// as the L2's own receiver does. Mute/DND/master/rate rules are NOT here: the caller reaches them through
+// playEvent(), the same door the replaced event used (main/audio_out.cpp::playEvent), so a mention can
+// never get a second rule of its own. The Tanmatsu has no per-chat mute or DND state (grep of core/ and
+// main/ finds none; the only silence controls are the Sound master switch, the stored Off and volume 0).
+inline Event incomingChatEvent(bool direct, bool mentions_me, bool own_line) {
+  if (own_line) return Event::Count;
+  if (mentions_me) return Event::Mention;
+  return direct ? Event::Dm : Event::Message;
 }
 
 // At most one sound per kSoundMinGapMs. `lastMs` is the previous accepted play; set it to

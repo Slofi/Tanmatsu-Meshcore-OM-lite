@@ -38,6 +38,7 @@ NODESMAP="$(mktemp /tmp/tm-nodes-map.XXXXXX)"
 NODESSEARCH="$(mktemp /tmp/tm-nodes-search.XXXXXX)"
 NODEMENU="$(mktemp /tmp/tm-node-menu.XXXXXX)"
 SOUND="$(mktemp /tmp/tm-sound-events.XXXXXX)"
+SOUNDGAIN="$(mktemp /tmp/tm-sound-gain.XXXXXX)"
 VOLUME="$(mktemp /tmp/tm-volume-popup.XXXXXX)"
 BRIGHT="$(mktemp /tmp/tm-brightness.XXXXXX)"
 RPTR="$(mktemp /tmp/tm-rptr.XXXXXX)"
@@ -66,7 +67,7 @@ RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -436,17 +437,28 @@ ASAN_OPTIONS=detect_leaks=1 "$RPTRASAN"
     -o "$NODEOPSASAN"
 ASAN_OPTIONS=detect_leaks=1 "$NODEOPSASAN"
 
-# SOUNDS (S514/EST-450): the event -> L2 default mapping (including Boot Off here vs the L2's Bell
-# TK-TK), the 400 ms rate gate at exact instants and across the 32-bit wrap, the echo/duplicate/restored
-# refusal, the settings byte round trip and the L2's kRedirect for a retired/unknown id. It links the
-# L2's OWN ../../../firmware/src/sound_synth.cpp — the same file the device component compiles — so the
-# default ids and the redirect table are the real ones. The waveforms are already covered by the L2's
+# SOUNDS (S514/EST-450 + S528 rD): the event -> L2 default mapping (including Boot Off here vs the
+# L2's Bell TK-TK and the new Mention = Chime Bright), the 400 ms rate gate at exact instants and across
+# the 32-bit wrap, the echo/duplicate/restored refusal, the v1 9-byte -> v2 11-byte settings migration,
+# the v2 round trip, bad-blob refusal, the L2's kRedirect for a retired/unknown id, and the real
+# mentionsUs() deciding Message/DM vs Mention (own line -> no event). It links the L2's OWN
+# ../../../firmware/src/sound_synth.cpp — the same file the device component compiles — so the default
+# ids and the redirect table are the real ones. The waveforms are already covered by the L2's
 # firmware/test/host/test_est369.cpp and are not duplicated here.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
-    test_sound_events.cpp \
+    test_sound_events.cpp ../../core/chat_mentions.cpp \
     ../../../firmware/src/sound_synth.cpp \
     -o "$SOUND"
 "$SOUND"
+
+# EVEN OUT VOLUMES (S528 rD): the runtime gain over the REAL renderSound() output of every current
+# library sound — only lift, max +8 dB, peak <= kPeakTarget, Battery Low/Soft Tick and "Off" byte-identical.
+# Synthetic buffers force the +8 dB clamp and the peak cap so those branches cannot go untested.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_sound_gain.cpp \
+    ../../../firmware/src/sound_synth.cpp \
+    -o "$SOUNDGAIN"
+"$SOUNDGAIN"
 
 # VOLUME KEYS (S516/EST-478): the step/clamp on the Settings row's own volume, the pop-up text for
 # 0/50/100 % and Sound off, the coalesced NVS write (N presses -> one write 2 s after the last), the 1.5 s

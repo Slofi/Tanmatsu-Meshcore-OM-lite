@@ -57,6 +57,8 @@ bool begin() {
     }
     s_opened = true;
 
+    // S528 rD: a v1 nine-byte save is accepted by decodeSettings and only migrates IN MEMORY here. This
+    // function does not write NVS (it is a read at boot); the next setter's writeAll() encodes v2.
     uint8_t buf[tm::soundcfg::kSettingsBytes];
     size_t  len = sizeof(buf);
     r = nvs_get_blob(s_nvs, kKey, buf, &len);
@@ -74,10 +76,13 @@ bool begin() {
         return true;
     }
     s_settings = loaded;
-    ESP_LOGI(TAG, "settings loaded: master=%s volume=%u msg=%u dm=%u sent=%u err=%u newn=%u boot=%u",
-             s_settings.master ? "on" : "off", (unsigned)s_settings.volume,
+    ESP_LOGI(TAG, "settings loaded (v%u %u B): master=%s volume=%u even=%s msg=%u dm=%u mention=%u "
+                  "sent=%u err=%u newn=%u boot=%u",
+             (unsigned)buf[0], (unsigned)len, s_settings.master ? "on" : "off",
+             (unsigned)s_settings.volume, s_settings.even_out ? "on" : "off",
              (unsigned)s_settings.ids[(int)tm::soundcfg::Event::Message],
              (unsigned)s_settings.ids[(int)tm::soundcfg::Event::Dm],
+             (unsigned)s_settings.ids[(int)tm::soundcfg::Event::Mention],
              (unsigned)s_settings.ids[(int)tm::soundcfg::Event::Sent],
              (unsigned)s_settings.ids[(int)tm::soundcfg::Event::Error],
              (unsigned)s_settings.ids[(int)tm::soundcfg::Event::NewNode],
@@ -105,6 +110,17 @@ bool setVolume(uint8_t volume) {
     if (!writeAll(next)) return false;
     s_settings = next;
     s_volume_save.clear();   // an immediate write already carries the value
+    return true;
+}
+
+// S528 rD: the whole blob is written, so this is also the migration point: a v1 save loaded at boot
+// becomes a v2 blob on the first real change (there is no boot-time rewrite).
+bool setEvenOut(bool on) {
+    tm::soundcfg::SoundSettings next = s_settings;
+    next.even_out                    = on;
+    if (!writeAll(next)) return false;
+    s_settings = next;
+    s_volume_save.clear();   // the blob just written holds any live volume change too
     return true;
 }
 

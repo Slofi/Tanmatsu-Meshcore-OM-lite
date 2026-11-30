@@ -471,6 +471,7 @@ enum : uint16_t {
     // the row id can never be mistaken for one of the three rows above.
     kSetRowSoundMaster = 10,
     kSetRowSoundVolume,
+    kSetRowSoundEvenOut,   // S528 rD: stored in the v2 sound blob, default On
     kSetRowSoundEventBase = 20,
     // S516/EST-477: the LED section. Power/Radio are switches; the message LED is the system's LED 3, so
     // its row is the COLOUR (the old "Message LED 1-6" picker is gone).
@@ -660,6 +661,10 @@ const char* gsetSoundVolume(tm::Core&) {
     snprintf(buf, sizeof(buf), "- %u %% +", (unsigned)om::soundstore::settings().volume);
     return buf;
 }
+// S528 rD: the A/B switch for the new per-sound lift. Off is byte-identical renderSound() output.
+const char* gsetSoundEvenOut(tm::Core&) {
+    return om::soundstore::settings().even_out ? "On" : "Off";
+}
 const char* gsetSoundChoiceValue(tm::Core&, const tm::SettingRow& row) {
     const int ev = (int)row.id - (int)kSetRowSoundEventBase;
     if (ev < 0 || ev >= tm::soundcfg::kEventCount) return "";
@@ -676,6 +681,15 @@ void generalToggleSound(tm::Core&, const tm::SettingRow&) {
         om::audioout::setVolume(on ? om::soundstore::settings().volume : 0);
         ESP_LOGI(TAG, "settings: sound master -> %s", on ? "on" : "off");
     }
+}
+// S528 rD: flip the flag and save the whole v2 blob. This is also the v1->v2 migration write if the save
+// came from an older build; the next play reads the new value from the live store.
+void generalToggleSoundEvenOut(tm::Core&, const tm::SettingRow&) {
+    const bool next = !om::soundstore::settings().even_out;
+    if (!om::soundstore::setEvenOut(next))
+        om::ui::noticeSet("Sound setting not saved", 3000);
+    else
+        ESP_LOGI(TAG, "settings: even out volumes -> %s", next ? "on" : "off");
 }
 void generalCycleSoundVolume(tm::Core&, const tm::SettingRow&) {
     const uint8_t next = tm::soundcfg::nextVolume(om::soundstore::settings().volume);
@@ -810,10 +824,18 @@ static const tm::SettingRow kGeneralSoundRows[] = {
     // the two adjacent rows are what the eye finds). Values 10..100 % in 10 % steps; never 0.
     {tm::SettingKind::Cycle, kSetRowScreenBright, "Screen brightness", "", gsetScreenBright,
      generalCycleScreenBright},
+    // S528 rD: default On. Off is the exact renderSound() bytes, so the device can A/B the new lift.
+    {tm::SettingKind::Toggle, kSetRowSoundEvenOut, "Even out volumes", "", gsetSoundEvenOut,
+     generalToggleSoundEvenOut},
     {tm::SettingKind::SubPage, (uint16_t)(kSetRowSoundEventBase + (int)tm::soundcfg::Event::Message),
      "Message", "", tm::RowValueFn(gsetSoundChoiceValue), nullptr},
     {tm::SettingKind::SubPage, (uint16_t)(kSetRowSoundEventBase + (int)tm::soundcfg::Event::Dm),
      "Direct message", "", tm::RowValueFn(gsetSoundChoiceValue), nullptr},
+    // The label is the shared synth's eventLabel (and eventTag exists beside it), so the row cannot
+    // disagree with the L2 about what event this is.
+    {tm::SettingKind::SubPage, (uint16_t)(kSetRowSoundEventBase + (int)tm::soundcfg::Event::Mention),
+     tm::soundcfg::eventLabel(tm::soundcfg::Event::Mention), "", tm::RowValueFn(gsetSoundChoiceValue),
+     nullptr},
     {tm::SettingKind::SubPage, (uint16_t)(kSetRowSoundEventBase + (int)tm::soundcfg::Event::Sent),
      "Sent", "", tm::RowValueFn(gsetSoundChoiceValue), nullptr},
     {tm::SettingKind::SubPage, (uint16_t)(kSetRowSoundEventBase + (int)tm::soundcfg::Event::NewNode),

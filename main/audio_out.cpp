@@ -28,6 +28,7 @@
 #include "freertos/task.h"
 
 #include "sound_store.h"
+#include "sound_gain.h"   // S528 rD: the Tanmatsu-only "Even out volumes" lift
 
 // bsp/audio.h does not declare the initializer (the BSP's own device init declares it in its .c);
 // forward-declaring it is what lets us use it as the one fallback when the BSP's handle is missing.
@@ -166,6 +167,24 @@ void audioTask(void*) {
       continue;
     }
 
+    // S528 rD: "Even out volumes", Tanmatsu only. It is applied to the just-rendered PCM in s_buf, before
+    // writeMono(), and never to the pre-rendered shutdown phrase (the ticket keeps that path untouched).
+    // Off or an exempt id returns unity, so writeMono() sees exactly the old bytes.
+    uint32_t evenGainQ = tm::soundgain::kGainOneQ15;
+    if (!pre) {
+      evenGainQ = tm::soundgain::gainQ15ForSound(
+          soundId, s_buf, n, info.peak, om::soundstore::settings().even_out);
+      if (evenGainQ != tm::soundgain::kGainOneQ15) {
+        tm::soundgain::applyGain(s_buf, n, evenGainQ);
+        int peakAfter = 0;
+        for (int i = 0; i < n; ++i) {
+          const int v = s_buf[i] < 0 ? -(int)s_buf[i] : (int)s_buf[i];
+          if (v > peakAfter) peakAfter = v;
+        }
+        info.peak = peakAfter;
+      }
+    }
+
     bsp_audio_set_volume(tm::soundcfg::bspVolumeForRegister(tm::soundcfg::volumeRegister(om::soundstore::settings().volume)));
     bsp_audio_set_amplifier(true);
     if (shutDiag)
@@ -177,10 +196,10 @@ void audioTask(void*) {
     bsp_audio_set_amplifier(false);
 
     ++s_played;
-    ESP_LOGI(TAG, "play %s sound=%u \"%s\" samples=%d peak=%d render_us=%lld stack=%u",
+    ESP_LOGI(TAG, "play %s sound=%u \"%s\" samples=%d peak=%d even_q15=%lu render_us=%lld stack=%u",
              pre ? "shutdown" : tm::soundcfg::eventKey((tm::soundcfg::Event)req.event), (unsigned)soundId,
              om::sound::soundName(soundId) != nullptr ? om::sound::soundName(soundId) : "?",
-             info.samples, info.peak, (long long)renderUs,
+             info.samples, info.peak, (unsigned long)evenGainQ, (long long)renderUs,
              (unsigned)(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t)));
   }
 }
