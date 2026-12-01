@@ -1233,6 +1233,80 @@ void testLateAnswerWindow() {
     }
 }
 
+// S529 round J: the late STATUS answer. v121 cleared s_statusPending at the deadline, so a response that arrived
+// 3 s later was dropped and the page kept saying "No status yet". The rule now matches a CLI line's late window:
+// Pending until the deadline, Late for one more deadline (kStatusLateMs = 8000), then Closed.
+void testStatusPendingWindow() {
+    using om::rptr::StatusPending;
+    using om::rptr::StatusWait;
+
+    StatusPending p;
+    CHECK(!p.used);
+    CHECK(p.phase(0) == StatusWait::Idle);
+    CHECK(!p.accepts(0));
+    p.begin(1000, 8000, om::rptr::kStatusLateMs);
+    CHECK(p.used);
+    CHECK_EQ(p.sentMs, 1000u);
+    CHECK_EQ(p.deadlineMs, 9000u);
+    CHECK_EQ(p.lateEndMs, 17000u);            // one more deadline of 8000 ms
+    CHECK(p.phase(8999) == StatusWait::Pending);
+    CHECK(p.accepts(8999));
+    CHECK(!p.releasesAutomatic(8999));        // the automatic lines still wait inside the deadline
+
+    // The deadline itself opens the late window. The automatic lines (clock sync, read ladder) go NOW, exactly as
+    // v104/v121 did — they never wait for the late window's end.
+    CHECK(p.phase(9000) == StatusWait::Late);
+    CHECK(p.accepts(9000));
+    CHECK(p.releasesAutomatic(9000));         // ARMED vs "wait for lateEnd": want true here
+
+    // THE REPORT: a status reply 3 s after the deadline is still accepted.
+    CHECK(p.phase(12000) == StatusWait::Late);
+    CHECK(p.accepts(12000));
+    // ARMED against v121: its rule was "inside the deadline only", so this exact reply was dropped.
+    {
+        auto v121_accepts = [](uint32_t now, uint32_t deadline) { return (int32_t)(now - deadline) < 0; };
+        CHECK(!v121_accepts(12000, 9000));    // v121: got dropped (false)
+        CHECK(p.accepts(12000));              // v122: got accepted (true)
+    }
+    // An answer clears the slot: no later reply can be taken as the same one.
+    p.clear();
+    CHECK(!p.used);
+    CHECK(p.phase(12000) == StatusWait::Idle);
+    CHECK(!p.accepts(12000));
+
+    // After the window: dropped even before tick() gets a pass (the radio task may see the boundary first).
+    StatusPending z;
+    z.begin(1000, 8000, om::rptr::kStatusLateMs);
+    CHECK(z.phase(16999) == StatusWait::Late);
+    CHECK(z.accepts(16999));
+    CHECK(z.phase(17000) == StatusWait::Closed);   // the window's end is exclusive
+    CHECK(!z.accepts(17000));                      // ARMED: v121 also dropped this one; v122 wants Closed
+    CHECK(z.tick(17000) == StatusWait::Closed);    // closed exactly once ...
+    CHECK(!z.used);
+    CHECK(z.phase(17001) == StatusWait::Idle);
+    CHECK(!z.accepts(17001));
+    CHECK(z.tick(17001) == StatusWait::Idle);      // ... never again
+
+    // A new `r` REPLACES an old pending/late request with its own sent/deadline/late end.
+    StatusPending q;
+    q.begin(1000, 8000, om::rptr::kStatusLateMs);
+    q.begin(5000, 8000, om::rptr::kStatusLateMs);
+    CHECK_EQ(q.sentMs, 5000u);
+    CHECK_EQ(q.deadlineMs, 13000u);
+    CHECK_EQ(q.lateEndMs, 21000u);
+    CHECK(q.phase(12999) == StatusWait::Pending);
+    CHECK(q.phase(13000) == StatusWait::Late);
+
+    // The 32-bit wrap is a signed difference, like every other window in this tree.
+    StatusPending w;
+    w.begin(0xFFFFFF00u, 8000, om::rptr::kStatusLateMs);
+    CHECK_EQ(w.deadlineMs, 0x00001E40u);
+    CHECK_EQ(w.lateEndMs, 0x00003D80u);
+    CHECK(w.phase(0x1000u) == StatusWait::Pending);
+    CHECK(w.phase(0x2000u) == StatusWait::Late);
+    CHECK(w.phase(0x4000u) == StatusWait::Closed);
+}
+
 // --------------------------------------------------------------------------------------------- junk pass
 void testJunk() {
     uint32_t s = 0x12345678u;
@@ -1624,8 +1698,12 @@ void testRptrRegions() {
     CHECK_EQ(om::rptr::settingsListIndex(cap, (int)SetRow::RegionFirst + 7), (int)SetRow::RegionFirst + 7);
     CHECK_EQ(om::rptr::settingsRowStep(cap, (int)SetRow::SaveRegions, -1), (int)SetRow::AddRegion);
     CHECK_EQ(om::rptr::settingsRowStep(cap, (int)SetRow::RegionFirst, -1), (int)SetRow::RegionHome);
+    // S529 round J (the info page's "dn settings" hint): Down from the INFO page (row -1) enters the first
+    // SETTINGS row, and Up from that row returns to the info page. ARMED got/want: Down got 0 / want 0;
+    // Up from the info page got -1 / want -1 (it does not move, which is why the hint names "dn", not "up").
     CHECK_EQ(om::rptr::settingsRowStep(cap, -1, -1), -1);
     CHECK_EQ(om::rptr::settingsRowStep(cap, -1, 1), 0);
+    CHECK_EQ(om::rptr::settingsRowStep(cap, 0, -1), -1);   // the first row's "↑ info" really goes back
     Settings empty;
     CHECK(om::rptr::settingsApplyRead(&empty, om::rptr::kCliRegionListAllowed, "-none-"));
     CHECK(om::rptr::settingsApplyRead(&empty, om::rptr::kCliRegionListDenied, "-none-"));
@@ -2433,6 +2511,7 @@ int main() {
     testRptrRegions();
     testCliPending();
     testLateAnswerWindow();
+    testStatusPendingWindow();
     testJunk();
 
     printf("%d checks, %d failure(s)\n", g_checks, g_failures);

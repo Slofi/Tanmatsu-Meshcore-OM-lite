@@ -54,7 +54,10 @@ rptr::FoundList   s_found;
 rptr::LoginMachine s_login;
 rptr::Status      s_status;
 uint32_t          s_statusSerial = 0;
-bool              s_statusPending = false;
+// S529 round J: the request's whole wait (pending -> late -> closed), shared with the host test. `used` is how
+// the page knows a request is still out; the automatic lines below only wait for the PENDING part (the old
+// v121 deadline), never for the late window's end, so a slow Argus answer does not hold the clock sync all day.
+rptr::StatusPending s_statusWait;
 // S526 v104 (Claude): the automatic lines (clock sync, the read ladder) wait until this login's status request has
 // gone out AND answered or timed out. Glass/console 2026-11-29: the first `clock sync` after BOTH logins to Argus got
 // no answer, because it and the status request went on the air back to back (15:31:08, 15:44:42) and the line's
@@ -64,8 +67,6 @@ bool              s_statusAsked = false;
 // repeater whose CLI over the air wants `password <old> <new>` (the rc-collector fork, CommonCLI.cpp:331-347).
 char              s_sessionPassword[rptr::kPasswordMax + 1] = "";
 bool              s_pwTwoArg = false;   // the password line in flight is the <old> <new> form
-uint32_t          s_statusSentMs = 0;
-uint32_t          s_statusDeadlineMs = 0;
 // S526 rG (1a/1c): the number of type-2 contacts seen by the last merge (the header's total) and the last
 // summary's N, so "rptr: list full: N ..." is printed ONLY when N changes, not on every 2 s pass.
 int               s_contactRepeaters = 0;
@@ -544,9 +545,17 @@ void tick() {
     lock();
     s_found.tick(nowMs());
     s_login.tick(nowMs());
-    if (s_statusPending && (int32_t)(nowMs() - s_statusDeadlineMs) >= 0) {
-        s_statusPending = false;   // one honest "no answer yet" on the page; r tries again
-        ESP_LOGW("rptr", "status: no answer within %lu ms", (unsigned long)(s_statusDeadlineMs - s_statusSentMs));
+    // S529 round J: the status request's own wait. At the deadline it does NOT become "no answer" yet: it enters
+    // the late window (one more deadline, the CLI's rule) in which a slow answer is still parsed and shown. Only
+    // when that window closes does the page say "No status yet"; `r` starts a fresh wait (begin() replaces this).
+    const rptr::StatusWait status_before = s_statusWait.phase(nowMs());
+    const rptr::StatusWait status_now = s_statusWait.tick(nowMs());
+    if (status_now == rptr::StatusWait::Late && status_before != rptr::StatusWait::Late) {
+        ESP_LOGW("rptr", "status: no answer within %lu ms yet; waiting %lu ms more",
+                 (unsigned long)(s_statusWait.deadlineMs - s_statusWait.sentMs),
+                 (unsigned long)rptr::kStatusLateMs);
+    } else if (status_now == rptr::StatusWait::Closed) {
+        ESP_LOGW("rptr", "status: no answer after the late window");
     }
     // S527 rA: the map ping's own deadline. It touches nothing of the session's status slot.
     if (s_ping.pending && (int32_t)(nowMs() - s_ping.deadline_ms) >= 0) {
@@ -580,7 +589,10 @@ void tick() {
     }
     // EST-470: `clock sync` goes out once per login, BEFORE the reads (OM sends it automatically too). Skipped
     // while our own clock is not real: the repeater would only answer "ERR: clock cannot go backwards".
-    const bool status_clear = s_statusAsked && !s_statusPending;
+    // S529 round J: the automatic lines release at the request's DEADLINE (Late is clear), exactly as v121 did,
+    // not at the end of the late window: the status answer and these lines do not share a slot, and holding the
+    // clock sync / read ladder for another 8 s would only make the page look stuck. `Pending` is the only wait.
+    const bool status_clear = s_statusAsked && s_statusWait.releasesAutomatic(now);
     if (s_clock_sync && status_clear && !s_cli.used && s_login.loggedIn() && s_haveTarget) {
         if (om::time_source::epochNow() < (int64_t)rptr::kClockRealSince) {
             s_clock_sync = false;
@@ -695,7 +707,7 @@ bool loginStartByKey(const uint8_t* prefix6, const char* password) {
     }
     s_haveTarget = true;
     s_status = rptr::Status();
-    s_statusPending = false;
+    s_statusWait.clear();   // S529 round J: a new session has no late window left over
     // EST-470: a login to a repeater starts with NOTHING read, so every settings row shows "…" until its own
     // answer arrives; the read ladder starts as soon as the login succeeds.
     s_settings.reset();
@@ -747,7 +759,7 @@ void logout() {
     memset(s_targetKey, 0, sizeof(s_targetKey));
     memset(s_targetSecret, 0, sizeof(s_targetSecret));
     s_status = rptr::Status();
-    s_statusPending = false;
+    s_statusWait.clear();   // S529 round J: logout drops the late window too; no stale answer lands later
     s_settings.reset();
     ++s_settingsSerial;
     s_cli.clear();
@@ -791,9 +803,10 @@ bool statusRequest() {
     }
     const bool queued = mc::queueRptrFrame(frame, n);
     if (queued) {
-        s_statusPending = true;
-        s_statusSentMs = nowMs();
-        s_statusDeadlineMs = s_statusSentMs + rptr::requestDeadlineMs(kEstimateMs, 0, rptr::kStatusMinMs);
+        // S529 round J: a fresh request REPLACES any old wait (pending or late) with its own sent/deadline/late
+        // end. The late window is the CLI's rule: one more deadline of the length this request waits.
+        const uint32_t deadline = rptr::requestDeadlineMs(kEstimateMs, 0, rptr::kStatusMinMs);
+        s_statusWait.begin(nowMs(), deadline, rptr::kStatusLateMs);
     }
     unlock();
     if (queued) ESP_LOGI("rptr", "status request queued");
@@ -983,7 +996,7 @@ bool onResponse(const meshcore::View& pkt, int signal_dbm) {
     // ---- the session's own slot, unchanged.
     lock();
     const bool login_busy = s_login.busy();
-    const bool status_pending = s_statusPending;
+    const bool status_pending = s_statusWait.accepts(nowMs());   // Pending OR Late, never after Closed
     const bool have = s_haveTarget;
     uint8_t key[rptr::kPubKeyBytes];
     uint8_t secret[meshcore::kSecretBytes];
@@ -1030,14 +1043,22 @@ bool handleReply(const uint8_t* plain, size_t plain_len, bool login_busy, bool s
         rptr::Status st;
         if (!rptr::parseStatusAnswer(plain, plain_len, &st)) return false;
         lock();
-        st.atMs = nowMs();
-        st.rttMs = st.atMs - s_statusSentMs;
+        // S529 round J: the snapshot above may name a wait that tick() closed while this frame was being
+        // decrypted. Re-check the PHASE at this instant under the lock; a response after the late window is not a
+        // status at all.
+        const uint32_t now = nowMs();
+        if (!s_statusWait.accepts(now)) {
+            unlock();
+            return false;
+        }
+        st.atMs = now;
+        st.rttMs = st.atMs - s_statusWait.sentMs;   // a late answer reports its REAL round trip
         st.haveRtt = true;
         st.fwLevel = s_login.answer.fwLevel;
         st.clock = s_login.answer.clock;
         st.clockValid = s_login.answer.clockValid;
         s_status = st;
-        s_statusPending = false;
+        s_statusWait.clear();   // answered: no late window is left
         ++s_statusSerial;
         unlock();
         ESP_LOGI("rptr", "status: up %lu s, %u mV, air %lu s, rx %lu tx %lu, noise %d",
@@ -1088,7 +1109,7 @@ bool onPathReply(const meshcore::View& pkt, int signal_dbm) {
     // ---- the session's own PATH, unchanged.
     lock();
     const bool login_busy     = s_login.busy();
-    const bool status_pending = s_statusPending;
+    const bool status_pending = s_statusWait.accepts(nowMs());   // S529 round J: Pending OR Late
     const bool have           = s_haveTarget;
     uint8_t    key[rptr::kPubKeyBytes];
     memcpy(key, s_targetKey, sizeof(key));
@@ -1423,7 +1444,7 @@ int repeaterContactTotal() { return s_contactRepeaters; }
 const rptr::LoginMachine& login() { return s_login; }
 const rptr::Status& status() { return s_status; }
 uint32_t statusSerial() { return s_statusSerial; }
-bool statusPending() { return s_statusPending; }
+bool statusPending() { return s_statusWait.used; }
 const char* target() { return s_target; }
 bool haveTarget() { return s_haveTarget; }
 

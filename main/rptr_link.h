@@ -81,6 +81,8 @@ int repeaterContactTotal();        // lock() must be held: type-2 contacts seen 
 const LoginMachine& login();       // lock() must be held
 const Status& status();            // lock() must be held
 uint32_t statusSerial();           // lock() must be held
+// S529 round J: true from the request until its late window closes, so the page says a request is out while a
+// slow answer can still arrive. The automatic lines use StatusPending::releasesAutomatic (the deadline), not this.
 bool statusPending();              // lock() must be held
 const char* target();              // lock() must be held
 bool haveTarget();                 // lock() must be held

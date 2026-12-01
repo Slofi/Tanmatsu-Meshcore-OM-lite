@@ -2769,5 +2769,33 @@ CliEvent CliPending::tick(uint32_t nowMs) {
   return CliEvent::Closed;
 }
 
+// S529 round J: the status request's wait, the same one-more-deadline rule as CliPending above. The deadline and
+// the late end are recorded once, from `nowMs`, so a late main-loop pass can only make the window close on the
+// first pass after it — never shorten it.
+void StatusPending::begin(uint32_t nowMs, uint32_t deadlineMs_, uint32_t lateMs) {
+  used = true;
+  sentMs = nowMs;
+  deadlineMs = nowMs + deadlineMs_;
+  lateEndMs = deadlineMs + lateMs;
+}
+
+StatusWait StatusPending::phase(uint32_t nowMs) const {
+  if (!used) return StatusWait::Idle;
+  if ((int32_t)(nowMs - deadlineMs) < 0) return StatusWait::Pending;
+  if ((int32_t)(nowMs - lateEndMs) < 0) return StatusWait::Late;
+  return StatusWait::Closed;
+}
+
+StatusWait StatusPending::tick(uint32_t nowMs) {
+  const StatusWait now = phase(nowMs);
+  if (now == StatusWait::Closed) {
+    // One window per request, and it is over: the page may now say "No status yet" (or keep the status that did
+    // arrive), and a later answer is no longer this request's.
+    clear();
+    return StatusWait::Closed;
+  }
+  return now;
+}
+
 }  // namespace rptr
 }  // namespace om

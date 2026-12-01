@@ -806,5 +806,43 @@ struct CliPending {
   bool canSend() const { return !used; }
 };
 
+// S529 round J: what a status request's wait is doing at one instant. Pending = inside its own deadline; Late =
+// past the deadline but inside the late window, where a slow answer still fills the status page; Closed = the
+// late window ended with nothing (the page may then say "No status yet"); Idle = no request is out.
+enum class StatusWait : uint8_t { Idle = 0, Pending, Late, Closed };
+
+// S529 round J: a status request's late window, the SAME rule as a CLI line's (CliPending::tick): one more
+// deadline of exactly the length the request waited. kEstimateMs is 8000 and the kStatusMinMs floor is 8000, so
+// this is 8000 ms — a request has 8 s to answer and a slow answer is still accepted during the next 8 s.
+constexpr uint32_t kStatusLateMs = kStatusMinMs;
+
+// S529 round J (Filip: "if info arrives 'late' it is not shown there"): v121 cleared s_statusPending at the
+// deadline, so a status RESPONSE that arrived after it was dropped. This is the wait's whole timing rule, in one
+// host-testable place: begin() records sent/deadline/late-end, phase() names the instant, and tick() closes the
+// window exactly once (clearing it) so no stale answer can land in a later session. It deliberately has no
+// radio, no page and no serial: the shell owns the Status and the serial.
+struct StatusPending {
+  bool     used = false;      // a request is out and has not answered or closed
+  uint32_t sentMs = 0;
+  uint32_t deadlineMs = 0;    // sentMs + the request's own deadline
+  uint32_t lateEndMs = 0;     // deadlineMs + kStatusLateMs
+
+  void begin(uint32_t nowMs, uint32_t deadlineMs_, uint32_t lateMs);
+  void clear() { *this = StatusPending(); }
+  StatusWait phase(uint32_t nowMs) const;
+  // One pass, under the shell's lock: returns Closed on the pass that ends the window (and clears the slot), so
+  // the caller logs it once; every other pass returns the phase it is in.
+  StatusWait tick(uint32_t nowMs);
+  // An answer is accepted at an instant only while the window is Pending or Late — never after Closed, even if
+  // the main loop has not ticked the slot away yet (the radio task may see the boundary first).
+  bool accepts(uint32_t nowMs) const {
+    const StatusWait p = phase(nowMs);
+    return p == StatusWait::Pending || p == StatusWait::Late;
+  }
+  // S529 round J: the automatic lines wait for the request's OWN deadline only, never for the late window's end
+  // (v104's behaviour stays: Late is already "clear"), or the clock sync / read ladder would stall for 8 s more.
+  bool releasesAutomatic(uint32_t nowMs) const { return phase(nowMs) != StatusWait::Pending; }
+};
+
 }  // namespace rptr
 }  // namespace om

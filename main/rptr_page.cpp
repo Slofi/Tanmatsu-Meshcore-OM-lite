@@ -447,7 +447,9 @@ void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
             }
         }
     } else if (!settings_pane && v.status_pending) {
-        drawText(s, Face::Body, x, y0 + 64 - s_status_scroll, "Reading the repeater's status…", kAcc);
+        // S529 round J: true from the request until its late window closes, so a late answer still finds this
+        // line rather than "No status yet" underneath it.
+        drawText(s, Face::Body, x, y0 + 64 - s_status_scroll, "Waiting for the status answer…", kAcc);
     } else if (!settings_pane) {
         drawText(s, Face::Body, x, y0 + 64 - s_status_scroll, "No status yet. Press r to ask.", kDim);
     }
@@ -603,7 +605,15 @@ void drawRptr(Screen& s, const RptrView& v) {
             const int slot = v.set_focus - (int)om::rptr::SetRow::RegionFirst;
             region_ro = slot >= 0 && slot < v.set->regions.count && v.set->regions.rows[slot].wildcard;
         }
-        if (v.region_pick || v.region_parent_pick || v.region_menu) {
+        if (v.set_focus < 0) {
+            // S529 round J: the INFO page has no row to change — Enter did nothing there, so it is not claimed.
+            // Down really opens the first SETTINGS row (settingsRowStep(-1, +1); main.cpp's Down branch), and
+            // Up from that row returns here (the pane's "↑ info", S526 v105). Measured on sans_hint11 as round E
+            // did: up/dn move 96 + dn settings 96 + r re-read 94 + esc log out 91 = 377 px, from x=18 to 395,
+            // while the bar's limit is right_start - 8 = 774, so nothing is dropped.
+            hints[n++] = {"dn", "settings"};
+            hints[n++] = {"r", "re-read"};
+        } else if (v.region_pick || v.region_parent_pick || v.region_menu) {
             hints[n++] = {"Enter", "choose"};
         } else if (v.region_name_edit) {
             hints[n++] = {"Enter", "next"};
