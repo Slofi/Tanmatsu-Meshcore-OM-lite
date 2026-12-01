@@ -61,6 +61,7 @@ idf_component_register(
         fatfs
         esp_jpeg
         esp_driver_jpeg   # S506: the P4's hardware JPEG codec, with esp_jpeg as the fallback
+        esp_driver_ppa     # S530 O3: the P4 PPA (SRM) hardware rotate for Screen::present()
         nvs_flash
         bt
         badge-bsp

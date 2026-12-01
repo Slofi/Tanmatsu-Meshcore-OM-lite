@@ -3,13 +3,21 @@
 //
 // The panel is natively 480x800 PORTRAIT and takes `bsp_display_blit(x0, y0, x1, y1, pixels)` in PANEL
 // coordinates. The app draws 800x480 landscape (all layout math in tm_theme.h is landscape), so the last
-// step of every frame rotates: the mapping below is the one proven on this board by WadaMesh
-// (`variants/tanmatsu/main/main.cpp`, "the ROT_270 formula was 180 deg off"):
+// step of every frame rotates:
 //
 //     panel_y = landscape_x            panel_x = (kPanelW - 1) - landscape_y
 //
-// A single full-frame blit came back partial on real hardware, so the panel is written in horizontal
-// bands of `kTmBlitBandH` rows through a staging buffer (`kBlitBandH`), exactly like the proven flush path.
+// S530 round O (O2): the panel is MIPI-DSI VIDEO mode and scans ONE frame buffer continuously. Writing the
+// rotated frame into the buffer it is scanning is what showed half an old frame and half a new one. We now
+// ask the BSP for TWO frame buffers and rotate into the one that is NOT on the panel; one full-frame blit
+// with a pointer inside the driver's own frame buffer makes that buffer current at the next frame end (the
+// DSI driver only write-backs the cache and flips cur_fb_index; the DMA picks it up only when it restarts),
+// so the swap is tear-free. Before writing a buffer that was on the panel, present() waits out one refresh
+// period (derived from the st7701 timing below), so the DMA has certainly left it.
+//
+// S530 round O (O3): the P4's PPA (SRM) can rotate RGB565 in hardware. If it registers and its probe succeeds
+// (the driver's frame buffers must be cache-line aligned for an output buffer), present() uses it; otherwise
+// the tiled CPU transpose below is used. The path in use is logged once at boot.
 #pragma once
 
 #include <stdint.h>
@@ -19,7 +27,7 @@ namespace ui {
 
 class Screen {
   public:
-    // Allocates the 800x480 RGB565 landscape framebuffer (PSRAM) and the band staging buffer.
+    // Allocates the 800x480 RGB565 landscape framebuffer (PSRAM) and takes the panel's two frame buffers.
     bool begin();
     bool ready() const { return fb_ != nullptr; }
 
@@ -46,14 +54,26 @@ class Screen {
 
     void* fb() { return fb_; }
 
-    // Rotate into the panel and push it in bands. Returns false if the BSP refused a band.
+    // Rotate into the buffer NOT on the panel, then swap at frame end. Returns false if the BSP refused it.
     bool present();
 
+    // O3: true when the PPA rotate is the path in use (logged at boot).
+    bool hardwareRotate() const { return ppa_ != nullptr; }
+
   private:
-    uint16_t* fb_       = nullptr;   // landscape, stride w_
-    uint16_t* band_     = nullptr;   // portrait staging, 480 x kTmBlitBandH
-    int       w_        = 0;
-    int       h_        = 0;
+    bool rotatePPA(uint16_t* dst);
+    void rotateTiled(uint16_t* dst);
+    bool presentSingle();   // fallback only when the BSP gave one frame buffer
+
+    uint16_t* fb_   = nullptr;                 // landscape, stride w_
+    uint16_t* fbs_[2] = {nullptr, nullptr};    // the DSI driver's own portrait buffers
+    int       fb_n_ = 0;
+    int       cur_  = 0;                       // the buffer the DMA is (or will be) scanning
+    int64_t   last_swap_us_[2] = {0, 0};
+    uint16_t* band_ = nullptr;                 // single-frame-buffer fallback staging only
+    void*     ppa_  = nullptr;                 // ppa_client_handle_t, opaque here
+    int       w_    = 0;
+    int       h_    = 0;
     bool      cf_shown_ = false;
 };
 

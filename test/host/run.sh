@@ -59,6 +59,7 @@ MSGLED="$(mktemp /tmp/tm-message-led.XXXXXX)"
 WIFIBOOT="$(mktemp /tmp/tm-wifi-boot.XXXXXX)"
 RXLOG="$(mktemp /tmp/tm-rx-log.XXXXXX)"
 MAPFOCUS="$(mktemp /tmp/tm-map-focus.XXXXXX)"
+FRAMESTATS="$(mktemp /tmp/tm-frame-stats.XXXXXX)"
 MAPPANEL="$(mktemp /tmp/tm-map-panel.XXXXXX)"
 RXPATH="$(mktemp /tmp/tm-rx-path.XXXXXX)"
 SCREENPOWER="$(mktemp /tmp/tm-screen-power.XXXXXX)"
@@ -68,7 +69,7 @@ RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -638,6 +639,13 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
     ../../core/mc_store.cpp \
     -o "$MAPPANEL"
 "$MAPPANEL"
+
+# S530 round O (O0): the 5 s frame-cost window (core/frame_stats.h). Pure header; pins the rounded averages,
+# the real maxima, the per-window reset and "no frames = no line".
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_frame_stats.cpp \
+    -o "$FRAMESTATS"
+"$FRAMESTATS"
 
 # S525: the power button's tap/hold rules (core/screen_power.h) and the goodbye phrase's id. A short tap toggles
 # on the RELEASE, a release with no press seen is ignored, a 250 ms hold gives PowerOff exactly ONCE (also while

@@ -65,6 +65,7 @@ extern "C" {
 #include "map_pack.h"            // step 6: tile coordinates for the default view
 #include "map_nodes.h"           // S515/EST-466: centreOnNode (the node menu's Map item)
 #include "map_panel.h"           // S527 rA: the NODES tab (order by boot_heard_ms, age words)
+#include "frame_stats.h"          // S530 O0: the 5 s frame-cost window (compose/present/input)
 #include "map_view.h"            // step 6: view tiles, pan, zoom
 #include "time_source.h"         // S502: the app's own clock (CH32 RTC -> NVS floor -> a peer's time)
 #include "mc_wire.h"             // step 3b: the MeshCore packet + channel codec (portable, host-tested)
@@ -1790,7 +1791,7 @@ extern "C" void app_main(void) {
     // The proven shape on this board (WadaMesh variants/tanmatsu app main.cpp:315): badge-bsp brings up
     // the panel + input + power, and the ONE field we ask for is RGB565 (what screen.cpp writes).
     const bsp_configuration_t bspcfg = {
-        .display = {.requested_color_format = BSP_DISPLAY_COLOR_FORMAT_16_565RGB, .num_fbs = 1},
+        .display = {.requested_color_format = BSP_DISPLAY_COLOR_FORMAT_16_565RGB, .num_fbs = 2},
     };
     esp_err_t init = bsp_device_initialize(&bspcfg);
     if (init != ESP_OK) ESP_LOGE(TAG, "bsp_device_initialize failed: %s", esp_err_to_name(init));
@@ -4635,13 +4636,23 @@ extern "C" void app_main(void) {
         dirty = true;
         ESP_LOGW(TAG, "[power] still running after bsp_power_off: back to the app");
     };
+    // S530 round O (O0): one summary line per 5 s while frames are drawn (the Map's per-frame line stays).
+    static om::ui::FrameStats g_frame_stats;
     for (;;) {
+        // S530 round O (O1): the events already drained behind the one that woke the loop. They are handled
+        // one per pass by the SAME body below, in queue order, and the frame is drawn once after the last.
+        // Declared before the hold check so a queued press/release is never mistaken for a hold.
+        static bsp_input_event_t s_pending[32];
+        static int               s_pending_pos = 0;
+        static int               s_pending_n   = 0;
+        const bool               input_idle    = (s_pending_pos >= s_pending_n);
         // S525: the hold clock, checked every pass. While the button is down the queue wait below is 20 ms, so
         // this runs often enough that PowerOff lands at ~250 ms, before the CH32's ~550 ms cut.
         // S525 review: only with the input queue EMPTY (a queued release must be seen first: the events carry no
         // timestamp, so a busy loop would otherwise turn a tap into a hold) and only while a LIVE read of the
         // button says it is still down. A failed read never powers off (the CH32 still cuts a real hold).
-        if (g_screen_power.heldDown() && g_input_queue && uxQueueMessagesWaiting(g_input_queue) == 0) {
+        if (g_screen_power.heldDown() && input_idle && g_input_queue &&
+            uxQueueMessagesWaiting(g_input_queue) == 0) {
             const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
             if (g_screen_power.heldMs(now_ms) >= om::ui::kPowerHoldMs) {
                 bool live_down = false;
@@ -4671,6 +4682,7 @@ extern "C" void app_main(void) {
             }
         }
         bsp_input_event_t ev = {};
+        bool              have_ev = false;
         // While the map is filling in, wake up often so a decoded tile reaches the panel within a frame instead of
         // waiting for the next 250 ms poll (S506). With nothing being fetched this is the old 250 ms. S525: while
         // the power button is down it is at most 20 ms, so the hold clock above is checked in time.
@@ -4680,7 +4692,33 @@ extern "C" void app_main(void) {
                                     ? pdMS_TO_TICKS(20)
                                     : (trace_frame ? pdMS_TO_TICKS(50)
                                                    : (om::maplink::busy() ? pdMS_TO_TICKS(30) : pdMS_TO_TICKS(250)));
-        if (g_input_queue && xQueueReceive(g_input_queue, &ev, wait) == pdTRUE) {
+        if (!input_idle) {
+            // S530 O1: the next event of the batch drained on the pass that woke us. No wait: the backlog is
+            // handled first, in queue order, and the frame is drawn once afterwards.
+            ev = s_pending[s_pending_pos++];
+            if (s_pending_pos >= s_pending_n) {
+                s_pending_pos = 0;
+                s_pending_n   = 0;
+            }
+            have_ev = true;
+            g_frame_stats.input();
+        } else if (g_input_queue && xQueueReceive(g_input_queue, &ev, wait) == pdTRUE) {
+            // S530 O1: ONE blocking receive, then take every further event already queued (timeout 0, cap 32
+            // per pass: this event + up to 31). Each is still handled by the SAME body below, exactly as before,
+            // so no key is lost or reordered; typing fast still delivers every character and Enter/Esc/power
+            // keep their semantics. The cap keeps the power-button hold clock checked at least every event.
+            int extra = 0;
+            while (extra < 31 && xQueueReceive(g_input_queue, &s_pending[extra], 0) == pdTRUE) ++extra;
+            s_pending_pos = 0;
+            s_pending_n   = extra;
+            have_ev       = true;
+            // Counts this event AND records how many were already behind it (the O0 "coalesced" number).
+            g_frame_stats.input((uint32_t)extra);
+        }
+        // Read AFTER the pop above: true only while another drained event is waiting, so the page is composed
+        // and presented once, after the last one.
+        const bool drain_more = (s_pending_pos < s_pending_n);
+        if (have_ev) {
             logInputEvent(ev);
             // ---- S515/EST-461 / S525: the power button and the screen state machine (core/screen_power.h).
             // A PRESS only remembers the time; a SHORT TAP toggles the screen on the RELEASE; a HOLD (250 ms)
@@ -6902,18 +6940,20 @@ extern "C" void app_main(void) {
                                     }
                                 } else {
                                     const int count = mapPanelResync();
-                                    if (count > 0 && map_panel_fp == 0) {
-                                        // S526 rA: with NOTHING selected, either arrow selects the NEWEST row.
-                                        map_panel_sel = 0;
-                                        map_panel_fp  = map_panel_view_fp[0];
-                                    } else if (count > 0) {
-                                        map_panel_sel += (act == MapAction::SelDown) ? 1 : -1;
-                                        if (map_panel_sel < 0) map_panel_sel = 0;
-                                        if (map_panel_sel >= count) map_panel_sel = count - 1;
-                                        map_panel_fp = map_panel_view_fp[map_panel_sel];
-                                        if (map_panel_sel < map_panel_scroll) map_panel_scroll = map_panel_sel;
-                                        if (map_panel_sel >= map_panel_scroll + om::ui::kHeardRows)
-                                            map_panel_scroll = map_panel_sel - om::ui::kHeardRows + 1;
+                                    if (count > 0) {
+                                        // S530 round O (O4): the HEARD tab has a REAL "nothing selected"
+                                        // state, the same as NODES. Nothing + either arrow = the newest row;
+                                        // Up on the TOP row = nothing selected again (fp 0 -> no path), and
+                                        // the list sits at the top. The rule is core/map_panel.h
+                                        // (mapHeardSelStep, host-tested) so this only performs it.
+                                        const om::ui::MapHeardSel hs = om::ui::mapHeardSelStep(
+                                            map_panel_fp != 0, map_panel_sel, map_panel_scroll, count,
+                                            om::ui::kHeardRows, (act == MapAction::SelDown) ? 1 : -1);
+                                        map_panel_sel    = hs.sel;
+                                        map_panel_scroll = hs.scroll;
+                                        map_panel_fp = (hs.valid && hs.sel >= 0 && hs.sel < count)
+                                                           ? map_panel_view_fp[hs.sel]
+                                                           : 0;
                                     }
                                 }
                                 handled = true;
@@ -7944,7 +7984,8 @@ extern "C" void app_main(void) {
             }
         }
 
-        if (dirty) {
+        if (dirty && !drain_more) {
+            const int64_t compose_t0 = esp_timer_get_time();
             switch (core.router().current()) {
                 case tm::Page::Launcher:
                     view.focused = menu_focus;
@@ -8004,12 +8045,16 @@ extern "C" void app_main(void) {
                     drawPlaceholder(core.router().current());
                     break;
             }
+            const long compose_us = (long)(esp_timer_get_time() - compose_t0);
             // S515/EST-461: while the screen is OFF the frame is still COMPOSED (the state stays current), but
             // it is not pushed to the panel. The backlights are at 0, so a blit would be invisible work.
             if (!g_screen_power.off) {
                 const int64_t present_t0 = esp_timer_get_time();
                 g_screen.present();
                 const long present_us = (long)(esp_timer_get_time() - present_t0);
+                // S530 O0: this frame's real cost, for the once-per-5-s summary. Present includes the swap
+                // guard when the page composed faster than one panel refresh.
+                g_frame_stats.frame(compose_us, present_us);
                 // On the Map page the panel blit is a big share of a frame (it transposes 384k pixels on the CPU), so
                 // it is measured, not assumed: a fill-in only looks smooth if compose + present stays short.
                 if (core.router().current() == tm::Page::Map) {
@@ -8028,6 +8073,17 @@ extern "C" void app_main(void) {
                 }
             }
             dirty = false;
+        }
+        // S530 round O (O0): ONE summary line per 5 s while frames are being drawn, on any page. A window with
+        // no frames logs nothing but still restarts, so the next line always covers its own 5 s.
+        {
+            const uint32_t stats_now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+            if (g_frame_stats.due(stats_now_ms)) {
+                char stats_line[256];
+                if (g_frame_stats.format(stats_now_ms, stats_line, sizeof(stats_line)) > 0)
+                    ESP_LOGI(TAG, "%s", stats_line);
+                g_frame_stats.reset(stats_now_ms);
+            }
         }
     }
 }

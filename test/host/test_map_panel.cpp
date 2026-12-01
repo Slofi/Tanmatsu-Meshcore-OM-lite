@@ -187,12 +187,65 @@ void testHeardByNameAndHash() {
     CHECK_EQ(s.c[3].boot_heard_ms, 1);
 }
 
+// 6. S530 round O (O4): the HEARD tab's real "nothing selected" state. The FIRST and SECOND checks are
+// ARMED: on v128 Up on the top row only clamped (sel stayed 0 and a path stayed drawn), so a rule that
+// expects valid == false there fails on the old code.
+void testHeardSelectionStep() {
+    using om::ui::MapHeardSel;
+    const int rows = 8;
+    const int n    = 13;
+
+    // Nothing selected: Down picks the NEWEST row, and so does Up (the S526 rA rule kept).
+    MapHeardSel r = om::ui::mapHeardSelStep(false, 0, 0, n, rows, 1);
+    CHECK(r.valid);
+    CHECK_EQ(r.sel, 0);
+    r = om::ui::mapHeardSelStep(false, 0, 0, n, rows, -1);
+    CHECK(r.valid);
+    CHECK_EQ(r.sel, 0);
+
+    // A real selection moves one row per press.
+    r = om::ui::mapHeardSelStep(true, 0, 0, n, rows, 1);
+    CHECK(r.valid);
+    CHECK_EQ(r.sel, 1);
+    r = om::ui::mapHeardSelStep(true, 1, 0, n, rows, -1);
+    CHECK(r.valid);
+    CHECK_EQ(r.sel, 0);
+
+    // ARMED: Up on the TOP row = nothing selected again, and the list is at the top.
+    r = om::ui::mapHeardSelStep(true, 0, 5, n, rows, -1);
+    CHECK(!r.valid);
+    CHECK_EQ(r.sel, 0);
+    CHECK_EQ(r.scroll, 0);
+
+    // Down on the last row clamps (no wrap), and the list scrolls to keep it visible.
+    r = om::ui::mapHeardSelStep(true, n - 1, 0, n, rows, 1);
+    CHECK(r.valid);
+    CHECK_EQ(r.sel, n - 1);
+    r = om::ui::mapHeardSelStep(true, rows - 1, 0, n, rows, 1);
+    CHECK_EQ(r.sel, rows);
+    CHECK_EQ(r.scroll, 1);
+    // Moving up inside the window keeps the scroll until the selection leaves it.
+    r = om::ui::mapHeardSelStep(true, rows, 1, n, rows, -1);
+    CHECK_EQ(r.sel, rows - 1);
+    CHECK_EQ(r.scroll, 1);
+    r = om::ui::mapHeardSelStep(true, 1, 1, n, rows, -1);
+    CHECK_EQ(r.sel, 0);
+    CHECK_EQ(r.scroll, 0);
+
+    // An empty list can never select anything.
+    r = om::ui::mapHeardSelStep(false, 0, 0, 0, rows, 1);
+    CHECK(!r.valid);
+    r = om::ui::mapHeardSelStep(true, 3, 3, 0, rows, -1);
+    CHECK(!r.valid);
+}
+
 int main() {
     testOrder();
     testSelectionFollowsKey();
     testAgeText();
     testMenuRows();
     testHeardByNameAndHash();
+    testHeardSelectionStep();
     if (g_failures == 0) {
         printf("test_map_panel: %d checks, 0 failures\n", g_checks);
         return 0;

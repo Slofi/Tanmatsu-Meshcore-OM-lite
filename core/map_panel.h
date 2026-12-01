@@ -58,6 +58,47 @@ inline const char* mapNodeTypeTag(uint8_t type) {
     }
 }
 
+// ------------------------------------------------------------------------ S530 round O (O4): the HEARD box
+// The HEARD tab now has a real "nothing selected" state, exactly like NODES. The rule, pinned by the host test:
+//   · nothing selected + either arrow -> the NEWEST row (index 0);
+//   · Up on the TOP row -> nothing selected again, and the list scrolls back to the top;
+//   · Down on the last row clamps at the last row (no wrap);
+//   · a new packet inserting a row above a real selection does NOT move it (mapPanelResync keeps that by
+//     fingerprint); this function only moves the index after a key.
+// `rows` is the visible window height (kHeardRows on the device), passed in so this header stays pure.
+struct MapHeardSel {
+    bool valid  = false;
+    int  sel    = 0;
+    int  scroll = 0;
+};
+
+inline MapHeardSel mapHeardSelStep(bool valid, int sel, int scroll, int count, int rows, int delta) {
+    MapHeardSel r;
+    if (count <= 0 || rows <= 0) return r;   // no rows: nothing can be selected
+    if (!valid) {
+        // Nothing selected + either arrow = the newest row (the S526 rA rule, kept).
+        r.valid  = true;
+        r.sel    = 0;
+        r.scroll = 0;
+        return r;
+    }
+    int base = sel;
+    if (base < 0) base = 0;
+    if (base >= count) base = count - 1;
+    const int next = base + delta;
+    if (next < 0) {
+        // Up from the top row: NOTHING selected (fp 0 in main.cpp), and the list sits at the top.
+        return r;
+    }
+    r.valid  = true;
+    r.sel    = next >= count ? count - 1 : next;   // Down on the last row clamps, never wraps
+    r.scroll = scroll < 0 ? 0 : scroll;
+    if (r.sel < r.scroll) r.scroll = r.sel;
+    if (r.sel >= r.scroll + rows) r.scroll = r.sel - rows + 1;
+    if (r.scroll < 0) r.scroll = 0;
+    return r;
+}
+
 // WHERE the selected node is in the CURRENT order, by its full key. -1 means it is no longer in the list and
 // the panel falls to "nothing selected" (the same rule the HEARD panel uses for a fingerprint). This is what
 // keeps the box on a node when a newer advert inserts a row above it.
