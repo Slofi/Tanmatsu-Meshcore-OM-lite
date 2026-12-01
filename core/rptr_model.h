@@ -210,12 +210,46 @@ struct FoundList {
 // not, the real total is shown rather than the row count. `scanning` is listening || scanned.
 int headerText(char* out, size_t cap, int listed, int total, bool scanning, int answered);
 
-// S528 round F (F2): the names one remembered login for this repeater may be filed under, IN LOOKUP ORDER.
-// loginStartByKey files the record under the contact's name at login time, or the 3-byte hex prefix when the
-// repeater had no contact yet; an advert, a rename or a deleted/rebuilt contact can later make the two differ.
-// Every reader (RPTR Enter's prefill, RPTR 'r''s forget, Map › Manage) uses this one order so they cannot
-// drift. names[0] is the advertised name when it has one, names[1] is the hex prefix. Returns 1 or 2.
-int rptrRememberLookupNames(const Found& f, char names[2][kNameMax + 1]);
+// ------------------------------------------- S529 v118: remembered logins keyed by the FULL public key
+// The S528 F2 name rule (a record filed under a name, or the 3-byte hex when nameless) is GONE: one string
+// namespace across repeaters let an advert whose NAME was another repeater's hex reach that repeater's stored
+// password, and two keys sharing 3 bytes collided. A record now carries the full 32-byte key; the name in it is
+// DISPLAY ONLY. A Found row with keyLen < kPubKeyBytes can never match (it also cannot log in).
+constexpr uint32_t kRememberedMagicRpt1 = 0x52505431;   // "RPT1": the legacy blob (NVS keys "e0".."e3")
+constexpr uint32_t kRememberedMagicRpt2 = 0x52505432;   // "RPT2": the keyed blob (NVS keys "k0".."k3")
+constexpr int kRememberedSlots = 4;
+// The RPT2 record, exactly as it is stored: magic 4 + key 32 + name 32 + password 16 = 84 bytes, no padding.
+struct RememberedRecord {
+  uint32_t magic = 0;
+  uint8_t  key[kPubKeyBytes] = {};
+  char     name[kNameMax + 1] = "";          // display only: never a lookup key
+  char     password[kPasswordMax + 1] = "";  // never logged, drawn or returned to the page
+};
+
+// The ONE contact shape the legacy conversion may look at: type-2 repeaters with a FULL key. `name` is the
+// contact table's advertised name (empty = nameless). The rule is pure so the host test owns it.
+struct RememberedContact {
+  bool    keyKnown = false;
+  uint8_t key[kPubKeyBytes] = {};
+  char    name[kNameMax + 1] = "";
+};
+
+// S529 P3: link ONE legacy RPT1 record to its repeater. A contact matches when its advertised name equals
+// recordName, or (nameless) when the hex of its own first 3 key bytes does. A contact whose name is 6 hex
+// characters that are NOT its own first-3-bytes hex never matches (the impersonation case). EXACTLY ONE
+// match links: outKey is filled and 1 returned; 0 or 2+ matches return 0 (the record stays untouched and is
+// tried again at the next boot).
+int rptrLegacyLink(const char* recordName, const RememberedContact* contacts, int n,
+                   uint8_t outKey[kPubKeyBytes]);
+
+// S529 P3: where ONE linked legacy record may be written, and what to remember. Pure; the device applies the
+// answer under the same NVS lock the store uses.
+//   -2 AlreadyConverted: this legacy slot's lcv bit is already set -> nothing to do, never a second record
+//   -3 AlreadyKeyed:     the matched repeater ALREADY has a keyed record -> mark converted, write no duplicate
+//   -1 Skip:             all kRememberedSlots keyed slots are taken -> write nothing, do NOT mark converted
+//   0..3:                the keyed slot to write
+int rptrLegacySlotPlan(uint8_t convertedMask, int legacySlot, bool keyAlreadyKeyed,
+                       const bool keyedOccupied[kRememberedSlots]);
 
 // A discovery answer as the wire parser hands it over (see rptr_wire.h).
 struct ScanAnswer {
@@ -570,6 +604,14 @@ enum class RegionAddCheck : uint8_t { Ok = 0, NotRead, Empty, TooLong, BadChar, 
 // refused while the list may be incomplete. Remove stays: the repeater refuses "Err - not empty" itself.
 bool regionTreeComplete(const Regions& r);
 RegionAddCheck regionAddCheck(const Regions& r, const char* typed, char* why, size_t cap);
+// S529 G2: Remove has the SAME cut gate as Add and Move. On a cut tree regionHasChildren() walks an empty
+// tree, so it cannot prove "not empty" and cannot see the home mark: the page used to offer Remove and sent
+// `region remove` for the real home region (which succeeds upstream). Pure, so the host test owns it.
+enum class RegionRemoveCheck : uint8_t { Ok = 0, NotRead, Cut, Children };
+RegionRemoveCheck regionRemoveCheck(const Regions& r, const char* name, char* why, size_t cap);
+// S529 G5: the parent picker's focus clamp: total-1 when the focus is past the end, 0 when total is 0. Used on
+// every key press, on every draw and before Enter reads it, so a re-read that shrinks the list cannot strand it.
+int  regionFocusClamp(int focus, int total);
 // Parent choices: pick 0 = "* top level", then the tree's named nodes in tree order. For a MOVE, `exclude`
 // is the moved name; its whole subtree is left out (F3's cycle guard). nullptr = add (nothing excluded).
 int  regionParentPickCount(const Regions& r, const char* exclude);

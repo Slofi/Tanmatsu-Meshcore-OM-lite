@@ -11,6 +11,7 @@
 //
 // The reply frames below were built by the SAME oracle from the layouts in rptr_wire.h; the parsers must
 // recover every field. Then a junk pass feeds arbitrary bytes straight into the parsers (also under ASan).
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -2006,9 +2007,9 @@ void testRptrRegions() {
         CHECK_STR(line, "13 regions · +5 more");
     }
 
-    // --- F4 + F6: a tree that exactly fills BufStream's 159-character payload (19 regions, 12 of them " F")
-    // is cut (F4), and because both lists parsed its ROWS survive (F6): 8 rows, 12 more, incomplete, no
-    // nesting and no home. The old code dropped every row (count 0) here.
+    // --- G4(b): a 159-byte tree that ENDS IN '\n' and whose names equal the two complete lists' names is
+    // provably complete (the missing tail held no name), so its nesting is used. The same payload with one
+    // name missing from the lists keeps v117's conservative answer: cut, rows from the lists only.
     {
         char raw[400];
         char allowed[200];
@@ -2025,18 +2026,89 @@ void testRptrRegions() {
         CHECK(om::rptr::settingsApplyRead(&full, om::rptr::kCliRegionListAllowed, allowed));
         CHECK(om::rptr::settingsApplyRead(&full, om::rptr::kCliRegionListDenied, "-none-"));
         CHECK(om::rptr::settingsApplyRead(&full, om::rptr::kCliRegionTree, raw));
-        CHECK(full.regions.treeIncomplete);
-        CHECK(full.regions.incomplete);
+        CHECK(!full.regions.treeIncomplete);   // G4(b): provably complete
+        CHECK(!full.regions.incomplete);
         CHECK(!full.regions.treeBad);
         CHECK(!full.regions.noteBad);
-        CHECK_EQ(full.regions.count, 8);     // NOT 0
+        CHECK_EQ(full.regions.treeCount, 20);
+        CHECK_EQ(full.regions.count, 8);
         CHECK_EQ(full.regions.more, 12);
-        CHECK_EQ(full.regions.treeCount, 0); // the cut tree is not used for depth/home
-        CHECK(!full.regions.homeKnown);
-        CHECK_EQ(full.regions.rows[1].depth, 0);
-        CHECK(!full.regions.rows[1].home);
+        CHECK(full.regions.homeKnown);
+        CHECK_EQ(full.regions.rows[1].depth, 1);   // the nesting is used, not dropped
+        CHECK(om::rptr::regionTreeComplete(full.regions));
         CHECK(om::rptr::settingsRowValue(full, (int)SetRow::RegionsHeading, line, sizeof(line)));
-        CHECK_STR(line, "List may be incomplete (the repeater's reply is full)");
+        CHECK_STR(line, "20 regions · +12 more");
+
+        // One name in the tree is NOT in the lists: the tail could have held something, so it stays cut.
+        char allowed_short[200];
+        snprintf(allowed_short, sizeof(allowed_short), "%s", allowed);
+        char* last = strrchr(allowed_short, ',');
+        CHECK(last != nullptr);
+        *last = '\0';   // drop ",rgn18"
+        Settings differ;
+        CHECK(om::rptr::settingsApplyRead(&differ, om::rptr::kCliRegionListAllowed, allowed_short));
+        CHECK(om::rptr::settingsApplyRead(&differ, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&differ, om::rptr::kCliRegionTree, raw));
+        CHECK(differ.regions.treeIncomplete);
+        CHECK(differ.regions.incomplete);
+        CHECK_EQ(differ.regions.treeCount, 0);   // not used for depth/home
+        CHECK_EQ(differ.regions.count, 8);
+        CHECK(!differ.regions.treeBad);
+    }
+
+    // --- G4(a): a trailing '^' is the home mark unless the lists say the '^' is part of the name. The lists
+    // are the authority only when BOTH are present and neither is cut; otherwise v117's rule stands.
+    {
+        Settings n1;   // 'x^' NOT home
+        CHECK(om::rptr::settingsApplyRead(&n1, om::rptr::kCliRegionListAllowed, "*,x^"));
+        CHECK(om::rptr::settingsApplyRead(&n1, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&n1, om::rptr::kCliRegionTree, "*\n x^ F\n"));
+        CHECK(!n1.regions.treeBad);
+        CHECK_STR(n1.regions.tree[1].name, "x^");
+        CHECK(!n1.regions.tree[1].home);
+        CHECK(!n1.regions.hasHome);
+        CHECK(om::rptr::regionTreeComplete(n1.regions));
+
+        Settings h1;   // 'x' HOME ('x^' printed; the '^' is the mark, not part of the name)
+        CHECK(om::rptr::settingsApplyRead(&h1, om::rptr::kCliRegionListAllowed, "*,x"));
+        CHECK(om::rptr::settingsApplyRead(&h1, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&h1, om::rptr::kCliRegionTree, "*\n x^ F\n"));
+        CHECK(!h1.regions.treeBad);
+        CHECK_STR(h1.regions.tree[1].name, "x");
+        CHECK(h1.regions.tree[1].home);
+        CHECK_STR(h1.regions.homeName, "x");
+
+        Settings cx;   // a region NAMED 'x^' that IS home: "x^^", the lists say x^
+        CHECK(om::rptr::settingsApplyRead(&cx, om::rptr::kCliRegionListAllowed, "*,x^"));
+        CHECK(om::rptr::settingsApplyRead(&cx, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&cx, om::rptr::kCliRegionTree, "*\n x^^ F\n"));
+        CHECK(!cx.regions.treeBad);
+        CHECK_STR(cx.regions.tree[1].name, "x^");
+        CHECK(cx.regions.tree[1].home);
+
+        Settings ca;   // '^' alone: a region named '^', not home
+        CHECK(om::rptr::settingsApplyRead(&ca, om::rptr::kCliRegionListAllowed, "*,^"));
+        CHECK(om::rptr::settingsApplyRead(&ca, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&ca, om::rptr::kCliRegionTree, "*\n ^\n"));
+        CHECK(!ca.regions.treeBad);
+        CHECK_STR(ca.regions.tree[1].name, "^");
+        CHECK(!ca.regions.tree[1].home);
+
+        Settings dd;   // '^' and home ('^^' printed)
+        CHECK(om::rptr::settingsApplyRead(&dd, om::rptr::kCliRegionListAllowed, "*,^"));
+        CHECK(om::rptr::settingsApplyRead(&dd, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&dd, om::rptr::kCliRegionTree, "*\n ^^ F\n"));
+        CHECK(!dd.regions.treeBad);
+        CHECK_STR(dd.regions.tree[1].name, "^");
+        CHECK(dd.regions.tree[1].home);
+
+        // The tree is only parsed when BOTH lists are present (regionRebuild returns before it otherwise), so
+        // v117's "a trailing '^' is always the mark" is the rule in exactly the state that reaches the parser:
+        // one list cut. Here the tree is complete but the lists are cut, so the lists are not the authority.
+        Settings oneList;
+        CHECK(om::rptr::settingsApplyRead(&oneList, om::rptr::kCliRegionListAllowed, "*,x^"));
+        CHECK(om::rptr::settingsApplyRead(&oneList, om::rptr::kCliRegionTree, "*\n x^ F\n"));
+        CHECK_EQ(oneList.regions.treeCount, 0);   // not parsed without both lists
     }
 
     // --- F3: '^' is the home marker ONLY as the name token's LAST character. "A^B F" is the region A^B;
@@ -2093,26 +2165,132 @@ void testRptrRegions() {
         CHECK_EQ((int)strlen(text), 186);
     }
 
-    // --- F2: the ONE remembered-login lookup order. The login files the record under the contact name, or
-    // the 3-byte hex prefix when the repeater had no contact yet; every reader tries name first, then hex.
+    // ================================================================= S529 v118 round G
+    // --- P3: the ONE-TIME linking of a legacy RPT1 record to a repeater contact. The rule is pure; the store
+    // and the NVS side are device-only. Seven cases, plus the impersonation one twice.
     {
-        om::rptr::Found f;
-        f.prefix[0] = 0xa1;
-        f.prefix[1] = 0xb2;
-        f.prefix[2] = 0xc3;
-        snprintf(f.name, sizeof(f.name), "Argus");
-        char names[2][om::rptr::kNameMax + 1];
-        CHECK_EQ(om::rptr::rptrRememberLookupNames(f, names), 2);
-        CHECK_STR(names[0], "Argus");
-        CHECK_STR(names[1], "a1b2c3");
-        f.name[0] = '\0';
-        CHECK_EQ(om::rptr::rptrRememberLookupNames(f, names), 1);
-        CHECK_STR(names[0], "a1b2c3");
-        f.prefix[0] = 0x00;
-        f.prefix[1] = 0x0f;
-        f.prefix[2] = 0xff;
-        CHECK_EQ(om::rptr::rptrRememberLookupNames(f, names), 1);
-        CHECK_STR(names[0], "000fff");
+        using om::rptr::RememberedContact;
+        // The RPT2 record is 84 bytes with no padding, and its two magics are the ones the NVS blobs carry.
+        CHECK_EQ((int)sizeof(om::rptr::RememberedRecord), 84);
+        CHECK_EQ((int)offsetof(om::rptr::RememberedRecord, key), 4);
+        CHECK_EQ((int)offsetof(om::rptr::RememberedRecord, name), 36);
+        CHECK_EQ((int)offsetof(om::rptr::RememberedRecord, password), 68);
+        CHECK_EQ(om::rptr::kRememberedMagicRpt1, 0x52505431u);
+        CHECK_EQ(om::rptr::kRememberedMagicRpt2, 0x52505432u);
+        CHECK_EQ(om::rptr::kRememberedSlots, 4);
+        RememberedContact c[3];
+        auto key = [](RememberedContact& r, uint8_t a, uint8_t b, uint8_t cc, const char* name) {
+            r.keyKnown = true;
+            memset(r.key, 0, sizeof(r.key));
+            r.key[0] = a;
+            r.key[1] = b;
+            r.key[2] = cc;
+            snprintf(r.name, sizeof(r.name), "%s", name);
+        };
+        uint8_t out[32];
+
+        // (1) a name match links
+        key(c[0], 0xa1, 0xb2, 0xc3, "Argus");
+        CHECK_EQ(om::rptr::rptrLegacyLink("Argus", c, 1, out), 1);
+        CHECK_EQ(out[0], 0xa1);
+        CHECK_EQ(out[2], 0xc3);
+
+        // (2) a NAMELESS contact links by the hex of its OWN first 3 key bytes
+        key(c[0], 0x01, 0x02, 0x03, "");
+        CHECK_EQ(om::rptr::rptrLegacyLink("010203", c, 1, out), 1);
+        CHECK_EQ(out[1], 0x02);
+        CHECK_EQ(om::rptr::rptrLegacyLink("010204", c, 1, out), 0);   // a different hex: no link
+
+        // (3) two contacts with the same name: ambiguous, NOT linked
+        key(c[0], 0x11, 0x22, 0x33, "Argus");
+        key(c[1], 0x44, 0x55, 0x66, "Argus");
+        memset(out, 0, sizeof(out));
+        CHECK_EQ(om::rptr::rptrLegacyLink("Argus", c, 2, out), 0);
+        CHECK(out[0] == 0 && out[10] == 0);   // untouched
+
+        // (4) a contact NAMED as another repeater's hex: no link (the impersonation case)
+        key(c[0], 0x01, 0x02, 0x03, "a1b2c3");
+        key(c[1], 0xa1, 0xb2, 0xc3, "");      // the real nameless a1b2c3 IS in the table too
+        CHECK_EQ(om::rptr::rptrLegacyLink("a1b2c3", c, 1, out), 0);   // only the impostor present
+        CHECK_EQ(om::rptr::rptrLegacyLink("a1b2c3", c, 2, out), 1);   // the real one: exactly one match
+        CHECK_EQ(out[0], 0xa1);
+
+        // (5) a contact named its OWN hex links by name
+        key(c[0], 0xde, 0xad, 0xbe, "deadbe");
+        CHECK_EQ(om::rptr::rptrLegacyLink("deadbe", c, 1, out), 1);
+        CHECK_EQ(out[2], 0xbe);
+
+        // (6) no contact at all: unlinked (kept for the next boot)
+        CHECK_EQ(om::rptr::rptrLegacyLink("Argus", nullptr, 0, out), 0);
+        CHECK_EQ(om::rptr::rptrLegacyLink("Argus", c, 0, out), 0);
+
+        // (7) a contact without a full key never matches, and an empty record name never links
+        key(c[0], 0xa1, 0xb2, 0xc3, "Argus");
+        c[0].keyKnown = false;
+        CHECK_EQ(om::rptr::rptrLegacyLink("Argus", c, 1, out), 0);
+        c[0].keyKnown = true;
+        CHECK_EQ(om::rptr::rptrLegacyLink("", c, 1, out), 0);
+    }
+
+    // --- P3: the slot decision the device applies. A converted legacy slot is never converted twice (so the
+    // second boot writes no second record), and a FULL keyed table is never overwritten.
+    {
+        const bool free4[4] = {false, false, false, false};
+        const bool full4[4] = {true, true, true, true};
+        CHECK_EQ(om::rptr::rptrLegacySlotPlan(0, 0, false, free4), 0);
+        CHECK_EQ(om::rptr::rptrLegacySlotPlan(0, 2, false, free4), 0);
+        // Two runs over the same legacy slot: exactly ONE keyed record is written.
+        uint8_t mask   = 0;
+        int     writes = 0;
+        for (int run = 0; run < 2; ++run) {
+            const int plan = om::rptr::rptrLegacySlotPlan(mask, 1, false, free4);
+            if (plan >= 0) {
+                ++writes;
+                mask |= (uint8_t)(1u << 1);
+            }
+        }
+        CHECK_EQ(writes, 1);
+        CHECK_EQ(om::rptr::rptrLegacySlotPlan(mask, 1, false, free4), -2);   // already converted
+        // All four slots full: Skip (-1), NOT converted, so the next boot tries again.
+        CHECK_EQ(om::rptr::rptrLegacySlotPlan(0, 1, false, full4), -1);
+        // The keyed record is already there: no duplicate, mark converted only.
+        CHECK_EQ(om::rptr::rptrLegacySlotPlan(0, 1, true, free4), -3);
+        CHECK_EQ(om::rptr::rptrLegacySlotPlan(0, 4, false, free4), -1);      // out of range
+    }
+
+    // --- G2: Remove is refused on a CUT tree (the v117 gate only checked haveTree/treeBad) and allowed on a
+    // complete tree with no children. The tree here has a child under "a" and b as home.
+    {
+        char why[96];
+        Settings cut = tree;
+        cut.regions.incomplete = true;   // the F6 state: rows from the lists, treeCount == 0
+        CHECK(om::rptr::regionRemoveCheck(cut.regions, "c", why, sizeof(why)) ==
+              om::rptr::RegionRemoveCheck::Cut);
+        CHECK_STR(why, "The region list is cut off: Remove is off here");
+        CHECK(om::rptr::regionRemoveCheck(tree.regions, "c", why, sizeof(why)) ==
+              om::rptr::RegionRemoveCheck::Ok);
+        CHECK(om::rptr::regionRemoveCheck(tree.regions, "a", why, sizeof(why)) ==
+              om::rptr::RegionRemoveCheck::Children);
+        CHECK(strstr(why, "Remove the regions under #a first") != nullptr);
+        Settings none;
+        CHECK(om::rptr::regionRemoveCheck(none.regions, "c", why, sizeof(why)) ==
+              om::rptr::RegionRemoveCheck::NotRead);
+    }
+
+    // --- G5: the picker focus is clamped to total-1 (and 0 when total is 0), so a re-read that shrinks the
+    // list cannot strand it past the end where Enter finds no parent.
+    {
+        CHECK_EQ(om::rptr::regionFocusClamp(19, 15), 14);
+        CHECK_EQ(om::rptr::regionFocusClamp(14, 15), 14);
+        CHECK_EQ(om::rptr::regionFocusClamp(0, 0), 0);
+        CHECK_EQ(om::rptr::regionFocusClamp(7, 0), 0);
+        CHECK_EQ(om::rptr::regionFocusClamp(-3, 5), 0);
+        // and the page's viewport rule then always has the focus inside its window
+        for (int total = 0; total <= 20; ++total) {
+            const int focus = om::rptr::regionFocusClamp(40, total);
+            CHECK(focus == (total > 0 ? total - 1 : 0));
+            CHECK(total == 0 || (focus >= 0 && focus < total));
+        }
     }
 
     // --- F5: the picker viewport keeps the focus in a window of `visible` rows with the least movement.

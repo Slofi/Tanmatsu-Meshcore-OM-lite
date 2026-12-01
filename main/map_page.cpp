@@ -452,25 +452,42 @@ namespace {
 void drawDottedSeg(Screen& s, int x0, int y0, int x1, int y1, uint16_t col, int* phase, int drawW) {
     // S528 round F (U3): `phase` is dereferenced below; refuse a null one before anything reads it.
     if (phase == nullptr) return;
-    // S528 round F (U4): clip to the map area BEFORE stepping. A bridged leg can run from beyond one screen
-    // edge to beyond the other (~131 000 px at z9), which used to cost one loop iteration per pixel; after
-    // this the step count is at most the rect's diagonal and every drawn step is inside the rect.
-    if (!traceClipToRect(&x0, &y0, &x1, &y1, kMapAreaX, kMapAreaY, drawW, kMapAreaH)) return;
-    const int n = traceDashSteps(x0, y0, x1, y1);
-    if (n <= 0) {
-        if (traceDashLit(*phase)) s.px(x0, y0, col);   // clipped: inside the rect
-        ++(*phase);
+    // S529 G6: the leg's FULL step count is what advances the phase, whether or not any of it is on screen,
+    // so a clipped leg cannot shift the 3-on/3-off pattern of the legs after it. The loop below draws steps
+    // i = 0..n_full inclusive, so ONE leg consumes n_full + 1 pattern steps:
+    //   phase_next = (phase + n_full + 1) mod kTraceDashPeriod.
+    const int n_full = traceDashSteps(x0, y0, x1, y1);
+    if (n_full <= 0) {
+        if (x0 >= kMapAreaX && x0 < kMapAreaX + drawW && y0 >= kMapAreaY &&
+            y0 < kMapAreaY + kMapAreaH && traceDashLit(*phase))
+            s.px(x0, y0, col);
+        *phase = (*phase + n_full + 1) % kTraceDashPeriod;   // the zero-length leg is one step
         return;
     }
-    const int dx = x1 - x0, dy = y1 - y0;
-    for (int i = 0; i <= n; ++i) {
-        if (traceDashLit(*phase)) {
-            const int x = x0 + (dx * i) / n;
-            const int y = y0 + (dy * i) / n;
-            s.px(x, y, col);   // clipped: inside the rect
+    // S528 round F (U4) + S529 G6: the clip is EXACT and in step space, to the map area EXPANDED by 2 px on
+    // every side. The v117 exact-rect Cohen-Sutherland clip could put an endpoint one pixel past the adjacent
+    // edge and then call a corner-grazing leg "both outside the same edge", dropping pixels the per-pixel DDA
+    // drew (finding 7); and clipping to a new pair of endpoints re-parameterised the DDA, so its raster was
+    // not the leg's. Here the loop walks the leg's OWN steps i = span.first..span.last, which the expanded
+    // rect bounds (at most the rect's major axis) and which are exactly the pixels the unclipped per-pixel DDA
+    // drew inside it. The per-pixel guard below keeps every WRITE inside the real rect.
+    const TraceStepSpan span =
+        traceDashSpanInRect(x0, y0, x1, y1, kMapAreaX - 2, kMapAreaY - 2, drawW + 4, kMapAreaH + 4);
+    const int x_hi = kMapAreaX + drawW, y_hi = kMapAreaY + kMapAreaH;   // half-open
+    if (span.last >= span.first) {
+        const long long dx = (long long)x1 - x0, dy = (long long)y1 - y0;
+        for (int i = span.first; i <= span.last; ++i) {
+            // The pattern is the leg's own: step i is lit by traceDashLit(*phase + i), i.e. the clip's offset
+            // span.first is simply where drawing starts in a sequence that still began at the leg's start.
+            if (traceDashLit(*phase + i)) {
+                const int x = (int)(x0 + dx * i / n_full);
+                const int y = (int)(y0 + dy * i / n_full);
+                // The expanded rect may hold a step just outside the map: this check is the write guard.
+                if (x >= kMapAreaX && x < x_hi && y >= kMapAreaY && y < y_hi) s.px(x, y, col);
+            }
         }
-        ++(*phase);
     }
+    *phase = (*phase + n_full + 1) % kTraceDashPeriod;   // the leg's full count: later legs do not shift
 }
 
 void drawTraceUnder(Screen& s, int drawW) {

@@ -5,6 +5,7 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <nvs.h>
+#include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -25,10 +26,21 @@ namespace {
 // FLOOR as the estimate: a login waits 8 + 2.5 s, a status request 8 s. Slower than a perfect estimate, never
 // shorter than an answer that is on its way (EST-364's lesson on the L2).
 constexpr uint32_t kEstimateMs = 8000;
-constexpr int kRemembered = 4;
-constexpr uint32_t kRememberedMagic = 0x52505431;   // "RPT1"
+// S529 P (the user's decision, 2026-11-30): the record is keyed by the repeater's FULL 32-byte public key.
+// The S528 "name, else the 3-byte hex prefix" rule is gone: one string namespace let an advert whose NAME was
+// another repeater's hex reach its stored password, and two keys sharing their first 3 bytes collided.
+//
+// NVS namespace "mcrp":
+//   rem   u8   Remember passwords (default On)
+//   k0..k3     RPT2 blob: {magic 4, key 32, name 32 (DISPLAY ONLY), password 16} = 84 B
+//   e0..e3     legacy RPT1 blob: {magic 4, name 32, password 16} = 52 B -- NEVER rewritten or erased by the
+//              conversion; they are the rollback copy for a v117 flash. Only an explicit forget (r) erases the
+//              one legacy blob that was converted into the record being forgotten; forget-all erases all.
+//   lcv   u8   bitmask of the legacy slots already converted (never convert one twice)
+//   lmap  blob 4 B: for each keyed slot, the legacy slot it was converted from (0xFF = not from a legacy one)
+constexpr int kRemembered = rptr::kRememberedSlots;
 
-struct Remembered {
+struct LegacyRecord {                 // RPT1, read-only for us
     uint32_t magic;
     char     name[rptr::kNameMax + 1];
     char     password[rptr::kPasswordMax + 1];
@@ -89,7 +101,11 @@ uint8_t  s_targetPathLen = 0xFF;
 bool     s_haveTarget = false;
 char     s_pendingPassword[rptr::kPasswordMax + 1] = "";
 
-Remembered s_mem[kRemembered];
+rptr::RememberedRecord s_mem[kRemembered];
+LegacyRecord s_legacy[kRemembered];
+bool         s_legacyValid[kRemembered] = {};
+uint8_t      s_map[kRemembered] = {0xFF, 0xFF, 0xFF, 0xFF};   // keyed slot -> legacy slot
+uint8_t      s_converted = 0;   // lcv: bit L = legacy slot L converted
 bool       s_remember = true;
 nvs_handle_t s_nvs = 0;
 bool         s_nvsOk = false;
@@ -113,59 +129,196 @@ void lockInit() {
     if (s_lock == nullptr) s_lock = xSemaphoreCreateMutex();
 }
 
-int findRemembered(const char* name) {
-    if (name == nullptr || name[0] == '\0') return -1;
+// THE lookup: an exact 32-byte key match, nothing else. A row with no full key cannot match (it cannot log in
+// either: loginStartByKey refuses a keyLen < 32 row).
+int findRememberedKey(const uint8_t key[rptr::kPubKeyBytes]) {
+    if (key == nullptr) return -1;
     for (int i = 0; i < kRemembered; ++i) {
-        if (s_mem[i].magic == kRememberedMagic && strcmp(s_mem[i].name, name) == 0) return i;
+        if (s_mem[i].magic == rptr::kRememberedMagicRpt2 &&
+            memcmp(s_mem[i].key, key, rptr::kPubKeyBytes) == 0)
+            return i;
     }
     return -1;
 }
 
+void saveMeta() {
+    if (!s_nvsOk) return;
+    uint8_t map[kRemembered];
+    memcpy(map, s_map, sizeof(map));
+    nvs_set_u8(s_nvs, "lcv", s_converted);
+    nvs_set_blob(s_nvs, "lmap", map, sizeof(map));
+    nvs_commit(s_nvs);
+}
+
 void loadRemembered() {
-    for (int i = 0; i < kRemembered; ++i) s_mem[i] = Remembered();
-    s_remember = true;
-    s_nvsOk = nvs_open("mcrp", NVS_READWRITE, &s_nvs) == ESP_OK;
+    for (int i = 0; i < kRemembered; ++i) {
+        s_mem[i]     = rptr::RememberedRecord();
+        s_legacy[i]  = LegacyRecord();
+        s_legacyValid[i] = false;
+        s_map[i]     = 0xFF;
+    }
+    s_converted = 0;
+    s_remember  = true;
+    s_nvsOk     = nvs_open("mcrp", NVS_READWRITE, &s_nvs) == ESP_OK;
     if (!s_nvsOk) return;
     uint8_t rem = 1;   // the L2's default: On
     if (nvs_get_u8(s_nvs, "rem", &rem) == ESP_OK) s_remember = (rem != 0);
+    if (nvs_get_u8(s_nvs, "lcv", &s_converted) != ESP_OK) s_converted = 0;
+    s_converted &= 0x0F;
+    {
+        uint8_t map[kRemembered];
+        size_t  len = sizeof(map);
+        if (nvs_get_blob(s_nvs, "lmap", map, &len) == ESP_OK && len == sizeof(map)) memcpy(s_map, map, sizeof(map));
+        for (int i = 0; i < kRemembered; ++i)
+            if (s_map[i] >= kRemembered) s_map[i] = 0xFF;
+    }
     for (int i = 0; i < kRemembered; ++i) {
-        char key[4] = {'e', (char)('0' + i), 0, 0};
-        Remembered r;
+        // RPT2 first: the keyed record is the live one.
+        char key[4] = {'k', (char)('0' + i), 0, 0};
+        rptr::RememberedRecord r;
         size_t len = sizeof(r);
-        if (nvs_get_blob(s_nvs, key, &r, &len) != ESP_OK || len != sizeof(r)) continue;
-        if (r.magic != kRememberedMagic || r.name[0] == '\0') continue;
-        r.name[rptr::kNameMax] = '\0';
-        r.password[rptr::kPasswordMax] = '\0';
-        s_mem[i] = r;
+        if (nvs_get_blob(s_nvs, key, &r, &len) == ESP_OK && len == sizeof(r) &&
+            r.magic == rptr::kRememberedMagicRpt2) {
+            r.name[rptr::kNameMax]         = '\0';
+            r.password[rptr::kPasswordMax] = '\0';
+            s_mem[i] = r;
+        }
+        // The legacy blob is only READ (for the conversion and for an explicit forget): never rewritten.
+        char lkey[4] = {'e', (char)('0' + i), 0, 0};
+        LegacyRecord l;
+        len = sizeof(l);
+        if (nvs_get_blob(s_nvs, lkey, &l, &len) == ESP_OK && len == sizeof(l) &&
+            l.magic == rptr::kRememberedMagicRpt1) {
+            l.name[rptr::kNameMax]         = '\0';
+            l.password[rptr::kPasswordMax] = '\0';
+            s_legacy[i]      = l;
+            s_legacyValid[i] = true;
+        }
     }
 }
 
 void saveRemembered(int i) {
     if (!s_nvsOk) return;
-    char key[4] = {'e', (char)('0' + i), 0, 0};
-    s_mem[i].magic = kRememberedMagic;
-    nvs_set_blob(s_nvs, key, &s_mem[i], sizeof(Remembered));
+    char key[4] = {'k', (char)('0' + i), 0, 0};
+    s_mem[i].magic = rptr::kRememberedMagicRpt2;
+    nvs_set_blob(s_nvs, key, &s_mem[i], sizeof(rptr::RememberedRecord));
     nvs_commit(s_nvs);
 }
 
-void rememberPassword(const char* name, const char* password) {
-    if (!s_remember || name == nullptr || name[0] == '\0' || password == nullptr || password[0] == '\0')
-        return;
-    int slot = findRemembered(name);
-    if (slot < 0) {
+// Write (or update) the record for THIS key. The name is kept for display only; the key is what finds it.
+void rememberPassword(const uint8_t key[rptr::kPubKeyBytes], const char* name, const char* password) {
+    if (!s_remember || key == nullptr || password == nullptr || password[0] == '\0') return;
+    int        slot  = findRememberedKey(key);
+    const bool fresh = slot < 0;   // no keyed record for this repeater yet
+    if (fresh) {
         slot = 0;
         for (int i = 0; i < kRemembered; ++i) {
-            if (s_mem[i].magic != kRememberedMagic) {
+            if (s_mem[i].magic != rptr::kRememberedMagicRpt2) {
                 slot = i;
                 break;
             }
         }
     }
-    s_mem[slot] = Remembered();
-    snprintf(s_mem[slot].name, sizeof(s_mem[slot].name), "%s", name);
+    // A FRESH save is not tied to a legacy blob; updating a converted record keeps its lmap entry, so a
+    // later forget still erases exactly the legacy blob that record came from.
+    if (fresh) s_map[slot] = 0xFF;
+    s_mem[slot] = rptr::RememberedRecord();
+    memcpy(s_mem[slot].key, key, rptr::kPubKeyBytes);
+    if (name != nullptr) snprintf(s_mem[slot].name, sizeof(s_mem[slot].name), "%s", name);
     snprintf(s_mem[slot].password, sizeof(s_mem[slot].password), "%s", password);
     saveRemembered(slot);
+    saveMeta();
     ESP_LOGI("rptr", "password remembered for this repeater (never printed)");
+}
+
+// S529 P3: the ONE-TIME conversion of the legacy RPT1 records. Runs at boot, AFTER the contact table has been
+// loaded: main.cpp calls mc::nodeStorageBegin() (mc_link.cpp: radio.bin, the NVS fallback and the SD archive
+// into mc::contacts()) BEFORE core.start("om-lite"), whose omStart() calls mc::begin() and then
+// rptrlink::begin(); begin() is this file's only call to convertLegacyLogins(). So every full key is known and
+// no advert can arrive yet (the radio task is created after this). A legacy record links only when EXACTLY ONE
+// type-2 contact matches (see rptrLegacyLink). Nothing is erased: a record that does not link stays in NVS
+// and is tried again at the next boot. The contact copies are a temporary PSRAM array (never static RAM: the
+// table holds up to 2000 rows); if it cannot be allocated nothing is converted this boot and the next boot
+// tries again.
+void convertLegacyLogins() {
+    int keyed = 0;
+    for (int i = 0; i < kRemembered; ++i)
+        if (s_mem[i].magic == rptr::kRememberedMagicRpt2) ++keyed;
+    size_t reps = 0;
+    {
+        mc::StoreLock l;
+        mc::ContactStore& store = mc::contacts();
+        if (store.c != nullptr)
+            for (size_t i = 0; i < store.count; ++i)
+                if (store.c[i].type == (uint8_t)mc::NodeType::Repeater) ++reps;
+    }
+    rptr::RememberedContact* cs = nullptr;
+    if (reps > 0) {
+        const size_t bytes = reps * sizeof(rptr::RememberedContact);
+        cs = (rptr::RememberedContact*)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (cs == nullptr) cs = (rptr::RememberedContact*)heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
+    }
+    int cn = 0;
+    if (cs != nullptr) {
+        mc::StoreLock l;
+        mc::ContactStore& store = mc::contacts();
+        for (size_t i = 0; i < store.count && cn < (int)reps; ++i) {
+            if (store.c[i].type != (uint8_t)mc::NodeType::Repeater) continue;   // ADV_TYPE_REPEATER only
+            cs[cn].keyKnown = true;                    // every contact row carries its full 32-byte key
+            memcpy(cs[cn].key, store.c[i].pub, rptr::kPubKeyBytes);
+            snprintf(cs[cn].name, sizeof(cs[cn].name), "%s", store.c[i].name);
+            ++cn;
+        }
+    }
+    int  linked  = 0;
+    bool changed = false;
+    for (int L = 0; L < kRemembered; ++L) {
+        if (!s_legacyValid[L]) continue;
+        if ((s_converted & (uint8_t)(1u << L)) != 0) continue;   // converted once, never again
+        uint8_t key[rptr::kPubKeyBytes];
+        if (rptr::rptrLegacyLink(s_legacy[L].name, cs, cn, key) != 1) continue;
+        bool occupied[rptr::kRememberedSlots];
+        for (int i = 0; i < kRemembered; ++i)
+            occupied[i] = (s_mem[i].magic == rptr::kRememberedMagicRpt2);
+        const int plan = rptr::rptrLegacySlotPlan(s_converted, L, findRememberedKey(key) >= 0, occupied);
+        if (plan == -2) continue;   // this slot's lcv bit is already set
+        if (plan == -3) {
+            // A keyed record for this repeater already exists (a login saved after a boot that could not
+            // convert). Do not write a duplicate; just remember that this legacy slot is accounted for. The
+            // RPT1 blob stays as the rollback copy.
+            // S529 Claude review: map that keyed record to this legacy slot (when it has no source yet), so a
+            // later `r` forget erases this old copy of the same repeater's password too, not only the new one.
+            const int existing = findRememberedKey(key);
+            if (existing >= 0 && s_map[existing] == 0xFF) s_map[existing] = (uint8_t)L;
+            s_converted |= (uint8_t)(1u << L);
+            changed = true;
+            ++linked;
+            continue;
+        }
+        if (plan < 0) continue;     // all four keyed slots are full: never overwrite a keyed record
+        const int slot = plan;
+        s_mem[slot] = rptr::RememberedRecord();
+        s_mem[slot].magic = rptr::kRememberedMagicRpt2;
+        memcpy(s_mem[slot].key, key, rptr::kPubKeyBytes);
+        snprintf(s_mem[slot].name, sizeof(s_mem[slot].name), "%s", s_legacy[L].name);
+        snprintf(s_mem[slot].password, sizeof(s_mem[slot].password), "%s", s_legacy[L].password);
+        saveRemembered(slot);
+        s_map[slot] = (uint8_t)L;
+        s_converted |= (uint8_t)(1u << L);
+        changed = true;
+        ++linked;
+        ++keyed;
+    }
+    int unlinked = 0;
+    for (int L = 0; L < kRemembered; ++L) {
+        if (!s_legacyValid[L]) continue;
+        if ((s_converted & (uint8_t)(1u << L)) != 0) continue;
+        ++unlinked;
+    }
+    if (changed) saveMeta();
+    if (cs != nullptr) heap_caps_free(cs);
+    // COUNTS ONLY: no name and no password ever reaches a log.
+    ESP_LOGI("rptr", "saved logins: %d keyed, %d legacy linked now, %d legacy unlinked", keyed, linked, unlinked);
 }
 
 // EST-470: one CLI line on the air, under the lock that already protects the target and the pending slot.
@@ -272,6 +425,12 @@ bool notePingAnswered(const uint8_t key[meshcore::kPubKeyBytes], const rptr::Sta
 void begin() {
     lockInit();
     loadRemembered();
+    // S529 P3: the legacy RPT1 records are converted here, and only here, because rptrlink::begin() runs after
+    // the contact table is loaded: main.cpp: om::mc::nodeStorageBegin(g_sd_mounted) (mc_link.cpp: radio.bin /
+    // the NVS fallback + the SD archive merged into mc::contacts()) BEFORE core.start("om-lite"); omStart()
+    // then calls om::mc::begin() and om::rptrlink::begin(). The radio task is created after both, so no advert
+    // can add a contact between the load and the conversion. Line numbers are in the S529 report.
+    convertLegacyLogins();
     ESP_LOGI("rptr", "remembered repeaters: %d, Remember passwords %s", rememberedCount(),
              s_remember ? "On" : "Off");
 }
@@ -823,7 +982,7 @@ bool handleReply(const uint8_t* plain, size_t plain_len, bool login_busy, bool s
         s_login.succeed(a, nowMs());
         const uint32_t rtt = s_login.rttMs;
         if (s_login.loggedIn() && s_pendingPassword[0] != '\0') {
-            rememberPassword(s_target, s_pendingPassword);
+            rememberPassword(s_targetKey, s_target, s_pendingPassword);
             s_pendingPassword[0] = '\0';
         }
         unlock();
@@ -1109,7 +1268,8 @@ bool onCliAnswer(const meshcore::View& pkt) {
         } else if (pw_line) {
             // Remember passwords On AND this repeater already had a remembered login: keep it in step with the
             // new password. No remembered login means nothing is written (the user never asked us to store it).
-            if (pw_ok && s_remember && findRemembered(s_target) >= 0) rememberPassword(s_target, new_pw);
+            if (pw_ok && s_remember && findRememberedKey(s_targetKey) >= 0)
+                rememberPassword(s_targetKey, s_target, new_pw);
             // The session's own login password follows the change, so a later change in this session is right.
             if (pw_ok) snprintf(s_sessionPassword, sizeof(s_sessionPassword), "%s", new_pw);
             s_pwTwoArg = false;
@@ -1126,6 +1286,29 @@ bool onCliAnswer(const meshcore::View& pkt) {
                 // S528 round F (U2): DROP it. Keeping it meant the next unrelated OK (a flood toggle, a read)
                 // would send this stale line. The only second halves are `set lon` and the automatic
                 // `region denyf`; neither carries a password, and the page shows the error look.
+                //
+                // S529 G3: the dropped line's ANSWER would have run the bookkeeping below, and the first
+                // half has ALREADY been applied by the repeater. Run the same bookkeeping here, or the glass
+                // keeps the pre-change rows and the heading never says "save now":
+                //   * `region denyf` after a move -> the second-line answer's flood branch (line 1259+):
+                //     regions.unsaved + the FOUR-line re-read (the move re-parented the region);
+                //   * `set lon` after `set lat` -> the Position row's two-line re-read, exactly as that
+                //     answer's generic branch does (row == SetRow::Position).
+                // The command that matters is the DROPPED line's, not the first half's: `next` is
+                // "region denyf ..." after a Put and "set lon ..." after a Position change.
+                if (rptr::regionCmdIsFlood(rptr::regionCmdKind(next))) {
+                    s_settings.regions.unsaved = true;
+                    ++s_settingsSerial;
+                    s_regionStep = 0;
+                    s_regionStop = rptr::kRegionReadCount;   // a move already asked for the tree
+                    s_regionRereadAll = false;
+                } else {
+                    const int idx = readLadderIndex(rptr::setRowReadCmd((int)row));
+                    if (idx >= 0) {
+                        s_readStep = idx;
+                        s_readStop = idx + (row == (uint8_t)rptr::SetRow::Position ? 2 : 1);
+                    }
+                }
                 char msg[128];   // room for the text + the line; noteAnswer then fits s_answer
                 snprintf(msg, sizeof(msg), "Second line not sent (radio busy): %s", next);
                 noteAnswer(msg, true);
@@ -1225,42 +1408,66 @@ bool setRememberEnabled(bool on) {
 int rememberedCount() {
     int n = 0;
     for (int i = 0; i < kRemembered; ++i)
-        if (s_mem[i].magic == kRememberedMagic) ++n;
+        if (s_mem[i].magic == rptr::kRememberedMagicRpt2) ++n;
     return n;
 }
 
-bool hasRemembered(const char* name) { return findRemembered(name) >= 0; }
+bool hasRememberedKey(const uint8_t key[rptr::kPubKeyBytes]) { return findRememberedKey(key) >= 0; }
 
-bool passwordFor(const char* name, char* out, size_t cap) {
+bool passwordForKey(const uint8_t key[rptr::kPubKeyBytes], char* out, size_t cap) {
     if (out == nullptr || cap == 0) return false;
     out[0] = '\0';
-    const int i = findRemembered(name);
+    const int i = findRememberedKey(key);
     if (i < 0) return false;
     snprintf(out, cap, "%s", s_mem[i].password);
     return out[0] != '\0';
 }
 
-// S526 rE: `r` on the RPTR list. Forget THIS repeater's remembered login only; the contact (and the row) stay.
-bool forgetPassword(const char* name) {
-    const int i = findRemembered(name);
+// S526 rE: `r` on the RPTR list, now by KEY. Forget this repeater's record only (the contact stays). If that
+// record came from a legacy slot, its RPT1 blob is erased too -- the ONE legacy erase the user asked for. Any
+// other legacy blob is never touched.
+bool forgetPasswordByKey(const uint8_t key[rptr::kPubKeyBytes]) {
+    const int i = findRememberedKey(key);
     if (i < 0) return false;
-    s_mem[i] = Remembered();   // the password is gone from RAM before NVS is touched
+    char shown[rptr::kNameMax + 1] = "";
+    snprintf(shown, sizeof(shown), "%s", s_mem[i].name);   // display only; never a password
+    const uint8_t from = s_map[i];
+    s_mem[i]   = rptr::RememberedRecord();   // gone from RAM before NVS is touched
+    s_map[i]   = 0xFF;
     if (s_nvsOk) {
-        char key[4] = {'e', (char)('0' + i), 0, 0};
-        nvs_erase_key(s_nvs, key);
+        char keyed[4] = {'k', (char)('0' + i), 0, 0};
+        nvs_erase_key(s_nvs, keyed);
+        if (from < kRemembered) {
+            char legacy[4] = {'e', (char)('0' + from), 0, 0};
+            nvs_erase_key(s_nvs, legacy);
+            s_converted &= (uint8_t)~(1u << from);
+            s_legacy[from]      = LegacyRecord();
+            s_legacyValid[from] = false;
+        }
         nvs_commit(s_nvs);
+        saveMeta();
     }
-    ESP_LOGI("rptr", "stored login forgotten for \"%s\"", name);
+    ESP_LOGI("rptr", "stored login forgotten for \"%s\"", shown);
     return true;
 }
 
 bool forgetAllPasswords() {
-    for (int i = 0; i < kRemembered; ++i) s_mem[i] = Remembered();
+    for (int i = 0; i < kRemembered; ++i) {
+        s_mem[i]         = rptr::RememberedRecord();
+        s_legacy[i]      = LegacyRecord();
+        s_legacyValid[i] = false;
+        s_map[i]         = 0xFF;
+    }
+    s_converted = 0;
     if (s_nvsOk) {
         for (int i = 0; i < kRemembered; ++i) {
-            char key[4] = {'e', (char)('0' + i), 0, 0};
-            nvs_erase_key(s_nvs, key);
+            char keyed[4]  = {'k', (char)('0' + i), 0, 0};
+            char legacy[4] = {'e', (char)('0' + i), 0, 0};
+            nvs_erase_key(s_nvs, keyed);
+            nvs_erase_key(s_nvs, legacy);
         }
+        nvs_erase_key(s_nvs, "lcv");
+        nvs_erase_key(s_nvs, "lmap");
         nvs_commit(s_nvs);
     }
     ESP_LOGI("rptr", "all remembered passwords forgotten");

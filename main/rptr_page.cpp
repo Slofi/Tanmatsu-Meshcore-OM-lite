@@ -325,6 +325,9 @@ void drawRegionParentPicker(Screen& s, const RptrView& v, int x, int rw, int top
     const char* exclude = v.region_parent_exclude != nullptr ? v.region_parent_exclude : "";
     const int total = om::rptr::regionParentPickCount(regs, exclude);
     if (total <= 0) return;
+    // S529 G5: clamp what is drawn to what exists. `s_parent_first` can then be computed from a focus that is
+    // inside the list even when a re-read shrank it after the key that set the focus.
+    const int focus = om::rptr::regionFocusClamp(v.region_parent_pick_focus, total);
     const int row_h  = 30;
     const int head_h = 38;   // title band; the first row starts at box_y + 30
     const int foot_h = 22;   // the hint under the last row
@@ -335,8 +338,7 @@ void drawRegionParentPicker(Screen& s, const RptrView& v, int x, int rw, int top
     int       visible  = (pane_bot - box_y - head_h - foot_h) / row_h;
     if (visible < 1) visible = 1;
     if (visible > total) visible = total;
-    const int first =
-        om::rptr::regionListFirst(s_parent_first, v.region_parent_pick_focus, total, visible);
+    const int first = om::rptr::regionListFirst(s_parent_first, focus, total, visible);
     s_parent_first = first;
     const int box_h = head_h + visible * row_h + foot_h;
     s.fillRect(box_x, box_y, box_w, box_h, kFieldBg);
@@ -349,7 +351,7 @@ void drawRegionParentPicker(Screen& s, const RptrView& v, int x, int rw, int top
     }
     for (int i = first; i < first + visible; ++i) {
         const int ry = box_y + 30 + (i - first) * row_h;
-        const bool focused = (i == v.region_parent_pick_focus);
+        const bool focused = (i == focus);
         if (focused) {
             s.fillRect(box_x + 6, ry, box_w - 12, row_h, kSelBg);
             s.frame(box_x + 6, ry, box_w - 12, row_h, 2, kAcc);

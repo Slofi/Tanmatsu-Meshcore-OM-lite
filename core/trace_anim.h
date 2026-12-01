@@ -18,6 +18,7 @@
 // Plain C++17, no LovyanGFX and no IDF: test/host/test_trace_anim.cpp drives every timing and the projection.
 #pragma once
 
+#include <algorithm>
 #include <stdint.h>
 
 #include "mc_store.h"
@@ -246,6 +247,74 @@ inline bool traceClipToRect(int* x0, int* y0, int* x1, int* y1, int rx, int ry, 
         }
     }
     return (a0 | a1) == 0;
+}
+
+// S529 G6: the clip the dotted leg actually uses: a STEP-SPACE span, so clipping can neither drop nor add a
+// pixel. The per-pixel DDA below advances one step per pixel of the major axis; x(i) and y(i) are monotone
+// (integer floor of a linear function), so the steps whose pixel lands inside the half-open rect form ONE
+// contiguous index range. Both bounds are binary searches over the SAME formula the loop uses (long long, no
+// overflow at the map's coordinates), so the range is the unclipped per-pixel DDA's pixels, nothing else.
+// The expanded rect (the map rect + 2 px on every side) bounds `last - first + 1` by the rect's major axis;
+// the caller still checks each pixel against the REAL rect, because the expansion is allowed to hold one.
+struct TraceStepSpan {
+    int first = 0;
+    int last  = -1;   // empty when first > last
+};
+inline TraceStepSpan traceDashSpanInRect(int x0, int y0, int x1, int y1, int rx, int ry, int rw, int rh) {
+    TraceStepSpan span;
+    if (rw <= 0 || rh <= 0) return span;
+    const int n = traceDashSteps(x0, y0, x1, y1);
+    if (n <= 0) {
+        if (x0 >= rx && x0 < rx + rw && y0 >= ry && y0 < ry + rh) span.first = span.last = 0;
+        return span;
+    }
+    const long long dx = (long long)x1 - x0;
+    const long long dy = (long long)y1 - y0;
+    auto at = [n](long long base, long long d, int i) {
+        return base + d * (long long)i / (long long)n;
+    };
+    auto first_ge = [&](long long base, long long d, long long want) {   // first i with coord >= want
+        int lo = 0, hi = n + 1;
+        while (lo < hi) {
+            const int m = lo + (hi - lo) / 2;
+            if (at(base, d, m) >= want) hi = m;
+            else lo = m + 1;
+        }
+        return lo;   // n + 1 = never
+    };
+    auto first_lt = [&](long long base, long long d, long long want) {   // first i with coord < want
+        int lo = 0, hi = n + 1;
+        while (lo < hi) {
+            const int m = lo + (hi - lo) / 2;
+            if (at(base, d, m) < want) hi = m;
+            else lo = m + 1;
+        }
+        return lo;
+    };
+    int lo = 0, hi = n;
+    if (dx > 0) {
+        lo = std::max(lo, first_ge(x0, dx, rx));
+        hi = std::min(hi, first_ge(x0, dx, rx + rw) - 1);
+    } else if (dx < 0) {
+        lo = std::max(lo, first_lt(x0, dx, rx + rw));
+        hi = std::min(hi, first_lt(x0, dx, rx) - 1);
+    } else if (x0 < rx || x0 >= rx + rw) {
+        return span;
+    }
+    if (dy > 0) {
+        lo = std::max(lo, first_ge(y0, dy, ry));
+        hi = std::min(hi, first_ge(y0, dy, ry + rh) - 1);
+    } else if (dy < 0) {
+        lo = std::max(lo, first_lt(y0, dy, ry + rh));
+        hi = std::min(hi, first_lt(y0, dy, ry) - 1);
+    } else if (y0 < ry || y0 >= ry + rh) {
+        return span;
+    }
+    if (lo <= hi) {
+        span.first = lo;
+        span.last  = hi;
+    }
+    return span;
 }
 
 // S528 (Filip, option a: "so some of the real path is still shown"): the legs of a SELECTED HEARD row's path.

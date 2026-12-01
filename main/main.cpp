@@ -396,9 +396,9 @@ static void leaveToLauncher() {
 void*        g_om_block  = nullptr;   // what start() asked for; stop() must return exactly this
 TaskHandle_t g_radio_task = nullptr;
 
-// S528 (v107 review edge, fixed): the ONE name a remembered repeater password is filed under: its name, or for a
-// NAMELESS repeater its 3-byte hex prefix. RPTR Enter and the Map's Manage both read it here, so Manage can no
-// longer open a nameless repeater without its remembered password.
+// S529: the name the page SHOWS for a repeater row: its advertised name, or the 3-byte hex prefix when it has
+// none. DISPLAY ONLY -- it is never a lookup key (that is the P fix: one string namespace let an advert named
+// like another repeater's hex reach that repeater's login).
 void rptrRememberName(const om::rptr::Found& f, char* out, size_t cap) {
     if (out == nullptr || cap == 0) return;
     if (f.name[0] != '\0')
@@ -407,24 +407,15 @@ void rptrRememberName(const om::rptr::Found& f, char* out, size_t cap) {
         snprintf(out, cap, "%02x%02x%02x", f.prefix[0], f.prefix[1], f.prefix[2]);
 }
 
-// S528 round F (F2): the ONE remembered-login lookup for the three readers (RPTR Enter, RPTR 'r' forget,
-// Map › Manage). The name a login filed the record under can differ from the name the row advertises NOW:
-// the repeater had no contact when the login went out (the record is the 3-byte hex prefix), an advert
-// created/renamed the contact later, or the contact was deleted and rebuilt. So both names, in the one order
-// core/rptr_model.cpp's rptrRememberLookupNames() owns, are tried. On success `stored` is the name the record is
-// ACTUALLY under (what forget must remove) and `pw`, when wanted, is its password. Never logged.
-bool rptrRememberedLogin(const om::rptr::Found& f, char* stored, size_t storedCap, char* pw, size_t pwCap) {
-    if (stored != nullptr && storedCap > 0) stored[0] = '\0';
+// S529 P: the ONE remembered-login reader for RPTR Enter, RPTR 'r' and Map › Manage. A row finds a record ONLY
+// by an exact 32-byte key match; a row without the full key finds nothing (it cannot log in either). No name
+// lookup, no hex fallback. Never logs. `pw` may be null for the "is there one?" readers.
+bool rptrRememberedLogin(const om::rptr::Found& f, char* pw, size_t pwCap) {
     if (pw != nullptr && pwCap > 0) pw[0] = '\0';
-    char names[2][om::rptr::kNameMax + 1];
-    const int n = om::rptr::rptrRememberLookupNames(f, names);
-    for (int i = 0; i < n; ++i) {
-        if (!om::rptrlink::hasRemembered(names[i])) continue;
-        if (stored != nullptr && storedCap > 0) snprintf(stored, storedCap, "%s", names[i]);
-        if (pw == nullptr || pwCap == 0) return true;
-        return om::rptrlink::passwordFor(names[i], pw, pwCap);
-    }
-    return false;
+    if (f.keyLen < om::rptr::kPubKeyBytes) return false;
+    if (!om::rptrlink::hasRememberedKey(f.key)) return false;
+    if (pw == nullptr || pwCap == 0) return true;
+    return om::rptrlink::passwordForKey(f.key, pw, pwCap);
 }
 
 // Listen for packets and put a beacon on the air every 10 s. Step 3a's whole purpose is to prove this path:
@@ -1239,7 +1230,11 @@ char          g_confirm_text[224] = "Other nodes will see the new name after the
 char          g_confirm_apply[16] = "Apply";
 char          g_confirm_alt[16]  = "";   // S525 r4: the optional third button ("Clear"); empty = none
 bool          g_confirm_danger  = false;
-char          g_confirm_rptr_name[40] = "";   // S526 rE: the RPTR row the Forget-login sheet names
+// S529 G7 + P: the Forget-login sheet, its result notice and the erase all name/use the SAME repeater. `shown`
+// is what the user sees (the advertised name, or the 3-byte hex when nameless); `key` is what finds the record.
+char          g_confirm_rptr_shown[40] = "";
+uint8_t       g_confirm_rptr_key[om::rptr::kPubKeyBytes] = {};
+bool          g_confirm_rptr_key_ok = false;
 
 // One getter per row, with the ROW's id naming the slot (core/settings_model.h's row-aware getter). It
 // reads the live table + stored scope on every draw; the ticket's words are "default"/"no scope"/"scope #x".
@@ -4695,17 +4690,18 @@ extern "C" void app_main(void) {
                                 const tm::SettingsKeyResult r =
                                     tm::settingsKey(settings_frame, sk, nullptr, 0);
                                 if (r.event == tm::SettingsEvent::ConfirmApplied) {
-                                    if (om::rptrlink::forgetPassword(g_confirm_rptr_name)) {
-                                        char notice[80];
+                                    const bool gone = g_confirm_rptr_key_ok &&
+                                                       om::rptrlink::forgetPasswordByKey(g_confirm_rptr_key);
+                                    g_confirm_rptr_key_ok = false;
+                                    char notice[80];
+                                    if (gone) {
                                         snprintf(notice, sizeof(notice), "Stored login forgotten for %s",
-                                                 g_confirm_rptr_name);
-                                        om::ui::noticeSet(notice, 3000);
+                                                 g_confirm_rptr_shown);
                                     } else {
-                                        char notice[80];
                                         snprintf(notice, sizeof(notice), "No stored login for %s",
-                                                 g_confirm_rptr_name);
-                                        om::ui::noticeSet(notice, 3000);
+                                                 g_confirm_rptr_shown);
                                     }
+                                    om::ui::noticeSet(notice, 3000);
                                 }
                             } else {
                                 resolveRptrFocus();   // the order may have changed since the last frame
@@ -4738,23 +4734,27 @@ extern "C" void app_main(void) {
                                     // S526 rE: 'r' forgets THAT row's remembered login. The contact (and
                                     // therefore the row) is deliberately NOT removed.
                                     char shown[40]  = "";
-                                    char stored[40] = "";
                                     bool row_ok     = false;
                                     bool found_ok   = false;
+                                    uint8_t key[om::rptr::kPubKeyBytes] = {};
                                     {
                                         om::rptrlink::lock();
                                         if (g_rptr_focus >= 0 && g_rptr_focus < om::rptrlink::found().count) {
                                             const om::rptr::Found& f = om::rptrlink::found().rows[g_rptr_focus];
                                             rptrRememberName(f, shown, sizeof(shown));
-                                            // F2: `stored` is the record actually found (name, else hex
-                                            // prefix); the forget below must remove THAT one.
-                                            found_ok = rptrRememberedLogin(f, stored, sizeof(stored), nullptr, 0);
-                                            row_ok   = true;
+                                            // P: the record is found by the FULL key; the erase uses that key.
+                                            found_ok = rptrRememberedLogin(f, nullptr, 0);
+                                            if (f.keyLen >= om::rptr::kPubKeyBytes)
+                                                memcpy(key, f.key, sizeof(key));
+                                            row_ok = true;
                                         }
                                         om::rptrlink::unlock();
                                     }
                                     if (row_ok && found_ok) {
-                                        snprintf(g_confirm_rptr_name, sizeof(g_confirm_rptr_name), "%s", stored);
+                                        // G7: the sheet, the notice and the erase all name the SAME string.
+                                        snprintf(g_confirm_rptr_shown, sizeof(g_confirm_rptr_shown), "%s", shown);
+                                        memcpy(g_confirm_rptr_key, key, sizeof(key));
+                                        g_confirm_rptr_key_ok = true;
                                         snprintf(g_confirm_title, sizeof(g_confirm_title), "Forget login");
                                         snprintf(g_confirm_text, sizeof(g_confirm_text),
                                                  "Forget the stored password for %s? The repeater stays in your "
@@ -4781,9 +4781,8 @@ extern "C" void app_main(void) {
                                         if (g_rptr_focus >= 0 && g_rptr_focus < om::rptrlink::found().count) {
                                             const om::rptr::Found& f = om::rptrlink::found().rows[g_rptr_focus];
                                             memcpy(key, f.prefix, sizeof(key));
-                                            // F2: the advertised name first, then the 3-byte hex prefix the
-                                            // login may have filed it under; the ONE lookup rule.
-                                            login_ok = rptrRememberedLogin(f, nullptr, 0, pw, sizeof(pw));
+                                            // S529 P: the ONE lookup rule - the full 32-byte key, nothing else.
+                                            login_ok = rptrRememberedLogin(f, pw, sizeof(pw));
                                             row_ok   = true;
                                         }
                                         om::rptrlink::unlock();
@@ -4972,16 +4971,14 @@ extern "C" void app_main(void) {
                                         }
                                         g_rptr_region_menu = false;
                                     } else {
-                                        // Remove: refused BEFORE any send when the tree shows children
-                                        // (upstream answers "Err - not empty", CommonCLI.cpp:997-1000). Without
-                                        // the tree the page cannot prove "not empty", so it refuses too.
-                                        if (!regs.haveTree || regs.treeBad) {
-                                            om::ui::noticeSet("Read the regions first: Enter on REGIONS", 3000);
-                                        } else if (om::rptr::regionHasChildren(regs, g_rptr_region_sel)) {
-                                            char msg[96];
-                                            snprintf(msg, sizeof(msg), "Remove the regions under #%s first",
-                                                     g_rptr_region_sel);
-                                            om::ui::noticeSet(msg, 3500);
+                                        // S529 G2: Remove has the SAME gate as Add/Move. A cut tree cannot
+                                        // prove "not empty" (regionHasChildren walks tree[0..0)) and cannot see
+                                        // the home mark, so nothing is sent from one. Pure core rule.
+                                        char why[96];
+                                        if (om::rptr::regionRemoveCheck(regs, g_rptr_region_sel, why,
+                                                                        sizeof(why)) !=
+                                            om::rptr::RegionRemoveCheck::Ok) {
+                                            om::ui::noticeSet(why, 3500);
                                         } else {
                                             char line[64] = "";
                                             char text[192] = "";
@@ -5019,6 +5016,10 @@ extern "C" void app_main(void) {
                                 const om::rptr::Regions& regs = g_rptr_set_copy.regions;
                                 const char* exclude = g_rptr_region_parent_move ? g_rptr_region_exclude : nullptr;
                                 const int total = om::rptr::regionParentPickCount(regs, exclude);
+                                // S529 G5: a re-read can shrink `total` while the picker is open. Clamp the
+                                // focus before EVERY key uses it (Enter included), not just the drawn window.
+                                g_rptr_region_parent_focus =
+                                    om::rptr::regionFocusClamp(g_rptr_region_parent_focus, total);
                                 if (k == tm::Key::Esc) {
                                     g_rptr_region_parent_pick = false;
                                 } else if (k == tm::Key::Up) {
@@ -5026,6 +5027,8 @@ extern "C" void app_main(void) {
                                 } else if (k == tm::Key::Down) {
                                     if (g_rptr_region_parent_focus + 1 < total) ++g_rptr_region_parent_focus;
                                 } else if (k == tm::Key::Enter) {
+                                    g_rptr_region_parent_focus =
+                                        om::rptr::regionFocusClamp(g_rptr_region_parent_focus, total);
                                     const char* parent = nullptr;
                                     bool        top    = false;
                                     if (!om::rptr::regionParentPickName(regs, exclude, g_rptr_region_parent_focus,
@@ -6271,8 +6274,8 @@ extern "C" void app_main(void) {
                                                 if (at >= 0 && at < fl.count) {
                                                     const om::rptr::Found& f = fl.rows[at];
                                                     memcpy(key6, f.prefix, sizeof(key6));
-                                                    // F2: same ONE lookup as RPTR Enter (name, then hex prefix).
-                                                    login_ok = rptrRememberedLogin(f, nullptr, 0, pw, sizeof(pw));
+                                                    // S529 P: same ONE lookup as RPTR Enter (full key).
+                                                    login_ok = rptrRememberedLogin(f, pw, sizeof(pw));
                                                 }
                                                 om::rptrlink::unlock();
                                             }

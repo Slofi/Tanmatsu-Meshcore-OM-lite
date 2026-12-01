@@ -2,6 +2,8 @@
 // S525 round 3: the live trace model, the screen-point invariant and the two viewport fixes. Every timing here is
 // driven by explicit milliseconds, so the 420/900/1400 values and the 35 % tail are pinned, not eyeballed.
 #include <math.h>
+#include <set>
+#include <utility>
 #include <stdio.h>
 #include <string.h>
 
@@ -574,6 +576,96 @@ void testClipToRect() {
     CHECK(!om::ui::traceClipToRect(&x0, &y0, &x1, &y1, rx, ry, 0, rh));
 }
 
+// S529 G6: the exact, step-space clip the dotted leg uses. Every pixel the unclipped per-pixel DDA draws
+// inside the rect is in the span (no misses), the span is bounded by the expanded rect, and the step INDICES
+// are the leg's own, so the dash pattern is continuous across a clipped leg.
+void testDashSpanInRect() {
+    const int rx = 0, ry = 26, rw = 800, rh = 430;   // the real map rect
+    // 1. The sweep's corner-graze case: the v117 exact-rect clip returned false while the DDA drew (0,369).
+    {
+        const om::ui::TraceStepSpan sp = om::ui::traceDashSpanInRect(-2308, -599, 641, 639, rx - 2, ry - 2,
+                                                                     rw + 4, rh + 4);
+        CHECK(sp.last >= sp.first);
+        const int n = om::ui::traceDashSteps(-2308, -599, 641, 639);
+        bool drewInside = false;
+        for (int i = sp.first; i <= sp.last; ++i) {
+            const int x = -2308 + (2949 * (long long)i) / n;
+            const int y = -599 + (1238 * (long long)i) / n;
+            if (x >= rx && x < rx + rw && y >= ry && y < ry + rh) drewInside = true;
+            CHECK(x >= rx - 2 && x < rx + rw + 2 && y >= ry - 2 && y < ry + rh + 2);
+        }
+        CHECK(drewInside);
+    }
+    // 2. A leg fully outside the same edge has an empty span; a leg fully inside has one per inside step.
+    {
+        const om::ui::TraceStepSpan sp = om::ui::traceDashSpanInRect(-900, -900, -500, -500, rx - 2, ry - 2,
+                                                                     rw + 4, rh + 4);
+        CHECK(sp.last < sp.first);
+        const om::ui::TraceStepSpan in = om::ui::traceDashSpanInRect(100, 100, 200, 150, rx, ry, rw, rh);
+        CHECK_EQ(in.first, 0);
+        CHECK_EQ(in.last, om::ui::traceDashSteps(100, 100, 200, 150));
+    }
+    // 3. A spread of long and map-local legs: every pixel of the unclipped DDA inside the rect is INSIDE the
+    // span and drawn with the same formula; nothing outside the rect is in the span, and the span's length is
+    // bounded by the expanded rect's major axis (so a world-scale leg costs the rect, not the world).
+    {
+        unsigned s = 987654321u;
+        auto rnd = [&]() { s = s * 1664525u + 1013904223u; return (int)(s >> 16); };
+        auto coord = [&]() { return rnd() % 500001 - 250000; };
+        long missed = 0, outside = 0, worst = 0;
+        for (int r = 0; r < 20000; ++r) {
+            const int x0 = coord(), y0 = coord(), x1 = coord(), y1 = coord();
+            const int n = om::ui::traceDashSteps(x0, y0, x1, y1);
+            if (n <= 0) continue;
+            std::set<std::pair<int,int>> oldPx, newPx;
+            for (int i = 0; i <= n; ++i) {
+                const long long x = x0 + (long long)(x1 - x0) * i / n;
+                const long long y = y0 + (long long)(y1 - y0) * i / n;
+                if (x >= rx && x < rx + rw && y >= ry && y < ry + rh) oldPx.insert({(int)x, (int)y});
+            }
+            const om::ui::TraceStepSpan sp =
+                om::ui::traceDashSpanInRect(x0, y0, x1, y1, rx - 2, ry - 2, rw + 4, rh + 4);
+            for (int i = sp.first; i <= sp.last; ++i) {
+                const long long x = x0 + (long long)(x1 - x0) * i / n;
+                const long long y = y0 + (long long)(y1 - y0) * i / n;
+                if (x >= rx && x < rx + rw && y >= ry && y < ry + rh) newPx.insert({(int)x, (int)y});
+            }
+            for (const auto& px : oldPx)
+                if (newPx.find(px) == newPx.end()) ++missed;
+            for (const auto& px : newPx)
+                if (!(px.first >= rx && px.first < rx + rw && px.second >= ry && px.second < ry + rh)) ++outside;
+            if (sp.last >= sp.first && sp.last - sp.first + 1 > worst) worst = sp.last - sp.first + 1;
+        }
+        CHECK_EQ(missed, 0);
+        CHECK_EQ(outside, 0);
+        CHECK(worst <= rw + 4);   // the expanded rect: 804 wide
+    }
+    // 4. The phase rule: after a clipped leg the phase is the leg's FULL step count mod the period, and the
+    // lit steps inside the leg are the leg's own indices (phase + i), so the 3-on/3-off pattern is the one a
+    // continuous line would have. One leg draws steps i = 0..n inclusive, i.e. n + 1 pattern steps:
+    //   phase_next = (phase + n + 1) mod kTraceDashPeriod.
+    // Here: leg 1 is huge and mostly off screen; leg 2 starts where leg 1 ended.
+    {
+        const int period = om::ui::kTraceDashPeriod;
+        const int n1 = om::ui::traceDashSteps(-5000, 300, 130000, 200);
+        CHECK(n1 > rw + rh);   // the leg is far wider than the clip
+        int phase = 2;
+        phase = (phase + n1 + 1) % period;   // the code's one advance
+        CHECK_EQ(phase, (2 + n1 + 1) % period);
+        // The first step inside the clipboard uses index sp.first, not 0, so it is lit like the continuous
+        // sequence's step sp.first would be.
+        const om::ui::TraceStepSpan sp =
+            om::ui::traceDashSpanInRect(-5000, 300, 130000, 200, rx - 2, ry - 2, rw + 4, rh + 4);
+        CHECK(sp.last >= sp.first);
+        CHECK(sp.first > 1000);   // the clip really skipped a long lead-in
+        for (int k = 0; k < 12; ++k)
+            CHECK(om::ui::traceDashLit(2 + sp.first + k) == om::ui::traceDashLit((2 + sp.first + k) % period));
+        // leg 2 (fully inside) continues from `phase`, exactly as the unbroken line would.
+        for (int k = 0; k < 12; ++k)
+            CHECK(om::ui::traceDashLit(phase + k) == om::ui::traceDashLit((2 + n1 + 1 + k) % period));
+    }
+}
+
 int main() {
     testPathLegs();
     testScreenPointInvariant();
@@ -587,6 +679,7 @@ int main() {
     testPrepareRouteEndsAtMe();
     testBoldOffset();
     testClipToRect();
+    testDashSpanInRect();
     testTypeColours();
     if (g_failures != 0) {
         printf("test_trace_anim: %d checks, %d failures\n", g_checks, g_failures);

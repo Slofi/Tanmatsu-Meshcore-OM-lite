@@ -5,9 +5,10 @@
 // radio task performs it exactly like a DM. The receive hooks are called from mc_link's radio task; the page reads
 // copies under lock()/unlock().
 //
-// NVS namespace "mcrp": `rem` (Remember passwords, default On, the L2's behaviour) and up to four {
-// name, password } blobs. The password is written only after a successful login and is NEVER logged, drawn or
-// returned to the page: passwordFor() exists for the login path alone.
+// NVS namespace "mcrp": `rem` (Remember passwords, default On, the L2's behaviour) and up to four RPT2
+// { magic, key[32], name (display only), password[16] } blobs keyed "k0".."k3". The old RPT1 blobs ("e0".."e3")
+// are kept as the rollback copy; the one-time conversion reads them. The password is written only after a
+// successful login and is NEVER logged, drawn or returned to the page: passwordForKey() is for the login path.
 #pragma once
 
 #include <stddef.h>
@@ -87,9 +88,10 @@ bool haveTarget();                 // lock() must be held
 bool rememberEnabled();
 bool setRememberEnabled(bool on);
 int  rememberedCount();
-bool hasRemembered(const char* name);
-bool passwordFor(const char* name, char* out, size_t cap);
-bool forgetPassword(const char* name);   // S526 rE: forget ONE repeater's login (contact stays)
+// S529 P: the ONE rule -- an exact 32-byte public-key match. No name and no hex fallback exists anywhere.
+bool hasRememberedKey(const uint8_t key[rptr::kPubKeyBytes]);
+bool passwordForKey(const uint8_t key[rptr::kPubKeyBytes], char* out, size_t cap);
+bool forgetPasswordByKey(const uint8_t key[rptr::kPubKeyBytes]);   // forget ONE repeater's login (contact stays)
 bool forgetAllPasswords();
 
 // ------------------------------------------------------------------- EST-470: the safe settings (part 2a)

@@ -194,21 +194,67 @@ int headerText(char* out, size_t cap, int listed, int total, bool scanning, int 
   return n > 0 && (size_t)n < cap ? n : 0;
 }
 
-// S528 round F (F2): the lookup order, in ONE place. The login (rptr_link.cpp loginStartByKey) files the
-// record under the contact's name at that moment, or under the 3-byte hex prefix when the repeater had no
-// contact row yet. Either can be the one that exists later (login before an advert, a rename, a rebuilt row
-// after a contact delete), so every reader tries BOTH, name first. The record itself is unchanged: no NVS
-// format change.
-int rptrRememberLookupNames(const Found& f, char names[2][kNameMax + 1]) {
-  if (names == nullptr) return 0;
-  int n = 0;
-  if (f.name[0] != '\0') {
-    snprintf(names[n], (size_t)kNameMax + 1, "%s", f.name);
-    ++n;
+// S529 P3: the one-time linking of a legacy ("RPT1") saved login to its repeater. The old record has only a
+// name: the contact's advertised name at login time, or the 3-byte hex prefix when the repeater had no contact
+// yet. The contact table now knows the FULL key, so the rule below is the only guess this code ever makes and
+// it must be exact: 0 or 2+ matches link NOTHING (the record stays in NVS and is tried again at the next boot).
+namespace {
+bool hex6(const char* s) {
+  if (s == nullptr) return false;
+  for (int i = 0; i < 6; ++i) {
+    const char c = s[i];
+    const bool d = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    if (!d) return false;
   }
-  snprintf(names[n], (size_t)kNameMax + 1, "%02x%02x%02x", f.prefix[0], f.prefix[1], f.prefix[2]);
-  ++n;
-  return n;
+  return s[6] == '\0';
+}
+void hex3(const uint8_t* key, char out[7]) {
+  snprintf(out, 7, "%02x%02x%02x", key[0], key[1], key[2]);
+}
+}  // namespace
+
+int rptrLegacyLink(const char* recordName, const RememberedContact* contacts, int n,
+                   uint8_t outKey[kPubKeyBytes]) {
+  if (outKey != nullptr) memset(outKey, 0, kPubKeyBytes);
+  if (recordName == nullptr || recordName[0] == '\0' || contacts == nullptr || n <= 0) return 0;
+  int  matches = 0;
+  int  found   = -1;
+  char own[7];
+  for (int i = 0; i < n; ++i) {
+    if (!contacts[i].keyKnown) continue;
+    hex3(contacts[i].key, own);
+    bool match = false;
+    if (contacts[i].name[0] != '\0') {
+      // A name that IS six hex characters is the impersonation case unless they are this contact's OWN first
+      // three key bytes: an advert naming itself another repeater's hex must never claim that repeater's login.
+      if (hex6(contacts[i].name) && strcmp(contacts[i].name, own) != 0) {
+        match = false;
+      } else {
+        match = strcmp(contacts[i].name, recordName) == 0;
+      }
+    } else {
+      match = strcmp(own, recordName) == 0;
+    }
+    if (match) {
+      ++matches;
+      found = i;
+      if (matches > 1) return 0;   // ambiguous: never linked
+    }
+  }
+  if (matches != 1 || outKey == nullptr) return matches == 1 ? 1 : 0;
+  memcpy(outKey, contacts[found].key, kPubKeyBytes);
+  return 1;
+}
+
+int rptrLegacySlotPlan(uint8_t convertedMask, int legacySlot, bool keyAlreadyKeyed,
+                       const bool keyedOccupied[kRememberedSlots]) {
+  if (legacySlot < 0 || legacySlot >= kRememberedSlots) return -1;
+  if ((convertedMask & (uint8_t)(1u << legacySlot)) != 0) return -2;   // converted once, never again
+  if (keyAlreadyKeyed) return -3;                                      // no duplicate record
+  if (keyedOccupied == nullptr) return -1;
+  for (int i = 0; i < kRememberedSlots; ++i)
+    if (!keyedOccupied[i]) return i;
+  return -1;   // all four keyed slots are full: never overwrite a keyed record
 }
 
 int FoundList::answeredCount() const {
@@ -784,6 +830,40 @@ const RegionNode* regionTreeFind(const Regions& r, const char* name) {
   return nullptr;
 }
 
+// S529 G4: the two lists parsed and neither may have skipped a name. Both cross-checks below need that,
+// because they use the lists as the authority on which names exist.
+bool regionListsReady(const Regions& r) { return r.haveAllowed && r.haveDenied && !r.incomplete; }
+
+// S529 G4(b): do the tree's named nodes and the two lists' names form the same SET? Used ONLY to release the
+// 159-character cut test: if every complete line the cut payload held names exactly the names the lists name,
+// the missing tail could not have held another name, so the tree is provably complete.
+bool regionTreeNameSetMatchesLists(const Regions& r) {
+  int treeNames = 0;
+  for (int i = 1; i < r.treeCount; ++i) {
+    if (!regionListHasName(r.allowed, r.tree[i].name, nullptr) &&
+        !regionListHasName(r.denied, r.tree[i].name, nullptr))
+      return false;
+    ++treeNames;
+  }
+  int listNames = 0;
+  RegionIter a{r.allowed};
+  while (regionIterNext(&a)) {
+    if (!a.valid) return false;
+    if (a.wildcard) continue;
+    if (regionTreeFind(r, a.name) == nullptr) return false;
+    ++listNames;
+  }
+  RegionIter d{r.denied};
+  while (regionIterNext(&d)) {
+    if (!d.valid) return false;
+    if (d.wildcard) continue;
+    if (regionTreeFind(r, d.name) == nullptr) return false;
+    ++listNames;
+  }
+  return treeNames == listNames;
+}
+
+
 // The tree writer (RegionMap.cpp:288-305 printChildRegions) prints one node per line:
 //   <depth spaces><name without '#'>[^][ F]\n
 // It cannot print a cycle (F3), so a name that `region list` reports but the tree never reaches is a
@@ -809,7 +889,12 @@ bool regionTreeParse(Regions* r) {
   // one dropped. The old "+ one maximum line" term called every tree of 95+ bytes full (a complete 112-byte one
   // included). The LISTS keep their conservative test (regionRebuild): a list SKIPS a name that does not fit
   // (RegionMap.cpp:337) and leaves no trace, so one maximum name near the end may indeed be missing.
-  r->treeIncomplete = (r->treeRaw[len - 1] != '\n') || len >= (size_t)kRegionReplyBytes - 1;
+  // S529 G4(b): the 159-byte test is only the CONSERVATIVE default. A payload that ends in '\n' and whose
+  // complete lines name exactly the two lists' names cannot have lost a node (a node needs a name the lists
+  // would name), so it is released below, after every line has been parsed.
+  const bool cutEol = r->treeRaw[len - 1] != '\n';
+  const bool cutLen = len >= (size_t)kRegionReplyBytes - 1;
+  r->treeIncomplete = cutEol || cutLen;
 
   const char* p         = r->treeRaw;
   int         prevDepth = -1;
@@ -839,8 +924,32 @@ bool regionTreeParse(Regions* r) {
     while (nameEnd < eol && *nameEnd != ' ') ++nameEnd;   // the whole token, up to the " F" or the newline
     bool home = false;
     if (nameEnd > q && nameEnd[-1] == '^') {
+      // S529 G4(a): when BOTH lists are present and neither is cut they are the authority: the '^' is the home
+      // marker UNLESS the stripped name is not in either list while the full token (with the '^') is. Then the
+      // '^' is part of a region's name. '^' alone and '^^' go through the same rule. Without both lists this
+      // is exactly v117's rule: a trailing '^' is the mark.
       home = true;
-      --nameEnd;   // the '^' is the marker, not part of the name
+      if (regionListsReady(*r)) {
+        const size_t fullLen = (size_t)(nameEnd - q);
+        char         full[kRegionNameMax + 2];
+        const bool   fullFits = fullLen <= (size_t)kRegionNameMax + 1;
+        if (fullFits) {
+          memcpy(full, q, fullLen);
+          full[fullLen] = '\0';
+        }
+        char       stripped[kRegionNameMax + 1];
+        const bool strippedFits = fullLen - 1 <= (size_t)kRegionNameMax;
+        if (strippedFits) {
+          memcpy(stripped, q, fullLen - 1);
+          stripped[fullLen - 1] = '\0';
+        }
+        const bool strippedIn = strippedFits && (regionListHasName(r->allowed, stripped, nullptr) ||
+                                                 regionListHasName(r->denied, stripped, nullptr));
+        const bool fullIn = fullFits && (regionListHasName(r->allowed, full, nullptr) ||
+                                         regionListHasName(r->denied, full, nullptr));
+        if (!strippedIn && fullIn) home = false;   // the '^' belongs to the name
+      }
+      if (home) --nameEnd;   // the '^' is the marker, not part of the name
     }
     const size_t nlen = (size_t)(nameEnd - q);
     if (nlen == 0 || nlen > (size_t)kRegionNameMax) {
@@ -922,6 +1031,13 @@ bool regionTreeParse(Regions* r) {
     ++r->treeCount;
     prevDepth = depth;
     p         = eol + 1;
+  }
+  // S529 G4(b): the ONE release of the 159-byte cut test. Only a payload that ends in '\n' (no partial line),
+  // has both lists parsed and not cut, and whose complete lines name exactly the lists' names is provably
+  // complete. Anything else keeps v117's conservative answer.
+  if (r->treeIncomplete && cutLen && !cutEol && r->treeCount > 0 && regionListsReady(*r) &&
+      regionTreeNameSetMatchesLists(*r)) {
+    r->treeIncomplete = false;
   }
   if (r->treeIncomplete) {
     // S528 round F (F6): the reply was cut (F4) but every complete line parsed. The missing tail can hold
@@ -1334,6 +1450,27 @@ bool regionHasChildren(const Regions& r, const char* name) {
   return false;
 }
 
+// S529 G2: Remove decides the same way Add and Move do. On a cut tree regionHasChildren() walks tree[0..0),
+// so it reports "no children" for a region that has them and sees no home mark: the page must refuse before
+// anything is sent. A complete tree with no children is allowed (the repeater still refuses a non-empty one).
+RegionRemoveCheck regionRemoveCheck(const Regions& r, const char* name, char* why, size_t cap) {
+  if (why != nullptr && cap > 0) why[0] = '\0';
+  if (!r.haveTree || r.treeBad) {
+    if (why != nullptr && cap > 0) snprintf(why, cap, "Read the regions first: Enter on REGIONS");
+    return RegionRemoveCheck::NotRead;
+  }
+  if (!regionTreeComplete(r)) {
+    if (why != nullptr && cap > 0) snprintf(why, cap, "The region list is cut off: Remove is off here");
+    return RegionRemoveCheck::Cut;
+  }
+  if (regionHasChildren(r, name)) {
+    if (why != nullptr && cap > 0)
+      snprintf(why, cap, "Remove the regions under #%s first", name != nullptr ? name : "");
+    return RegionRemoveCheck::Children;
+  }
+  return RegionRemoveCheck::Ok;
+}
+
 RegionAddCheck regionAddCheck(const Regions& r, const char* typed, char* why, size_t cap) {
   if (why != nullptr && cap > 0) why[0] = '\0';
   const char* name = typed != nullptr ? typed : "";
@@ -1465,6 +1602,17 @@ int regionListFirst(int first, int focus, int count, int visible) {
   if (focus < first) first = focus;
   if (focus >= first + visible) first = focus - visible + 1;
   return first;
+}
+
+// S529 G5: the picker's focus is CLAMPED, not just the window it draws in. A region read that lands while the
+// picker is open shrinks `total`; v117 left the focus past the end, so no ring was drawn, Down did nothing and
+// Enter said "No parent chosen". The caller stores this on every key press, on every draw and before Enter
+// uses the focus.
+int regionFocusClamp(int focus, int total) {
+  if (total <= 0) return 0;
+  if (focus < 0) return 0;
+  if (focus >= total) return total - 1;
+  return focus;
 }
 
 int regionSelectableCount(const Regions& r) {
