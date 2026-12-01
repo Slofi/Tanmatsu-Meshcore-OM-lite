@@ -75,7 +75,7 @@ struct RptrView {
     const char*  region_menu_name = "";
     bool         region_parent_pick = false;
     int          region_parent_pick_focus = 0;
-    bool         region_parent_move = false;      // title: "Move under…" (true) or "Add under…"
+    bool         region_parent_move = false;      // title: "Move to…" (true) or "Add under…"
     const char*  region_parent_exclude = "";
     bool         region_name_edit = false;
     const char*  region_name_text = "";

@@ -287,7 +287,7 @@ void drawRegionPicker(Screen& s, const RptrView& v, int x, int rw, int top) {
 // S528 v116: Enter on a named region opens this small sheet (the app's confirm/picker look). It never
 // sends anything by itself; each choice opens the existing confirm or a picker.
 void drawRegionMenu(Screen& s, const RptrView& v, int x, int rw, int top) {
-    static const char* const kItems[4] = {"Flood on/off", "Move under…", "Make home", "Remove"};
+    static const char* const kItems[4] = {"Flood on/off", "Move to…", "Make home", "Remove"};
     const int row_h = 30;
     const int box_x = x - 10;
     const int box_y = top + 10;
@@ -340,7 +340,7 @@ void drawRegionParentPicker(Screen& s, const RptrView& v, int x, int rw, int top
     const int box_h = head_h + visible * row_h + foot_h;
     s.fillRect(box_x, box_y, box_w, box_h, kFieldBg);
     s.frame(box_x, box_y, box_w, box_h, 2, kAcc);
-    drawText(s, Face::Title, box_x + 12, box_y + 24, v.region_parent_move ? "Move under…" : "Add under…", kInk);
+    drawText(s, Face::Title, box_x + 12, box_y + 24, v.region_parent_move ? "Move to…" : "Add under…", kInk);
     if (first > 0) {
         char mark[24];
         snprintf(mark, sizeof(mark), "\xE2\x86\x91 %d more", first);   // up arrow

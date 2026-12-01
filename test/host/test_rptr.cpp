@@ -1902,7 +1902,7 @@ void testRptrRegions() {
         CHECK_STR(why, "Private regions need keys on the repeater; not supported here");
         CHECK(om::rptr::regionAddCheck(tree.regions, "a", why, sizeof(why)) ==
               om::rptr::RegionAddCheck::Exists);
-        CHECK_STR(why, "#a already exists: use Move under…");
+        CHECK_STR(why, "#a already exists: use Move to…");
         CHECK(om::rptr::regionAddCheck(tree.regions, "#a", why, sizeof(why)) ==
               om::rptr::RegionAddCheck::Exists);   // '#' ignored, exactly like findByName
         CHECK(om::rptr::regionAddCheck(tree.regions, "A", why, sizeof(why)) ==
@@ -2026,9 +2026,9 @@ void testRptrRegions() {
     CHECK(om::rptr::confirmRegionAddText(line, sizeof(line), "si", nullptr) > 0);
     CHECK_STR(line, "Add #si at top level? New regions start with flood ON (the repeater's rule).");
     CHECK(om::rptr::confirmRegionMoveText(line, sizeof(line), "si", "a", true) > 0);
-    CHECK_STR(line, "Move #si under #a? A move turns flood ON (it already is).");
+    CHECK_STR(line, "Move #si to #a? A move turns flood ON (it already is).");
     CHECK(om::rptr::confirmRegionMoveText(line, sizeof(line), "si", "a", false) > 0);
-    CHECK_STR(line, "Move #si under #a? A move turns flood ON, so it is set back off right after (it is off now).");
+    CHECK_STR(line, "Move #si to #a? A move turns flood ON, so it is set back off right after (it is off now).");
     CHECK(om::rptr::confirmRegionRemoveText(line, sizeof(line), "si", true, true) > 0);
     CHECK(strstr(line, "Remove #si?") != nullptr);
     CHECK(strstr(line, "default scope") != nullptr);

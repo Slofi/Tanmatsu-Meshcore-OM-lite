@@ -1575,7 +1575,7 @@ RegionAddCheck regionAddCheck(const Regions& r, const char* typed, char* why, si
     return RegionAddCheck::NotRead;
   }
   if (regionNameExists(r, name)) {
-    if (why != nullptr && cap > 0) snprintf(why, cap, "#%s already exists: use Move under…", name);
+    if (why != nullptr && cap > 0) snprintf(why, cap, "#%s already exists: use Move to…", name);
     return RegionAddCheck::Exists;
   }
   if (regionTreeNameCount(r) >= kMaxRegionNames) {
@@ -1835,7 +1835,7 @@ int confirmRegionMoveText(char* out, size_t cap, const char* name, const char* p
   if (parent == nullptr || parent[0] == '\0' || strcmp(parent, "*") == 0)
     snprintf(where, sizeof(where), "to top level");
   else
-    snprintf(where, sizeof(where), "under #%s", parent);
+    snprintf(where, sizeof(where), "to #%s", parent);   // S529 Filip: "move to", not "under"
   int n;
   if (was_flood_on)
     n = snprintf(out, cap, "Move #%s %s? A move turns flood ON (it already is).", name, where);
