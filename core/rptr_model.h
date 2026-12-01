@@ -234,11 +234,21 @@ struct RememberedContact {
   char    name[kNameMax + 1] = "";
 };
 
-// S529 P3: link ONE legacy RPT1 record to its repeater. A contact matches when its advertised name equals
-// recordName, or (nameless) when the hex of its own first 3 key bytes does. A contact whose name is 6 hex
-// characters that are NOT its own first-3-bytes hex never matches (the impersonation case). EXACTLY ONE
-// match links: outKey is filled and 1 returned; 0 or 2+ matches return 0 (the record stays untouched and is
-// tried again at the next boot).
+// S529 H1 (round H): link ONE legacy RPT1 record to its repeater. v117 filed a record under the contact's
+// advertised name, or under the hex of its own first 3 key bytes when the repeater had no contact row yet.
+// A contact therefore matches when EITHER:
+//   * its advertised name equals recordName, unless that name is 6 hex characters that are NOT its own first
+//     3 key bytes (the impersonation guard), or
+//   * the hex of its OWN first 3 key bytes equals recordName, whether or not it has a name.
+// Count matching CONTACTS (one contact matching both ways counts once). EXACTLY ONE contact links: outKey is
+// filled and 1 returned; 0 or 2+ return 0 and outKey is zeroed (the record stays untouched and is tried again
+// at the next boot). If ANY contact's name equals recordName but the impersonation guard refuses it, NOTHING
+// links: the record may belong to that contact, and a hex match on a different contact would send its
+// password to the wrong repeater (sweep case 1).
+//
+// Known limit, accepted: if the original contact is gone and a DIFFERENT contact now carries its name, the
+// name-only match links to the new one. An RPT1 record holds nothing else to tell them apart, and v117's name
+// lookup already had the same exposure by name.
 int rptrLegacyLink(const char* recordName, const RememberedContact* contacts, int n,
                    uint8_t outKey[kPubKeyBytes]);
 
@@ -250,6 +260,13 @@ int rptrLegacyLink(const char* recordName, const RememberedContact* contacts, in
 //   0..3:                the keyed slot to write
 int rptrLegacySlotPlan(uint8_t convertedMask, int legacySlot, bool keyAlreadyKeyed,
                        const bool keyedOccupied[kRememberedSlots]);
+
+// S529 H3: a fresh keyed save may REUSE a slot whose previous record came from legacy slot L. The new record
+// has no legacy source (lmap becomes 0xFF), so return the lcv mask with bit L CLEARED: eL is then a normal
+// unlinked blob again and the next boot retries it, instead of keeping the dead "converted, unmapped" state.
+// fromLegacySlot >= kRememberedSlots (0xFF = no source) leaves the mask unchanged. Pure so the host test owns
+// the meta transition the device writes in one saveMeta().
+uint8_t rptrLegacyMetaOnOverwrite(uint8_t convertedMask, uint8_t fromLegacySlot);
 
 // A discovery answer as the wire parser hands it over (see rptr_wire.h).
 struct ScanAnswer {

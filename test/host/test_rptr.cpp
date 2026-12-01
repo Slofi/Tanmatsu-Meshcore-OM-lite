@@ -2111,6 +2111,51 @@ void testRptrRegions() {
         CHECK_EQ(oneList.regions.treeCount, 0);   // not parsed without both lists
     }
 
+    // --- H6: when BOTH x and x^ are listed, a single " x^" token is read from the TREE's own lines, because
+    // upstream prints one line per region. Two lines decide it; one token cannot, and then the lists' rows are
+    // shown without nesting rather than the whole section being dropped.
+    {
+        Settings n;   // x and x^, x^ not home: "x" accounts for x, so "x^" is the region x^
+        CHECK(om::rptr::settingsApplyRead(&n, om::rptr::kCliRegionListAllowed, "*,x,x^"));
+        CHECK(om::rptr::settingsApplyRead(&n, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&n, om::rptr::kCliRegionTree, "*\n x\n x^\n"));
+        CHECK(!n.regions.treeBad);
+        CHECK(!n.regions.treeIncomplete);
+        CHECK_EQ(n.regions.treeCount, 3);
+        CHECK_STR(n.regions.tree[1].name, "x");
+        CHECK(!n.regions.tree[1].home);
+        CHECK_STR(n.regions.tree[2].name, "x^");
+        CHECK(!n.regions.tree[2].home);
+        CHECK(!n.regions.hasHome);
+        CHECK(om::rptr::regionTreeComplete(n.regions));
+        CHECK_EQ(n.regions.count, 3);   // wildcard + x + x^
+
+        Settings h;   // x home, x^ not: two identical "x^" tokens; the first is x+home, the second is x^
+        CHECK(om::rptr::settingsApplyRead(&h, om::rptr::kCliRegionListAllowed, "*,x,x^"));
+        CHECK(om::rptr::settingsApplyRead(&h, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&h, om::rptr::kCliRegionTree, "*\n x^ F\n x^\n"));
+        CHECK(!h.regions.treeBad);
+        CHECK(!h.regions.treeIncomplete);
+        CHECK_EQ(h.regions.treeCount, 3);
+        CHECK_STR(h.regions.tree[1].name, "x");
+        CHECK(h.regions.tree[1].home);
+        CHECK(h.regions.tree[1].floodOn);
+        CHECK_STR(h.regions.tree[2].name, "x^");
+        CHECK(!h.regions.tree[2].home);
+        CHECK_STR(h.regions.homeName, "x");
+        CHECK(om::rptr::regionTreeComplete(h.regions));
+
+        Settings amb;   // one token cannot name both: keep the lists' rows, no nesting/home, no treeBad drop
+        CHECK(om::rptr::settingsApplyRead(&amb, om::rptr::kCliRegionListAllowed, "*,x,x^"));
+        CHECK(om::rptr::settingsApplyRead(&amb, om::rptr::kCliRegionListDenied, "-none-"));
+        CHECK(om::rptr::settingsApplyRead(&amb, om::rptr::kCliRegionTree, "*\n x^\n"));
+        CHECK(!amb.regions.treeBad);
+        CHECK(amb.regions.treeIncomplete);
+        CHECK(amb.regions.incomplete);
+        CHECK_EQ(amb.regions.treeCount, 0);
+        CHECK_EQ(amb.regions.count, 3);   // wildcard + x + x^, from the lists
+    }
+
     // --- F3: '^' is the home marker ONLY as the name token's LAST character. "A^B F" is the region A^B;
     // "si^ F" is si and home; "A^B^" is A^B and home. A repeater configured elsewhere with A^B parses.
     {
@@ -2208,12 +2253,28 @@ void testRptrRegions() {
         CHECK_EQ(om::rptr::rptrLegacyLink("Argus", c, 2, out), 0);
         CHECK(out[0] == 0 && out[10] == 0);   // untouched
 
-        // (4) a contact NAMED as another repeater's hex: no link (the impersonation case)
+        // (4) sweep case 1: L is NAMED another repeater's hex and M is the nameless owner of that hex.
+        // L's name is refused as an impersonation, and H1 makes that refusal VETO the hex match on M:
+        // no contact gets the record (it may be L's own login; filing it under M would disclose it).
         key(c[0], 0x01, 0x02, 0x03, "a1b2c3");
-        key(c[1], 0xa1, 0xb2, 0xc3, "");      // the real nameless a1b2c3 IS in the table too
-        CHECK_EQ(om::rptr::rptrLegacyLink("a1b2c3", c, 1, out), 0);   // only the impostor present
-        CHECK_EQ(om::rptr::rptrLegacyLink("a1b2c3", c, 2, out), 1);   // the real one: exactly one match
+        key(c[1], 0xa1, 0xb2, 0xc3, "");      // the nameless owner of a1b2c3 IS in the table too
+        CHECK_EQ(om::rptr::rptrLegacyLink("a1b2c3", c, 1, out), 0);   // only the refused name present
+        CHECK_EQ(om::rptr::rptrLegacyLink("a1b2c3", c, 2, out), 0);   // H1: refused-name veto wins
+        CHECK_EQ(out[0], 0);
+
+        // (4b) sweep probes A/B: the hex branch applies whether or not the contact now has a name, and it
+        // uses the contact's OWN first 3 key bytes (not whatever its name happens to look like).
+        key(c[0], 0xa1, 0xb2, 0xc3, "Argus");   // probe A: the repeater got a name after login
+        CHECK_EQ(om::rptr::rptrLegacyLink("a1b2c3", c, 1, out), 1);
         CHECK_EQ(out[0], 0xa1);
+        key(c[0], 0xa1, 0xb2, 0xc3, "cafe01");  // probe B: a name that is valid but not its own hex
+        CHECK_EQ(om::rptr::rptrLegacyLink("a1b2c3", c, 1, out), 1);
+        CHECK_EQ(om::rptr::rptrLegacyLink("cafe01", c, 1, out), 0);   // its own 6-hex name is refused
+
+        // (4c) a contact named its OWN hex matches by BOTH rules but is counted ONCE.
+        key(c[0], 0xa1, 0xb2, 0xc3, "a1b2c3");
+        CHECK_EQ(om::rptr::rptrLegacyLink("a1b2c3", c, 1, out), 1);
+        CHECK_EQ(out[1], 0xb2);
 
         // (5) a contact named its OWN hex links by name
         key(c[0], 0xde, 0xad, 0xbe, "deadbe");
@@ -2230,6 +2291,23 @@ void testRptrRegions() {
         CHECK_EQ(om::rptr::rptrLegacyLink("Argus", c, 1, out), 0);
         c[0].keyKnown = true;
         CHECK_EQ(om::rptr::rptrLegacyLink("", c, 1, out), 0);
+
+        // (8) H1 name-only collision: the old owner's row is gone, another contact now carries its name.
+        // An RPT1 record cannot tell them apart; v117 had the same exposure by name, so it links (and the
+        // code comment says so).
+        key(c[0], 0xde, 0xad, 0xbe, "Argus");
+        CHECK_EQ(om::rptr::rptrLegacyLink("Argus", c, 1, out), 1);
+        CHECK_EQ(out[0], 0xde);
+    }
+
+    // --- H3: a fresh save that reuses a converted slot must release that legacy slot's lcv bit in the same
+    // meta write. 0xFF (no legacy source) leaves the mask alone.
+    {
+        CHECK_EQ(om::rptr::rptrLegacyMetaOnOverwrite(0x0F, 2), 0x0B);
+        CHECK_EQ(om::rptr::rptrLegacyMetaOnOverwrite(0x05, 0), 0x04);
+        CHECK_EQ(om::rptr::rptrLegacyMetaOnOverwrite(0x0F, 0xFF), 0x0F);
+        CHECK_EQ(om::rptr::rptrLegacyMetaOnOverwrite(0x0F, 4), 0x0F);
+        CHECK_EQ(om::rptr::rptrLegacyMetaOnOverwrite(0xF0, 1), 0xF0);   // high bits are not invented
     }
 
     // --- P3: the slot decision the device applies. A converted legacy slot is never converted twice (so the

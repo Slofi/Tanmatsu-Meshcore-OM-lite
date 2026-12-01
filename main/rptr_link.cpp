@@ -33,9 +33,12 @@ constexpr uint32_t kEstimateMs = 8000;
 // NVS namespace "mcrp":
 //   rem   u8   Remember passwords (default On)
 //   k0..k3     RPT2 blob: {magic 4, key 32, name 32 (DISPLAY ONLY), password 16} = 84 B
-//   e0..e3     legacy RPT1 blob: {magic 4, name 32, password 16} = 52 B -- NEVER rewritten or erased by the
-//              conversion; they are the rollback copy for a v117 flash. Only an explicit forget (r) erases the
-//              one legacy blob that was converted into the record being forgotten; forget-all erases all.
+//   e0..e3     legacy RPT1 blob: {magic 4, name 32, password 16} = 52 B, written by v117 ONLY. This build has
+//              no second writer of e*: it never writes or rewrites them. Each holds the password AS IT WAS
+//              BEFORE v118, i.e. the rollback copy a v117 flash would find. A password changed or saved in
+//              v118 is NOT in it (a change leaves the OLD password here; a fresh v118 save has no blob at
+//              all). Only an explicit forget (r) erases the one legacy blob the forgotten record came from;
+//              forget-all erases all.
 //   lcv   u8   bitmask of the legacy slots already converted (never convert one twice)
 //   lmap  blob 4 B: for each keyed slot, the legacy slot it was converted from (0xFF = not from a legacy one)
 constexpr int kRemembered = rptr::kRememberedSlots;
@@ -110,6 +113,15 @@ bool       s_remember = true;
 nvs_handle_t s_nvs = 0;
 bool         s_nvsOk = false;
 
+// S529 H7: the forget mutators below run on the UI task, while rememberPassword runs on the radio task under
+// rptrlink::lock() (handleReply and onCliAnswer both take it around their calls). The two forget call sites,
+// main.cpp's ConfirmApplied handler and its ForgetRptr handler, hold no rptrlink lock, so this non-recursive
+// mutex is safe to take here and the whole table has one lock. RAII so every early return releases it.
+struct LinkLock {
+    LinkLock() { lock(); }
+    ~LinkLock() { unlock(); }
+};
+
 uint32_t nowMs() { return (uint32_t)(esp_timer_get_time() / 1000); }
 
 // S514 (Claude): upstream puts getCurrentTimeUnique() (epoch SECONDS, strictly increasing) in the first four bytes
@@ -141,12 +153,17 @@ int findRememberedKey(const uint8_t key[rptr::kPubKeyBytes]) {
     return -1;
 }
 
+// Stage lcv/lmap WITHOUT committing. forget uses this so its key erases and the matching meta update reach
+// NVS in ONE commit (S529 H5); the ordinary callers commit at once through saveMeta().
+void writeMetaNoCommit(uint8_t converted, const uint8_t map[kRemembered]) {
+    if (!s_nvsOk) return;
+    nvs_set_u8(s_nvs, "lcv", converted);
+    nvs_set_blob(s_nvs, "lmap", map, sizeof(uint8_t) * kRemembered);
+}
+
 void saveMeta() {
     if (!s_nvsOk) return;
-    uint8_t map[kRemembered];
-    memcpy(map, s_map, sizeof(map));
-    nvs_set_u8(s_nvs, "lcv", s_converted);
-    nvs_set_blob(s_nvs, "lmap", map, sizeof(map));
+    writeMetaNoCommit(s_converted, s_map);
     nvs_commit(s_nvs);
 }
 
@@ -183,7 +200,8 @@ void loadRemembered() {
             r.password[rptr::kPasswordMax] = '\0';
             s_mem[i] = r;
         }
-        // The legacy blob is only READ (for the conversion and for an explicit forget): never rewritten.
+        // The legacy blob is only READ (conversion/forget): this build has NO second writer of e*. It holds
+        // the PRE-v118 password, not a copy of the live keyed one (see the namespace comment).
         char lkey[4] = {'e', (char)('0' + i), 0, 0};
         LegacyRecord l;
         len = sizeof(l);
@@ -221,13 +239,22 @@ void rememberPassword(const uint8_t key[rptr::kPubKeyBytes], const char* name, c
     }
     // A FRESH save is not tied to a legacy blob; updating a converted record keeps its lmap entry, so a
     // later forget still erases exactly the legacy blob that record came from.
-    if (fresh) s_map[slot] = 0xFF;
+    // S529 H3: if this fresh save REUSES a slot whose previous record came from legacy slot L, release L in
+    // lcv as well. eL is then a normal unlinked blob and the next boot retries it, instead of keeping the dead
+    // "valid blob, marked converted, unmapped" state. 0xFF (no source) leaves the mask unchanged.
+    // S529 H5: that meta (lmap cleared / lcv released) is committed BEFORE the new k record. A power cut
+    // between them leaves the old k with no stale mapping, never the new k pointing at the old blob.
+    const uint8_t released = fresh ? s_map[slot] : 0xFF;
+    if (fresh) {
+        s_converted = rptr::rptrLegacyMetaOnOverwrite(s_converted, released);
+        s_map[slot] = 0xFF;
+    }
     s_mem[slot] = rptr::RememberedRecord();
     memcpy(s_mem[slot].key, key, rptr::kPubKeyBytes);
     if (name != nullptr) snprintf(s_mem[slot].name, sizeof(s_mem[slot].name), "%s", name);
     snprintf(s_mem[slot].password, sizeof(s_mem[slot].password), "%s", password);
+    if (fresh) saveMeta();
     saveRemembered(slot);
-    saveMeta();
     ESP_LOGI("rptr", "password remembered for this repeater (never printed)");
 }
 
@@ -274,8 +301,14 @@ void convertLegacyLogins() {
     bool changed = false;
     for (int L = 0; L < kRemembered; ++L) {
         if (!s_legacyValid[L]) continue;
+        // Already-linked slots are NEVER re-checked: this build has no un-link operation, and the two records
+        // the device already linked stay linked. Every slot WITHOUT its lcv bit is retried here at every boot
+        // under the current rptrLegacyLink rule; that is how an unlinked record gets its next chance.
         if ((s_converted & (uint8_t)(1u << L)) != 0) continue;   // converted once, never again
         uint8_t key[rptr::kPubKeyBytes];
+        // A name-only match can still be a DIFFERENT contact that later took the old owner's name. An RPT1
+        // record carries nothing else to tell them apart, and v117's name lookup had the same exposure by name,
+        // so the conversion accepts it (the hex rule and the refusal veto close the cases it CAN decide).
         if (rptr::rptrLegacyLink(s_legacy[L].name, cs, cn, key) != 1) continue;
         bool occupied[rptr::kRememberedSlots];
         for (int i = 0; i < kRemembered; ++i)
@@ -1426,32 +1459,101 @@ bool passwordForKey(const uint8_t key[rptr::kPubKeyBytes], char* out, size_t cap
 // S526 rE: `r` on the RPTR list, now by KEY. Forget this repeater's record only (the contact stays). If that
 // record came from a legacy slot, its RPT1 blob is erased too -- the ONE legacy erase the user asked for. Any
 // other legacy blob is never touched.
+//
+// S529 H7: the UI task and the radio task both mutate this table, so the whole function runs under the same
+// lock rememberPassword uses. H5: the k/e erases and the matching lcv/lmap update go to NVS in ONE commit.
+// A failed k erase or a failed final commit returns false (the sheet must not claim success); an already
+// absent e key (ESP_ERR_NVS_NOT_FOUND) is fine, because a converted record may have lost it to an earlier
+// state. The RAM copy is changed only after the commit succeeded.
 bool forgetPasswordByKey(const uint8_t key[rptr::kPubKeyBytes]) {
+    LinkLock guard;
     const int i = findRememberedKey(key);
     if (i < 0) return false;
     char shown[rptr::kNameMax + 1] = "";
     snprintf(shown, sizeof(shown), "%s", s_mem[i].name);   // display only; never a password
     const uint8_t from = s_map[i];
-    s_mem[i]   = rptr::RememberedRecord();   // gone from RAM before NVS is touched
-    s_map[i]   = 0xFF;
+    uint8_t newConverted = s_converted;
+    if (from < kRemembered) newConverted = rptr::rptrLegacyMetaOnOverwrite(newConverted, from);
+    uint8_t newMap[kRemembered];
+    memcpy(newMap, s_map, sizeof(newMap));
+    newMap[i] = 0xFF;
+    bool ok = false;
     if (s_nvsOk) {
         char keyed[4] = {'k', (char)('0' + i), 0, 0};
-        nvs_erase_key(s_nvs, keyed);
-        if (from < kRemembered) {
-            char legacy[4] = {'e', (char)('0' + from), 0, 0};
-            nvs_erase_key(s_nvs, legacy);
-            s_converted &= (uint8_t)~(1u << from);
-            s_legacy[from]      = LegacyRecord();
-            s_legacyValid[from] = false;
+        esp_err_t err = nvs_erase_key(s_nvs, keyed);
+        if (err != ESP_OK) {
+            ESP_LOGE("rptr", "stored login not forgotten: k erase failed (%d)", (int)err);
+        } else {
+            ok = true;
+            if (from < kRemembered) {
+                char legacy[4] = {'e', (char)('0' + from), 0, 0};
+                err = nvs_erase_key(s_nvs, legacy);
+                // The blob may already be gone; only a real erase error is a failure.
+                if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+                    ok = false;
+                    ESP_LOGE("rptr", "stored login not forgotten: e erase failed (%d)", (int)err);
+                }
+            }
+            if (ok) {
+                writeMetaNoCommit(newConverted, newMap);
+                err = nvs_commit(s_nvs);
+                if (err != ESP_OK) {
+                    ok = false;
+                    ESP_LOGE("rptr", "stored login not forgotten: commit failed (%d)", (int)err);
+                }
+            }
         }
-        nvs_commit(s_nvs);
-        saveMeta();
+    }
+    if (!ok) return false;
+    s_mem[i] = rptr::RememberedRecord();
+    s_map[i] = 0xFF;
+    s_converted = newConverted;
+    if (from < kRemembered) {
+        s_legacy[from]      = LegacyRecord();
+        s_legacyValid[from] = false;
     }
     ESP_LOGI("rptr", "stored login forgotten for \"%s\"", shown);
     return true;
 }
 
+// S529 H7: same lock, same one-commit shape. Every k record must erase and the final commit must succeed;
+// an absent e/lcv/lmap key is not a failure. The RAM table is cleared only on success.
 bool forgetAllPasswords() {
+    LinkLock guard;
+    bool ok = false;
+    if (s_nvsOk) {
+        ok = true;
+        for (int i = 0; i < kRemembered; ++i) {
+            char keyed[4]  = {'k', (char)('0' + i), 0, 0};
+            char legacy[4] = {'e', (char)('0' + i), 0, 0};
+            esp_err_t err = nvs_erase_key(s_nvs, keyed);
+            if (err != ESP_OK) {
+                ok = false;
+                ESP_LOGE("rptr", "not all passwords forgotten: k%d erase failed (%d)", i, (int)err);
+                break;
+            }
+            err = nvs_erase_key(s_nvs, legacy);
+            if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+                ok = false;
+                ESP_LOGE("rptr", "not all passwords forgotten: e%d erase failed (%d)", i, (int)err);
+                break;
+            }
+        }
+        if (ok) {
+            esp_err_t err = nvs_erase_key(s_nvs, "lcv");
+            if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) ok = false;
+            err = nvs_erase_key(s_nvs, "lmap");
+            if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) ok = false;
+        }
+        if (ok) {
+            const esp_err_t err = nvs_commit(s_nvs);
+            if (err != ESP_OK) {
+                ok = false;
+                ESP_LOGE("rptr", "not all passwords forgotten: commit failed (%d)", (int)err);
+            }
+        }
+    }
+    if (!ok) return false;
     for (int i = 0; i < kRemembered; ++i) {
         s_mem[i]         = rptr::RememberedRecord();
         s_legacy[i]      = LegacyRecord();
@@ -1459,17 +1561,6 @@ bool forgetAllPasswords() {
         s_map[i]         = 0xFF;
     }
     s_converted = 0;
-    if (s_nvsOk) {
-        for (int i = 0; i < kRemembered; ++i) {
-            char keyed[4]  = {'k', (char)('0' + i), 0, 0};
-            char legacy[4] = {'e', (char)('0' + i), 0, 0};
-            nvs_erase_key(s_nvs, keyed);
-            nvs_erase_key(s_nvs, legacy);
-        }
-        nvs_erase_key(s_nvs, "lcv");
-        nvs_erase_key(s_nvs, "lmap");
-        nvs_commit(s_nvs);
-    }
     ESP_LOGI("rptr", "all remembered passwords forgotten");
     return true;
 }

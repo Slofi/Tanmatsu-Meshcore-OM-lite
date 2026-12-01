@@ -219,31 +219,46 @@ int rptrLegacyLink(const char* recordName, const RememberedContact* contacts, in
   if (recordName == nullptr || recordName[0] == '\0' || contacts == nullptr || n <= 0) return 0;
   int  matches = 0;
   int  found   = -1;
+  bool refusedName = false;
   char own[7];
   for (int i = 0; i < n; ++i) {
     if (!contacts[i].keyKnown) continue;
     hex3(contacts[i].key, own);
-    bool match = false;
+    bool match      = false;
+    bool nameMatch  = false;
+    bool impersonator = false;
     if (contacts[i].name[0] != '\0') {
       // A name that IS six hex characters is the impersonation case unless they are this contact's OWN first
       // three key bytes: an advert naming itself another repeater's hex must never claim that repeater's login.
       if (hex6(contacts[i].name) && strcmp(contacts[i].name, own) != 0) {
-        match = false;
+        impersonator = (strcmp(contacts[i].name, recordName) == 0);
       } else {
-        match = strcmp(contacts[i].name, recordName) == 0;
+        nameMatch = strcmp(contacts[i].name, recordName) == 0;
       }
-    } else {
-      match = strcmp(own, recordName) == 0;
     }
+    // v117 also filed under hex3(own key) when the repeater had no contact row at login time. That hex is this
+    // contact's OWN prefix, whether or not the contact now has a name (sweep probe A/B).
+    const bool hexMatch = strcmp(own, recordName) == 0;
+    match = nameMatch || hexMatch;   // one CONTACT, counted once even when both rules agree
+    if (impersonator) refusedName = true;
     if (match) {
       ++matches;
       found = i;
       if (matches > 1) return 0;   // ambiguous: never linked
     }
   }
+  // The impersonation guard refused a contact whose name is exactly this record's name. The record may be
+  // that contact's own login, so a hex match on a DIFFERENT contact is not enough: link nothing rather than
+  // send one repeater's password to another (sweep case 1: L named a1b2c3, M's own prefix a1b2c3).
+  if (refusedName) return 0;
   if (matches != 1 || outKey == nullptr) return matches == 1 ? 1 : 0;
   memcpy(outKey, contacts[found].key, kPubKeyBytes);
   return 1;
+}
+
+uint8_t rptrLegacyMetaOnOverwrite(uint8_t convertedMask, uint8_t fromLegacySlot) {
+  if (fromLegacySlot >= (uint8_t)kRememberedSlots) return convertedMask;
+  return (uint8_t)(convertedMask & (uint8_t)~(1u << fromLegacySlot));
 }
 
 int rptrLegacySlotPlan(uint8_t convertedMask, int legacySlot, bool keyAlreadyKeyed,
@@ -821,6 +836,26 @@ bool regionListHasName(const char* list, const char* want, bool* wildcard) {
   return false;
 }
 
+// S529 H6: count the tree's RAW node tokens exactly equal to `tok` (the text after the leading spaces and
+// before " F" or the newline). When `before` is non-null, only lines that START before it are counted, which
+// gives the occurrence index of the current token. Upstream prints one line per region, so these counts are
+// the evidence used to read an ambiguous trailing '^'.
+int countTreeTokens(const char* raw, const char* tok, size_t tokLen, const char* before) {
+  int n = 0;
+  for (const char* p = raw; p != nullptr && *p != '\0';) {
+    if (before != nullptr && p >= before) break;
+    const char* eol = strchr(p, '\n');
+    if (eol == nullptr) break;   // a cut partial line is not a complete node
+    const char* q = p;
+    while (q < eol && *q == ' ') ++q;
+    const char* e = q;
+    while (e < eol && *e != ' ') ++e;
+    if ((size_t)(e - q) == tokLen && strncmp(q, tok, tokLen) == 0) ++n;
+    p = eol + 1;
+  }
+  return n;
+}
+
 const RegionNode* regionTreeFind(const Regions& r, const char* name) {
   if (name == nullptr || name[0] == '\0') return nullptr;
   const char* n = name[0] == '#' ? name + 1 : name;
@@ -899,6 +934,7 @@ bool regionTreeParse(Regions* r) {
   const char* p         = r->treeRaw;
   int         prevDepth = -1;
   int         homes     = 0;
+  bool        ambiguous = false;
   while (*p != '\0') {
     const char* eol = strchr(p, '\n');
     if (eol == nullptr) {   // the BufStream cut the last line
@@ -947,7 +983,28 @@ bool regionTreeParse(Regions* r) {
                                                  regionListHasName(r->denied, stripped, nullptr));
         const bool fullIn = fullFits && (regionListHasName(r->allowed, full, nullptr) ||
                                          regionListHasName(r->denied, full, nullptr));
-        if (!strippedIn && fullIn) home = false;   // the '^' belongs to the name
+        if (!strippedIn && fullIn) {
+          home = false;   // the '^' belongs to the name
+        } else if (strippedIn && fullIn) {
+          // S529 H6: BOTH readings name something the lists know. Upstream prints ONE LINE PER REGION, so
+          // the rest of the tree decides. A plain `stripped` token anywhere already accounts for that name:
+          // this token is then the full name with no home mark (probe: x^ not home, tree "x" + "x^"). With
+          // no plain token, every token that could be x is another `full` token; the first in the writer's
+          // order is x with the home mark, the later one is x^ (probe: x home, tree "x^ F" + "x^").
+          // Two identical printed tokens carry no other signal, so the order is the only rule available.
+          const int plain = countTreeTokens(r->treeRaw, stripped, fullLen - 1, nullptr);
+          const int caret = countTreeTokens(r->treeRaw, full, fullLen, nullptr);
+          if (plain > 0) {
+            home = false;
+          } else if (caret >= 2) {
+            const int prior = countTreeTokens(r->treeRaw, full, fullLen, p);
+            home = (prior == 0);
+          } else {
+            // One token cannot name two listed regions. Do not drop the whole section: the cut-tree path
+            // below shows the two lists' rows with no nesting/home instead.
+            ambiguous = true;
+          }
+        }
       }
       if (home) --nameEnd;   // the '^' is the marker, not part of the name
     }
@@ -1032,10 +1089,14 @@ bool regionTreeParse(Regions* r) {
     prevDepth = depth;
     p         = eol + 1;
   }
+  // S529 H6 fallback: one printed token could be either of two listed names (x or x^) and the tree has no
+  // second line to decide it. Do NOT drop the section: mark it like a cut tree, which keeps the two lists'
+  // rows with no nesting/home (regionRebuild's incomplete path).
+  if (ambiguous) r->treeIncomplete = true;
   // S529 G4(b): the ONE release of the 159-byte cut test. Only a payload that ends in '\n' (no partial line),
   // has both lists parsed and not cut, and whose complete lines name exactly the lists' names is provably
   // complete. Anything else keeps v117's conservative answer.
-  if (r->treeIncomplete && cutLen && !cutEol && r->treeCount > 0 && regionListsReady(*r) &&
+  if (!ambiguous && r->treeIncomplete && cutLen && !cutEol && r->treeCount > 0 && regionListsReady(*r) &&
       regionTreeNameSetMatchesLists(*r)) {
     r->treeIncomplete = false;
   }

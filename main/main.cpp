@@ -5610,8 +5610,11 @@ extern "C" void app_main(void) {
                                     }
                                     closeNodesPage();
                                 } else if (g_confirm_target == ConfirmTarget::ForgetRptr) {
-                                    om::rptrlink::forgetAllPasswords();
-                                    om::ui::noticeSet("Remembered passwords forgotten", 3000);
+                                    // S529 H7: only say it happened when NVS actually committed.
+                                    if (om::rptrlink::forgetAllPasswords())
+                                        om::ui::noticeSet("Remembered passwords forgotten", 3000);
+                                    else
+                                        om::ui::noticeSet("Passwords not forgotten: storage error", 3000);
                                 } else if (g_confirm_target == ConfirmTarget::ClearContacts) {
                                     const size_t removed = om::mc::contactsClear();
                                     if (removed > 0)
