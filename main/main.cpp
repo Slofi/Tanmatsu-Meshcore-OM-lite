@@ -4855,7 +4855,12 @@ extern "C" void app_main(void) {
                         emojiInsertAtTarget();
                     }
                 } else if (page_now == tm::Page::Chat && chat_open) {
-                    if (chat_info_open) {
+                    if (tm::is_symbol(k)) {
+                        // S530 (Filip): a PAGE key always leaves this branch unhandled, so the core route below
+                        // gets it whatever is up inside the chat (the selection box while scrolling, the
+                        // message menu, Info). Before, those three claimed every key and the Chat key only
+                        // worked from the text line. The own key's onTop closes the box, menu and Info too.
+                    } else if (chat_info_open) {
                         handled = true;
                         dirty   = true;
                         if (k == tm::Key::Esc) chat_info_open = false;   // back to the selection box
