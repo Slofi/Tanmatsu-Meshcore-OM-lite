@@ -45,6 +45,7 @@ inline bool contactRemoveAt(ContactStore& s, size_t index) {
     for (size_t i = index; i + 1 < s.count; ++i) s.c[i] = s.c[i + 1];
     s.c[s.count - 1] = Contact{};
     --s.count;
+    s.serial++;   // S530 P5: removing a row removes its DM unread
     return true;
 }
 
@@ -53,6 +54,7 @@ inline bool contactRemoveAt(ContactStore& s, size_t index) {
 inline void contactsClearAll(ContactStore& s) {
     for (size_t i = 0; i < s.count; ++i) s.c[i] = Contact{};
     s.count = 0;
+    s.serial++;   // S530 P5
 }
 
 // The list sub-page's type word. The same words the advert log uses (mc_link.cpp's advertTypeName), so the

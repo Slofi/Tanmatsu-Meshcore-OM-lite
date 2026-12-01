@@ -290,6 +290,17 @@ void noteDmRead(const uint8_t pub[32]);
 // started to drift. Takes the store lock itself.
 void noteChannelRead(uint8_t ch);
 
+// S530 P8: the pending seen points are written ONLY on leave/goodbye or at most every 30 s while one
+// moved. `force` is the leave/goodbye path; `now_ms` is a monotonic millisecond clock.
+void flushSeenPoints(bool force);
+
+// The goodbye path's "no new write" flag (S525). A queued contact-table write started before this is
+// dropped by the persist task; nothing starts a new one after it.
+void stopNewWrites();
+
+// The CH32 refused the cut: hand writes back (only the hold path can be here with the flag set).
+void resumeNewWrites();
+
 // A recursive mutex: a page fills its view and draws it on the same task, and the fill and the draw must see
 // the same store. Held for a few milliseconds of drawing, never across a panel blit.
 class StoreLock {

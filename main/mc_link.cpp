@@ -47,6 +47,7 @@
 #include "chat_mentions.h" // S516/EST-481: does this text mention US? (the pop-up says so)
 #include "time_source.h"
 #include "clock.h"
+#include "seen_persist.h"   // S530 P8: the 30 s / leave coalescing rule for seen points
 
 namespace om {
 namespace mc {
@@ -203,6 +204,26 @@ HeardToRadio  g_heard_to_radio = kHeardToRadioDefault;
 bool          g_save_heard_to_sd = true;
 uint8_t*      g_node_file_buf = nullptr;  // the /int and SD files' encode/decode buffer (PSRAM)
 
+// S530 P7: the radio file's write runs on its own task. The main task encodes into g_node_file_buf and
+// hands a COPY to this buffer; it never calls flash itself. One job at a time, no queue of stale tables.
+constexpr size_t kRadioFileMaxBytes =
+    kNodeFileHeaderBytes + kMaxRadio * kContactBlobRecordBytes + kNodeFileCrcBytes;
+struct RadioWriteJob {
+    bool     pending = false;
+    bool     structural = false;
+    bool     ack = false;
+    size_t   bytes = 0;
+    size_t   rows = 0;
+    uint32_t sig = 0;
+};
+SemaphoreHandle_t g_persist_lock = nullptr;   // protects g_radio_job / g_persist_busy
+SemaphoreHandle_t g_persist_wake = nullptr;   // binary: one wake per posted job
+TaskHandle_t      g_persist_task = nullptr;
+RadioWriteJob     g_radio_job;
+uint8_t*          g_persist_buf = nullptr;
+volatile bool     g_persist_busy = false;
+volatile bool     g_no_new_writes = false;   // S525 rule, set on the hold goodbye path
+
 void initNodeTable() {
     // S516 (EST-472 item 10): this is called from begin(), nodeStorageBegin() and restoreContacts(), and the
     // device log showed "node table: 2000 rows" three times. The ALLOCATIONS were already idempotent; the LOG
@@ -220,6 +241,11 @@ void initNodeTable() {
     if (g_node_file_buf == nullptr) {
         g_node_file_buf = static_cast<uint8_t*>(nodeTableAlloc(kNodeFileMaxBytes));
         if (g_node_file_buf == nullptr) ESP_LOGE(TAG, "node storage: file buffer allocation FAILED");
+    }
+    if (g_persist_buf == nullptr) {
+        g_persist_buf = static_cast<uint8_t*>(nodeTableAlloc(kRadioFileMaxBytes));
+        if (g_persist_buf == nullptr)
+            ESP_LOGE(TAG, "node storage: persist buffer allocation FAILED (radio writes stay on the main task)");
     }
     if (s_reported) return;
     s_reported = true;
@@ -256,6 +282,18 @@ void markContactsAck(bool leaving_page) {
 // the id that the Meta record refers to. Only touched under the store lock.
 uint32_t g_next_log_id[kMaxChannels]   = {0};
 uint32_t g_seen_written[kMaxChannels] = {0};   // 0 = no Meta record appended by us during this boot
+
+// S530 P8: the seen points that MOVED and are not on the card yet. One channel pending each, plus a
+// small DM list (the open thread plus a few recently left ones). Written by flushSeenPoints() only.
+uint32_t g_seen_pending[kMaxChannels] = {0};
+struct DmSeenPending {
+    bool     used = false;
+    uint8_t  pub[32] = {0};
+    uint32_t newest = 0;
+};
+constexpr int kDmSeenPending = 8;
+DmSeenPending g_dm_seen_pending[kDmSeenPending];
+uint32_t      g_seen_last_write_ms = 0;
 
 // The node's identity: its own keypair, not a copy of the L2's (Filip, S500: "its own node on the mesh").
 // MeshCore stores the 32-byte SEED and derives both keys from it, so that is what lives in NVS.
@@ -550,6 +588,11 @@ meshcore::ChannelSet setWithout(const meshcore::ChannelSet& in, int drop) {
 
 }  // namespace
 
+// S530 P7: the S525 goodbye rule's one setter. The hold path calls it BEFORE powering_off; the persist
+// task checks it before starting a queued write and drops that write instead.
+void stopNewWrites() { g_no_new_writes = true; }
+void resumeNewWrites() { g_no_new_writes = false; }
+
 // S515/EST-461: the NVS budget in ENTRIES (the nvs partition is only 16 KB, and blob v3 adds 10 bytes to every
 // contact row). Logged at boot before and after the contact blob is read, and after every blob write, so a
 // namespace that is filling up shows in the log instead of as a mysterious first-boot failure.
@@ -669,6 +712,99 @@ bool writeFileAtomic(const char* path, const char* tmp, const uint8_t* data, siz
         return false;
     }
     return true;
+}
+
+// S530 P7: hand the encoded radio file to the persist task. Called with the store lock held (the bytes
+// are a snapshot of the table); the main task only memcpy's and wakes the task. False means "busy or no
+// task/buffer": the caller keeps its dirty flags and tries again, never falls back to a main-task write
+// unless the persist task could not be created at all (see contactsPersistTick).
+bool persistPostRadio(const uint8_t* data, size_t bytes, uint32_t sig, size_t rows, bool structural, bool ack) {
+    if (data == nullptr || g_persist_buf == nullptr || g_persist_task == nullptr || g_persist_lock == nullptr)
+        return false;
+    if (bytes == 0 || bytes > kRadioFileMaxBytes) return false;
+    xSemaphoreTake(g_persist_lock, portMAX_DELAY);
+    if (g_persist_busy || g_radio_job.pending) {
+        xSemaphoreGive(g_persist_lock);
+        return false;
+    }
+    memcpy(g_persist_buf, data, bytes);
+    g_radio_job.pending    = true;
+    g_radio_job.bytes      = bytes;
+    g_radio_job.rows       = rows;
+    g_radio_job.sig        = sig;
+    g_radio_job.structural = structural;
+    g_radio_job.ack        = ack;
+    xSemaphoreGive(g_persist_lock);
+    xSemaphoreGive(g_persist_wake);
+    return true;
+}
+
+// The persist task. It is the ONLY caller of writeFileAtomic for radio.bin at run time; the main task
+// never waits on flash. A failure restores the dirty flags it carried, so the next pass retries.
+void persistTask(void*) {
+    for (;;) {
+        xSemaphoreTake(g_persist_wake, portMAX_DELAY);
+        RadioWriteJob job;
+        xSemaphoreTake(g_persist_lock, portMAX_DELAY);
+        job              = g_radio_job;
+        g_radio_job.pending = false;
+        g_persist_busy   = true;
+        xSemaphoreGive(g_persist_lock);
+
+        if (!job.pending) {
+            g_persist_busy = false;
+            continue;
+        }
+        if (g_no_new_writes) {
+            // S525: a queued write must not START after the goodbye. The flags were cleared at handoff;
+            // the files are cut-safe and this write is deliberately dropped.
+            g_persist_busy = false;
+            ESP_LOGW(TAG, "radio: queued write dropped after the goodbye started");
+            continue;
+        }
+
+        const int64_t t0 = esp_timer_get_time();
+        const bool    ok = writeFileAtomic(kRadioFilePath, kRadioTempPath, g_persist_buf, job.bytes);
+        const unsigned ms = (unsigned)((esp_timer_get_time() - t0) / 1000);
+        const uint32_t now = monotonicMs();
+        {
+            StoreLock l;
+            g_contacts_last_attempt_ms = now;
+            if (ok) {
+                g_contacts_last_write_ms = now;
+                g_contacts_write_failed  = false;
+                g_radio_signature        = job.sig;
+                g_radio_have_signature   = true;
+            } else {
+                g_contacts_write_failed = true;
+                if (job.structural) g_contacts_dirty_struct = true;
+                else g_contacts_dirty_soft = true;
+                if (job.ack) g_contacts_dirty_ack = true;
+            }
+        }
+        g_persist_busy = false;
+        if (ok) {
+            ESP_LOGI(TAG, "radio: %u written to %s (%u B, %u ms, async)", (unsigned)job.rows, kRadioFilePath,
+                     (unsigned)job.bytes, ms);
+        } else {
+            ESP_LOGE(TAG, "radio: async write failed after %u ms; retrying in %u s", ms,
+                     (unsigned)(kContactsRetryMs / 1000));
+        }
+    }
+}
+
+// Wait for the persist task to finish before unmounting /int. Only the shutdown path calls this: the
+// normal loop never waits on the write.
+void persistDrain() {
+    if (g_persist_task == nullptr || g_persist_lock == nullptr) return;
+    for (int i = 0; i < 600; ++i) {   // up to ~6 s
+        xSemaphoreTake(g_persist_lock, portMAX_DELAY);
+        const bool idle = !g_persist_busy && !g_radio_job.pending;
+        xSemaphoreGive(g_persist_lock);
+        if (idle) return;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    ESP_LOGW(TAG, "radio: persist task still busy at shutdown; /int not unmounted cleanly");
 }
 
 // Read a whole file into the PSRAM buffer. False when it is absent (not an error) or larger than the format allows.
@@ -892,6 +1028,7 @@ void contactsPersistTick() {
     bool   structural = false, soft = false, ack = false, force = false;
     size_t radio_bytes = 0, radio_rows = 0;
     uint32_t radio_sig = 0;
+    bool need_write = false, posted = false, sync_radio = false;
     {
         StoreLock l;
         structural = g_contacts_dirty_struct;
@@ -924,23 +1061,49 @@ void contactsPersistTick() {
                                  (unsigned)radio_rows, (unsigned)kNodeNvsRadioCap);
                     }
                 }
-                // Cleared BEFORE the lock is released: a mutation that lands during the write sets a flag again.
-                g_contacts_dirty_struct = false;
-                g_contacts_dirty_soft   = false;
-                g_contacts_dirty_ack    = false;
-                g_contacts_ack_force    = false;
+                need_write = radio_bytes > 0 && (!g_radio_have_signature || radio_sig != g_radio_signature);
+                if (!need_write) {
+                    // Nothing actually changed: the flags can go without a write (as before).
+                    g_contacts_dirty_struct = false;
+                    g_contacts_dirty_soft   = false;
+                    g_contacts_dirty_ack    = false;
+                    g_contacts_ack_force    = false;
+                } else if (g_int_mounted && g_persist_task != nullptr && g_persist_buf != nullptr) {
+                    // S530 P7: hand a copy to the persist task. Cleared BEFORE the lock is released only on a
+                    // successful handoff; a busy task keeps the flags so no change is lost.
+                    posted = persistPostRadio(g_node_file_buf, radio_bytes, radio_sig, radio_rows, structural, ack);
+                    if (posted) {
+                        g_contacts_dirty_struct = false;
+                        g_contacts_dirty_soft   = false;
+                        g_contacts_dirty_ack    = false;
+                        g_contacts_ack_force    = false;
+                    } else {
+                        g_contacts_last_attempt_ms = 0;   // retry on the very next pass, not after 10 s
+                    }
+                } else {
+                    // No persist task (allocation/task failure) or the NVS fallback: the old synchronous path.
+                    sync_radio = true;
+                    g_contacts_dirty_struct = false;
+                    g_contacts_dirty_soft   = false;
+                    g_contacts_dirty_ack    = false;
+                    g_contacts_ack_force    = false;
+                }
             }
         }
     }
 
-    if (radio_bytes > 0 && (!g_radio_have_signature || radio_sig != g_radio_signature)) {
+    if (need_write && sync_radio) {
         bool ok = false;
         if (g_int_mounted) {
+            const int64_t t0 = esp_timer_get_time();
             ok = writeFileAtomic(kRadioFilePath, kRadioTempPath, g_node_file_buf, radio_bytes);
+            const unsigned ms = (unsigned)((esp_timer_get_time() - t0) / 1000);
             if (ok) {
-                ESP_LOGI(TAG, "radio: %u written to %s (%u B)", (unsigned)radio_rows, kRadioFilePath,
-                         (unsigned)radio_bytes);
+                ESP_LOGI(TAG, "radio: %u written to %s (%u B, %u ms)", (unsigned)radio_rows, kRadioFilePath,
+                         (unsigned)radio_bytes, ms);
                 logFatfsWriterStackOnce();
+            } else {
+                ESP_LOGE(TAG, "radio: write failed after %u ms", ms);
             }
         } else {
             nvs_handle_t h;
@@ -1034,6 +1197,7 @@ void contactsPersistTick() {
 // exit. `structural` makes this pass encode the radio list now; the signature check means an unchanged list is
 // still NOT rewritten (no flash wear), and a failed attempt is retried once here instead of never.
 void nodeStorageShutdown() {
+    persistDrain();   // S530 P7: finish any in-flight async write first, so the forced one can be handed over
     {
         StoreLock l;
         g_contacts_dirty_struct = true;
@@ -1045,6 +1209,7 @@ void nodeStorageShutdown() {
         g_contacts_last_attempt_ms = 0;
     }
     contactsPersistTick();
+    persistDrain();   // the shutdown path is the ONLY place that waits for the async radio write
     unmountInt();
 }
 
@@ -1368,6 +1533,16 @@ void begin() {
     if (g_store_mutex == nullptr) g_store_mutex = xSemaphoreCreateRecursiveMutex();
     if (g_tx_lock == nullptr) g_tx_lock = xSemaphoreCreateMutex();   // S513: the send queue, created once
     if (g_dm_lock == nullptr) g_dm_lock = xSemaphoreCreateMutex();   // S513/EST-439: the pending DM table
+    // S530 P7: one small persist task for radio.bin. Created before any contact can arrive; 4 KiB is
+    // enough for the FatFs/VFS write path (the buffer it writes is in PSRAM, not on this stack).
+    if (g_persist_lock == nullptr) g_persist_lock = xSemaphoreCreateMutex();
+    if (g_persist_wake == nullptr) g_persist_wake = xSemaphoreCreateBinary();
+    if (g_persist_task == nullptr && g_persist_lock != nullptr && g_persist_wake != nullptr) {
+        if (xTaskCreate(persistTask, "om-persist", 4096, nullptr, 3, &g_persist_task) != pdPASS) {
+            g_persist_task = nullptr;
+            ESP_LOGW(TAG, "node storage: persist task not created; radio writes stay on the main task");
+        }
+    }
     // S513/EST-437: the last-heard/SNR floor starts at boot, so the first soft change after a restart waits its
     // 10 minutes like every other one. Add/rename/route changes are not affected: those write on the next pass.
     g_contacts_last_write_ms = monotonicMs();
@@ -2943,13 +3118,9 @@ const char* statusText() {
     return buf;
 }
 
-// The whole of "the user has now seen this channel": mark it read in the store, and move the on-card seen point
-// to the newest message that is actually on the card. Called on open, on the two-second refresh while open, and
-// on the way up (Esc). The Meta record is written only when the point MOVED, so an open channel costs nothing
-// extra while you read it.
-//
-// The card is a slow writer compared to a redraw, so this runs under the store lock like every other write, and
-// only when there is something to record.
+// The whole of "the user has now seen this channel": mark it read in the store and remember the newest
+// on-card log id. S530 P8: the Meta record is NOT appended here any more — flushSeenPoints() writes it
+// on leaving the chat / at the goodbye path / at most once per 30 s while it moved.
 void noteChannelRead(uint8_t ch) {
     if (ch >= g_set.count) return;
     StoreLock l;
@@ -2960,11 +3131,8 @@ void noteChannelRead(uint8_t ch) {
         const Message* m = messagesAt(g_messages, i);
         if (m != nullptr && m->channel == ch && m->log_id > newest) newest = m->log_id;
     }
-    if (newest == 0 || newest == g_seen_written[ch]) return;
-    if (sdhistory::appendSeen(ch, g_set.ch[ch].hash, g_set.ch[ch].name, newest, 0)) {
-        g_seen_written[ch] = newest;
-        ESP_LOGI(TAG, "ch%u: seen point -> log id %u", (unsigned)ch, (unsigned)newest);
-    }
+    if (newest == 0 || newest <= g_seen_written[ch]) return;
+    if (newest > g_seen_pending[ch]) g_seen_pending[ch] = newest;
 }
 
 // Item 4: restore the DM logs from the card. Runs on the main task after sdhistory::begin() and before the radio
@@ -2976,8 +3144,8 @@ size_t restoreDmHistory() {
     return n;
 }
 
-// "The user has now seen this DM thread": mark it read and move the seen point in that contact's log (the format's
-// Meta record). Like a channel, the record is appended only when the point MOVED.
+// "The user has now seen this DM thread": mark it read and remember the newest log id. S530 P8: the
+// card record is coalesced by flushSeenPoints() exactly like a channel's.
 void noteDmRead(const uint8_t pub[32]) {
     if (pub == nullptr) return;
     StoreLock l;
@@ -2985,10 +3153,68 @@ void noteDmRead(const uint8_t pub[32]) {
     if (idx < 0) return;
     dmMarkPeerRead(g_dms, g_contacts, pub);
     const uint32_t newest = dmNewestLogId(g_dms, pub);
-    if (newest == 0 || newest == g_contacts.c[idx].dm_seen_log) return;
-    if (sdhistory::appendDmSeen(pub, newest, 0)) {
-        g_contacts.c[idx].dm_seen_log = newest;
-        ESP_LOGI(TAG, "DM: seen point -> log id %u", (unsigned)newest);
+    if (newest == 0 || newest <= g_contacts.c[idx].dm_seen_log) return;
+    int slot = -1;
+    for (int i = 0; i < kDmSeenPending; ++i) {
+        if (g_dm_seen_pending[i].used && memcmp(g_dm_seen_pending[i].pub, pub, 32) == 0) {
+            slot = i;
+            break;
+        }
+        if (!g_dm_seen_pending[i].used && slot < 0) slot = i;
+    }
+    if (slot < 0) slot = 0;   // the list is only a coalescing window; the oldest entry is the one to lose
+    g_dm_seen_pending[slot].used   = true;
+    memcpy(g_dm_seen_pending[slot].pub, pub, 32);
+    g_dm_seen_pending[slot].newest = newest;
+}
+
+// S530 P8: write the pending seen points, if the rule allows. This is the ONLY writer of appendSeen /
+// appendDmSeen during normal operation: once per 30 s, on leaving a chat (force), and at the goodbye
+// path (force, before the "no new writes" flag). A failed append keeps the pending point for retry.
+void flushSeenPoints(bool force) {
+    if (g_store_mutex == nullptr) return;
+    const uint32_t now = monotonicMs();
+    bool dirty = false;
+    {
+        StoreLock l;
+        for (size_t ch = 0; ch < kMaxChannels; ++ch) {
+            if (g_seen_pending[ch] > g_seen_written[ch]) dirty = true;
+        }
+        for (int i = 0; i < kDmSeenPending; ++i) {
+            if (!g_dm_seen_pending[i].used) continue;
+            const int ci = contactsFind(g_contacts, g_dm_seen_pending[i].pub);
+            if (ci >= 0 && g_dm_seen_pending[i].newest > g_contacts.c[ci].dm_seen_log) dirty = true;
+        }
+    }
+    if (!sdhistory::seenWriteDue(dirty, now, g_seen_last_write_ms, force)) return;
+
+    StoreLock l;
+    g_seen_last_write_ms = now;
+    for (size_t ch = 0; ch < kMaxChannels; ++ch) {
+        if (g_seen_pending[ch] <= g_seen_written[ch]) continue;
+        if (ch >= g_set.count) {
+            g_seen_pending[ch] = 0;
+            continue;
+        }
+        if (sdhistory::appendSeen((uint8_t)ch, g_set.ch[ch].hash, g_set.ch[ch].name, g_seen_pending[ch], 0)) {
+            g_seen_written[ch] = g_seen_pending[ch];
+            ESP_LOGI(TAG, "ch%u: seen point -> log id %u", (unsigned)ch, (unsigned)g_seen_pending[ch]);
+            g_seen_pending[ch] = 0;
+        }
+    }
+    for (int i = 0; i < kDmSeenPending; ++i) {
+        DmSeenPending& p = g_dm_seen_pending[i];
+        if (!p.used) continue;
+        const int ci = contactsFind(g_contacts, p.pub);
+        if (ci < 0 || p.newest <= g_contacts.c[ci].dm_seen_log) {
+            p.used = false;
+            continue;
+        }
+        if (sdhistory::appendDmSeen(p.pub, p.newest, 0)) {
+            g_contacts.c[ci].dm_seen_log = p.newest;
+            ESP_LOGI(TAG, "DM: seen point -> log id %u", (unsigned)p.newest);
+            p.used = false;
+        }
     }
 }
 

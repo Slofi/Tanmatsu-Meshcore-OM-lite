@@ -2,10 +2,12 @@
 #include "font.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-#include "../../firmware/src/ui/text_wrap.h"   // the L2's UTF-8/emoji unit walker (textUnitAt): one owner
-#include "emoji.h"                             // the subset table + the one width rule (core/emoji.cpp)
+#include "../../core/font_offsets.h"             // S530 P1: the prefix-sum offset table (host-tested)
+#include "../../firmware/src/ui/text_wrap.h"     // the L2's UTF-8/emoji unit walker (textUnitAt): one owner
+#include "emoji.h"                               // the subset table + the one width rule (core/emoji.cpp)
 
 extern "C" {
 // Embedded by main/CMakeLists.txt (EMBED_FILES). IDF names the symbols after the file.
@@ -55,6 +57,8 @@ inline uint16_t blend565(uint16_t dst, uint16_t fg, uint8_t a) {
 
 bool Font::load(const uint8_t* data, uint32_t len, const char* name) {
     ready_ = false;
+    free(offsets_);
+    offsets_ = nullptr;
     data_  = data;
     len_   = len;
     strncpy(name_, name, sizeof(name_) - 1);
@@ -68,6 +72,18 @@ bool Font::load(const uint8_t* data, uint32_t len, const char* name) {
     if (version != 3 || count == 0 || count > 4000) return false;      // mkvlw.py writes 3
     const uint32_t records = 24 + count * kRecordBytes;
     if (records > len) return false;
+    // S530 P1: walk the records ONCE here instead of on every glyph() lookup. 319 x 4 B = 1.3 KB a
+    // face, internal RAM (plain malloc on the device is internal by default). If it cannot be
+    // allocated, glyph() falls back to the old walk rather than going blind.
+    uint32_t* offsets = (uint32_t*)malloc((size_t)(count + 1) * sizeof(uint32_t));
+    if (offsets != nullptr) {
+        uint32_t built = 0;
+        if (!fontBuildOffsets(data, len, offsets, count + 1, &built) || built != count) {
+            free(offsets);
+            offsets = nullptr;
+        }
+    }
+    offsets_ = offsets;
     count_   = count;
     bitmaps_ = records;
     ready_   = true;
@@ -83,19 +99,22 @@ bool Font::glyph(uint32_t code, Glyph* out) const {
         const uint8_t* r   = data_ + 24 + mid * kRecordBytes;
         const uint32_t c   = be32(r);
         if (c == code) {
-            // The bitmap offset is not stored: walk the records before it once (cheap, 24 B each).
             out->code    = code;
             out->h       = (uint16_t)be32(r + 4);
             out->w       = (uint16_t)be32(r + 8);
             out->advance = (uint16_t)be32(r + 12);
             out->dy      = (int16_t)be32(r + 16);
             out->dx      = (int16_t)be32(r + 20);
-            uint32_t off = 0;
-            for (uint32_t i = 0; i < mid; i++) {
-                const uint8_t* p = data_ + 24 + i * kRecordBytes;
-                off += (uint32_t)be32(p + 4) * (uint32_t)be32(p + 8);
+            if (offsets_ != nullptr) {
+                out->bitmap = bitmaps_ + offsets_[mid];   // S530 P1: one array read
+            } else {
+                uint32_t off = 0;
+                for (uint32_t i = 0; i < mid; i++) {
+                    const uint8_t* p = data_ + 24 + i * kRecordBytes;
+                    off += (uint32_t)be32(p + 4) * (uint32_t)be32(p + 8);
+                }
+                out->bitmap = off;
             }
-            out->bitmap = bitmaps_ + off;
             return true;
         }
         if (code < c)

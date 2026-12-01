@@ -12,6 +12,7 @@
 #include "node_menu.h"       // S514/EST-455: the rows the node menu offers
 #include "nodes_search.h"    // S514/EST-449: the "N of M" text (one home for the rule)
 #include "tm_theme.h"
+#include "../../core/text_clip.h"   // S530 P3: the one-pass clip rule (host-tested)
 #include "../../firmware/src/ui/theme.h"
 
 namespace om {
@@ -44,6 +45,15 @@ namespace {
 // The longest UTF-8 prefix of the string that fits a pixel width, with an ellipsis, written into buf.
 // One place decides
 // how a long name or a long message ends, so the left-aligned and the right-aligned draw cannot disagree.
+// S530 P3: the fit itself is core/text_clip.h's one pass; this function only copies the bytes. The
+// result is the same: the same units, the same buffer-room rule, the same ellipsis.
+namespace {
+int clipWidthCb(void* ctx, const char* ptr, int len) {
+    const Font* f = (const Font*)ctx;
+    return (f != nullptr) ? f->textWidthRange(ptr, len) : 0;
+}
+}  // namespace
+
 const char* clipInto(char* buf, size_t n, const Font* f, const char* utf8, int max_w) {
     if (n == 0) return "";
     buf[0] = '\0';
@@ -53,20 +63,9 @@ const char* clipInto(char* buf, size_t n, const Font* f, const char* utf8, int m
         return buf;
     }
     const int ell_w = f->textWidth("\xe2\x80\xa6");   // "\xe2\x80\xa6"
-    size_t    keep = 0, i = 0;
-    while (utf8[i] != '\0') {
-        const unsigned char c = (unsigned char)utf8[i];
-        size_t step = 1;
-        if ((c & 0xE0) == 0xC0) step = 2;
-        else if ((c & 0xF0) == 0xE0) step = 3;
-        else if ((c & 0xF8) == 0xF0) step = 4;
-        if (keep + step + 3 >= n) break;
-        memcpy(&buf[keep], &utf8[i], step);
-        buf[keep + step] = '\0';
-        if (f->textWidth(buf) + ell_w > max_w) break;
-        keep += step;
-        i += step;
-    }
+    if (n < 4) return buf;
+    const int keep = om::ui::textClipFit(utf8, max_w, ell_w, (int)n, clipWidthCb, (void*)f);
+    if (keep > 0) memcpy(buf, utf8, (size_t)keep);
     memcpy(&buf[keep], "\xe2\x80\xa6", 3);
     buf[keep + 3] = '\0';
     return buf;

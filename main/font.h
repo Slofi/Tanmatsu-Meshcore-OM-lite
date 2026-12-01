@@ -49,6 +49,9 @@ class Font {
     uint32_t       len_     = 0;
     uint32_t       count_   = 0;
     uint32_t       bitmaps_ = 0;   // offset where the bitmaps start
+    // S530 P1: count_ + 1 prefix sums, built once in load(); nullptr when the allocation failed and
+    // glyph() falls back to the old walk. Internal RAM: 319 * 4 = 1.3 KB a face.
+    uint32_t*      offsets_ = nullptr;
     int16_t        ascent_  = 0;
     int16_t        descent_ = 0;
     bool           ready_   = false;

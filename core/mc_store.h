@@ -122,6 +122,9 @@ struct ContactStore {
     Contact* c    = nullptr;   // kMaxNodes rows, PSRAM on the device (see setContactAlloc)
     size_t   count = 0;
     size_t   cap   = 0;        // rows `c` can hold; 0 means the allocation failed (every caller must cope)
+    // S530 P5: bumped by every change that can move a DM unread count (insert/remove/seen point). The
+    // main loop's unread cache key uses it, so the totals are recomputed only when the store moved.
+    uint32_t serial = 0;
 
     ContactStore();
     // A copy owns its own allocation and copies only the live rows: the tests hand a small store back by value,
@@ -401,6 +404,7 @@ uint32_t messagesCountForChannel(const MessageRing& r, uint8_t ch);
 // still in the ring is unread, and an evicted message can never come back to haunt the count.
 struct ReadState {
     uint32_t seen[kMaxChannels] = {0};   // 0 = nothing read yet (ids start at 1, see messagesPush)
+    uint32_t serial = 0;                 // S530 P5: bumped by markChannelRead when a seen point moves
 };
 uint32_t unreadForChannel(const MessageRing& r, const ReadState& rs, uint8_t ch);
 void     markChannelRead(const MessageRing& r, ReadState& rs, uint8_t ch);

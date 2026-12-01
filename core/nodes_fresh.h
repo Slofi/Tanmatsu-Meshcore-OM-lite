@@ -57,18 +57,18 @@ inline bool nodesFrozenSync(NodesFrozen& f, const om::mc::ContactStore& s) {
         if (n != i) f.order[n] = ci;
         n++;
     }
+    // S530 P6: a 2,000-bit present map turns the append scan from n*n int compares into n + count.
+    // 250 bytes on the stack, not the old 8 KB index array.
+    uint8_t present[(om::mc::kMaxContacts + 7) / 8] = {};
+    for (int i = 0; i < n; ++i) {
+        const int ci = f.order[i];
+        if (ci >= 0 && ci < (int)om::mc::kMaxContacts) present[ci >> 3] |= (uint8_t)(1u << (ci & 7));
+    }
     // New rows are appended in store order, which is the order they were created in (the newest last).
-    for (int ci = 0; ci < (int)s.count && n < (int)om::mc::kMaxContacts; ++ci) {
-        bool have = false;
-        for (int i = 0; i < n; ++i)
-            if (f.order[i] == ci) {
-                have = true;
-                break;
-            }
-        if (!have) {
-            f.order[n++] = ci;
-            changed      = true;
-        }
+    for (int ci = 0; ci < (int)s.count && ci < (int)om::mc::kMaxContacts && n < (int)om::mc::kMaxContacts; ++ci) {
+        if ((present[ci >> 3] & (uint8_t)(1u << (ci & 7))) != 0) continue;
+        f.order[n++] = ci;
+        changed      = true;
     }
     f.count = n;
     return changed;

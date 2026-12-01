@@ -231,6 +231,15 @@ struct FoundList {
   void stateText(char* out, size_t cap) const;
 };
 
+// S530 P4: the ONE way a key handler names the focused row. It resolves the FULL key (the 6-byte row
+// prefix is the page's identity; the key is never an index into another order). `g_rptr_focus` may
+// have come from the drawn copy, but the answer is the same row in `list`, whatever order that is.
+// Returns -1 when the focused key is gone (the caller does nothing and redraws) or there is no key yet.
+inline int rptrFocusRow(const FoundList& list, bool key_valid, const uint8_t key[6]) {
+  if (!key_valid || key == nullptr || list.count <= 0) return -1;
+  return list.indexOf(key);
+}
+
 // S526 rG (1c): the REPEATERS line's right-aligned count. `listed` is FoundList::count, `total` is
 // FoundList::totalRepeaters(). While all repeater contacts fit the old "N repeaters" is unchanged; when some do
 // not, the real total is shown rather than the row count. `scanning` is listening || scanned.

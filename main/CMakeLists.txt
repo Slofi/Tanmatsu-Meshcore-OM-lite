@@ -70,6 +70,7 @@ idf_component_register(
         esp_driver_sdmmc
         sdmmc
         vfs
+        esp_driver_usb_serial_jtag   # S530 P9: only log key/map lines when a host is on the USB console
         wear_levelling   # S515/EST-464: /int is the launcher's locfd partition mounted with wear levelling
         core
         ${extra_requires}

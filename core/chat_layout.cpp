@@ -3,6 +3,8 @@
 
 #include <string.h>
 
+#include "../../firmware/src/ui/text_wrap.h"   // textUnitAt: the one UTF-8/emoji unit walker
+
 namespace om {
 namespace mc {
 namespace {
@@ -52,16 +54,26 @@ Wrapped wrapText(const char* text, int width, MeasureFn measure, void* ctx) {
         while (p < end && isSpace(*p)) ++p;   // a break consumes the spaces it broke at
         if (p >= end) break;
 
-        // How far can this line reach? Advance a whole UTF-8 sequence at a time and keep the last position that
-        // still fits. `lastSpace` remembers the best place to break between words.
+        // How far can this line reach? Walk one drawable UTF-8/emoji unit at a time, keeping an INCREMENTAL
+        // pen: each unit is measured on its own (a few bytes), never from the line start. S530 P2: the old
+        // loop called measure(lineStart, q+n) once per sequence, which made this O(L^2) in characters.
+        // textUnitAt is the same walker emojiTextWidth uses, so the per-unit sum equals the old prefix
+        // measurement (a selector/tone/ZWJ belongs to its base and adds no width of its own).
         const char* lineStart = p;
-        const char* fitsEnd   = p;    // one past the last sequence that fit
+        const char* fitsEnd   = p;    // one past the last unit that fit
         const char* lastSpace = nullptr;
         const char* q         = p;
+        int         pen       = 0;
         while (q < end) {
-            const int n = seqLen(q, end);
-            if (measure(ctx, lineStart, (int)(q + n - lineStart)) > width) break;
-            q += n;
+            om::ui::TextUnit u;
+            int       next = om::ui::textUnitAt(begin, (int)(end - begin), (int)(q - begin), &u);
+            if (next <= (int)(q - begin)) next = (int)(q - begin) + seqLen(q, end);
+            if (next > (int)(end - begin)) next = (int)(end - begin);
+            const int n   = next - (int)(q - begin);
+            const int adv = u.zero ? 0 : measure(ctx, q, n);
+            if (pen + adv > width) break;
+            pen += adv;
+            q = begin + next;
             fitsEnd = q;
             if (q < end && isSpace(*q)) lastSpace = q;
         }

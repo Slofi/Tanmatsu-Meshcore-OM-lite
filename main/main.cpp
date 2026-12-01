@@ -18,6 +18,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"   // EST-445: the DEVICE rows read free internal heap and PSRAM
+#include "driver/usb_serial_jtag.h"   // S530 P9: is a host attached to the USB console?
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
@@ -45,6 +46,8 @@ extern "C" {
 #include "chat_page.h"           // step 4: the Chat page
 #include "emoji_sheet.h"         // S529 M3: the picker's grid size is the sheet's own arithmetic
 #include "chat_mentions.h"       // S516/EST-481: the drawn "@Name" form (the page, the composer)
+#include "chat_wrap_cache.h"     // S530 P2: wrap a message once, not on every frame
+#include "unread_cache.h"        // S530 P5: recompute the two unread totals only when the store moved
 #include "chrome.h"               // status bar, page head, hint bar: one home
 #include "nodes_page.h"          // step 4: the Nodes page
 #include "nodes_search.h"        // S514/EST-449: the Nodes search (matcher, count, focus rules)
@@ -348,6 +351,7 @@ static void leaveToLauncher() {
     }
     // S515/EST-464: flush radio.bin and the SD archive past their floors, then unmount /int — the launcher mounts
     // locfd again on the other side of the restart, and it must not find a second writer or a busy mount.
+    om::mc::flushSeenPoints(true);   // S530 P8: the last seen point before the handover
     om::mc::nodeStorageShutdown();
 #if CONFIG_BOOTLOADER_RESERVE_RTC_MEM
     if (rtc_retain_mem_t* mem = bootloader_common_get_rtc_retain_mem()) {
@@ -1566,7 +1570,11 @@ bool passwordFieldHasKeyboardFocus() {
 }
 
 // The key logger: EVERY event, verbatim, once — that is the deliverable for core/keys.h.
+// S530 P9: it stays available, but only while a HOST is attached to the USB-Serial-JTAG console. With no
+// host draining the endpoint these were synchronous writes that could block in the field; the log gets
+// nothing back from writing into a void.
 void logInputEvent(const bsp_input_event_t& ev) {
+    if (!usb_serial_jtag_is_connected()) return;
     switch (ev.type) {
         case INPUT_EVENT_TYPE_NAVIGATION:
             printf("[key] nav key=%u state=%u\n", (unsigned)ev.args_navigation.key,
@@ -2734,23 +2742,15 @@ extern "C" void app_main(void) {
         return (int)om::mc::contactsOrder(cs, out, om::mc::kMaxNodes);
     };
 
-    // S515/EST-465: frozen order -> the VIEW (All / Radio / Archive) -> the search. ONE pipeline, used by the
-    // draw and by every key that needs "how many rows are shown", so they cannot disagree. The caller holds the
-    // store lock (nodesOrderForPage takes it again; it is recursive).
-    auto nodesApplyFilters = [&](int* shown) -> int {
+    // S530 P6: the same pass that fills the shown order also returns the VIEW's row count ("M" in
+    // "N of M"), so a Nodes frame no longer builds the frozen order/filter twice.
+    auto nodesApplyFilters = [&](int* shown, int* view_count) -> int {
         int*                  order = g_nodes_order;
         om::mc::ContactStore& cs    = om::mc::contacts();
         const int total   = nodesOrderForPage(order);
         const int in_view = om::ui::nodeViewFilter(cs, order, total, nodes_view, g_nodes_view_order);
+        if (view_count != nullptr) *view_count = in_view;
         return om::ui::nodeSearchFilter(&cs, g_nodes_view_order, in_view, nodes_query, shown);
-    };
-
-    // How many rows the current VIEW holds, before the search ("M" in "N of M").
-    auto nodesViewCount = [&]() -> int {
-        om::mc::StoreLock     l;
-        om::mc::ContactStore& cs = om::mc::contacts();
-        const int total = nodesOrderForPage(g_nodes_order);
-        return om::ui::nodeViewFilter(cs, g_nodes_order, total, nodes_view, nullptr);
     };
 
     auto drawNodesPage = [&]() {
@@ -2758,15 +2758,13 @@ extern "C" void app_main(void) {
         nv.clock       = clockText();
         nv.battery_pct = view.battery_pct;
         nv.charging    = view.charging;
-        int* order = g_nodes_order;
         int* shown = g_nodes_shown;
         {
             om::mc::StoreLock l;
             nv.store       = &om::mc::contacts();
             // S515/EST-465: the list shows the VIEW + search filtered order; "M" is the view's row count.
             nv.order       = shown;
-            nv.order_count = nodesApplyFilters(shown);
-            nv.view_count  = nodesViewCount();
+            nv.order_count = nodesApplyFilters(shown, &nv.view_count);
             nv.view        = nodes_view;
             nv.radio_count = om::mc::radioCount(om::mc::contacts());
             // S515/EST-468: SD = EVERY saved node, radio rows included (the view filter still keeps only the
@@ -2836,7 +2834,7 @@ extern "C" void app_main(void) {
     // the bar (the first MATCH) and the list's clamp; it is the SAME filter the draw uses, not a second one.
     auto nodesShownCount = [&]() -> int {
         om::mc::StoreLock l;
-        return nodesApplyFilters(g_nodes_shown);
+        return nodesApplyFilters(g_nodes_shown, nullptr);
     };
 
     // ---- S514/EST-455: the NODE MENU's side effects ---------------------------------------------------------
@@ -2844,7 +2842,7 @@ extern "C" void app_main(void) {
     // does, and every read of the contact table is under the store lock.
     auto nodesShownOrder = [&](int* shown) -> int {
         om::mc::StoreLock l;
-        return nodesApplyFilters(shown);
+        return nodesApplyFilters(shown, nullptr);
     };
 
     auto nodesFocusedStoreIndex = [&]() -> int {
@@ -3043,6 +3041,7 @@ extern "C" void app_main(void) {
         } else {
             om::mc::noteChannelRead((uint8_t)chat_focus);
         }
+        om::mc::flushSeenPoints(true);   // S530 P8: leaving the chat makes the seen point durable now
         chat_open         = false;
         chat_scroll       = 0;
         chat_mention      = false;
@@ -3474,11 +3473,29 @@ extern "C" void app_main(void) {
                 // so the hidden brackets cannot make the measured width disagree with what drawMsgLine draws.
                 static int             line_counts[om::mc::kMaxDms];
                 static om::mc::Wrapped wraps[om::mc::kMaxDms];
+                // S530 P2: the ring only appends, so a message's Wrapped is wrapped once and reused until its
+                // drawn text (or the face/width) changes. The cache is cleared when the open chat changes.
+                static om::mc::WrapCache wrap_cache;
+                static int                wrap_cache_chat = -2;
+                const int                 wrap_chat_key   = chat_dm_open ? -1 : chat_focus;
+                if (wrap_chat_key != wrap_cache_chat) {
+                    wrap_cache.clear();
+                    wrap_cache_chat = wrap_chat_key;
+                }
                 const om::ui::Font*    body = om::ui::fontFor(Face::Body);
+                const int              body_face = (int)Face::Body;
                 char                   drawn[om::mc::kTextBytes];
                 for (size_t i = 0; i < n; i++) {
                     om::ui::mentionDrawn(srcs[i].text != nullptr ? srcs[i].text : "", drawn, sizeof(drawn), nullptr, 0);
-                    wraps[i] = om::mc::wrapText(drawn, om::ui::kTmChatBodyW, measureBody, (void*)body);
+                    const om::mc::Wrapped* cached =
+                        wrap_cache.find(srcs[i].seq, body_face, om::ui::kTmChatBodyW, drawn);
+                    if (cached == nullptr) {
+                        const om::mc::Wrapped fresh =
+                            om::mc::wrapText(drawn, om::ui::kTmChatBodyW, measureBody, (void*)body);
+                        wrap_cache.noteMiss();
+                        cached = wrap_cache.put(srcs[i].seq, body_face, om::ui::kTmChatBodyW, drawn, fresh);
+                    }
+                    wraps[i] = *cached;
                     line_counts[i] = 1 + (int)(wraps[i].count ? wraps[i].count : 1);
                 }
                 // S524 r6: the box no longer sits at the bottom of every window. Its scroll is the previous
@@ -4006,6 +4023,7 @@ extern "C" void app_main(void) {
                 } else {
                     om::mc::noteChannelRead((uint8_t)chat_focus);
                 }
+                om::mc::flushSeenPoints(true);   // S530 P8: the own key closes the chat = leave
                 chat_scroll     = 0;
                 // S515/EST-469: the own key closing the chat also drops the box and any sheet on it.
                 chat_sel        = false;
@@ -4154,28 +4172,8 @@ extern "C" void app_main(void) {
         }
         dirty = true;
     };
-    // S526 rE: the ONE order can change under the cursor while the page is open (a late scan answer goes to
-    // the top, a contact becomes a favourite). The cursor therefore follows its ROW BY PREFIX; g_rptr_focus is
-    // only this instant's index into that order, which is also the index loginStartByKey() will resolve.
-    auto resolveRptrFocus = [&]() {
-        om::rptrlink::lock();
-        const om::rptr::FoundList& fl = om::rptrlink::found();
-        if (fl.count <= 0) {
-            g_rptr_focus = 0;
-            g_rptr_focus_key_valid = false;
-        } else {
-            int at = g_rptr_focus_key_valid ? fl.indexOf(g_rptr_focus_key) : -1;
-            if (at < 0) {   // the row is gone (or there was no key yet): take the index, clamped
-                if (g_rptr_focus < 0) g_rptr_focus = 0;
-                if (g_rptr_focus >= fl.count) g_rptr_focus = fl.count - 1;
-                memcpy(g_rptr_focus_key, fl.rows[g_rptr_focus].prefix, sizeof(g_rptr_focus_key));
-                g_rptr_focus_key_valid = true;
-            } else {
-                g_rptr_focus = at;
-            }
-        }
-        om::rptrlink::unlock();
-    };
+    // S530 P4: key handlers resolve the focused row with rptrFocusRow() (by the full 6-byte row key)
+    // against the shared list; the draw's sorted copy only decides WHICH key is focused.
     auto drawRptrPage = [&]() {
         om::ui::RptrView rv;
         rv.clock       = clockText();
@@ -4198,10 +4196,18 @@ extern "C" void app_main(void) {
         pending = om::rptrlink::statusPending();
         serial = om::rptrlink::statusSerial();
         snprintf(target_copy, sizeof(target_copy), "%s", om::rptrlink::target());
-        // S529 M2: the display order is "newest heard first". Re-sort this frame's copy at THIS instant, with
-        // the current clock: ages advance, and a clock that just became real makes contact heardAt comparable.
-        found_copy.setClock(now_epoch);
-        found_copy.sortNow(now_ms);
+        // S530 P4: the shared list is already kept in the ONE display order (newest heard first) by
+        // addAnswer()/upsertContact(). Re-sort the copy only when that order changed or the wall clock just
+        // became plausible — not on every frame. The copied rows are in that same order either way.
+        static uint32_t sort_serial     = 0;
+        static bool     sort_clock_real = false;
+        const bool      clock_real      = now_epoch >= 1704067200u;   // 2024-01-01, heardAgeSeconds' floor
+        if (found_copy.serial != sort_serial || clock_real != sort_clock_real) {
+            found_copy.setClock(now_epoch);
+            found_copy.sortNow(now_ms);
+            sort_serial     = found_copy.serial;
+            sort_clock_real = clock_real;
+        }
         // Resolve the cursor against THIS copy (the same order the page will draw): find the focused row by
         // its prefix, or take the clamped index when the row is gone. Never a stale index over a re-sorted list.
         if (found_copy.count <= 0) {
@@ -4582,6 +4588,9 @@ extern "C" void app_main(void) {
         // S525 r6: a brightness step from the last seconds must survive the cut. One u8, written BEFORE the
         // "no new NVS write" flag below; NVS is crash-safe by design.
         om::brightstore::flush();
+        // S530 P8: the goodbye path's last write, BEFORE the flag; the seen point must be durable too.
+        om::mc::flushSeenPoints(true);
+        if (!clean) om::mc::stopNewWrites();   // S530 P7: drop any queued contact write; no new flash starts
         powering_off = true;   // no new SD/NVS write from the main task past this line
         ESP_LOGI(TAG, "[power] %s: powering off", clean ? "sheet" : "hold");
         // b. if the screen was off, light it: the frame below is for the user, not for a dark panel.
@@ -4630,6 +4639,7 @@ extern "C" void app_main(void) {
         // and a dead power button. Hand everything back and say so.
         vTaskDelay(pdMS_TO_TICKS(200));
         powering_off                = false;
+        om::mc::resumeNewWrites();   // S530 P7: the hold path's flag goes back; nothing was cut
         g_screen_power.powered_off  = false;
         g_screen_power.held         = false;
         om::ui::noticeSet("Power off failed: hold the power button", 3000);
@@ -5280,22 +5290,28 @@ extern "C" void app_main(void) {
                                 // sheet; the password must not outlive it.
                                 if (!settings_frame.confirmOpen()) clearRptrSavedLoginPassword();
                             } else {
-                                resolveRptrFocus();   // the order may have changed since the last frame
-                                int n = 0;
+                                // S530 P4: resolve the focused row BY ITS FULL KEY, never by g_rptr_focus into
+                                // another order (the draw sorts a copy; the shared list can be in a different
+                                // order after a late scan answer). A key that is gone means: do nothing, redraw.
+                                int n = 0, at = -1;
                                 {
                                     om::rptrlink::lock();
-                                    n = om::rptrlink::found().count;
-                                    om::rptrlink::unlock();
+                                    const om::rptr::FoundList& fl = om::rptrlink::found();
+                                    n  = fl.count;
+                                    at = om::rptr::rptrFocusRow(fl, g_rptr_focus_key_valid, g_rptr_focus_key);
                                 }
-                                if (k == tm::Key::Up) {
-                                    if (g_rptr_focus > 0) --g_rptr_focus;
-                                    g_rptr_focus_key_valid = false;
-                                    resolveRptrFocus();
-                                    dirty = true;
-                                } else if (k == tm::Key::Down) {
-                                    if (n > 0 && g_rptr_focus + 1 < n) ++g_rptr_focus;
-                                    g_rptr_focus_key_valid = false;
-                                    resolveRptrFocus();
+                                if (k == tm::Key::Up || k == tm::Key::Down) {
+                                    if (at >= 0) {
+                                        const int want = at + (k == tm::Key::Up ? -1 : 1);
+                                        if (want >= 0 && want < n) {
+                                            om::rptrlink::lock();
+                                            memcpy(g_rptr_focus_key, om::rptrlink::found().rows[want].prefix,
+                                                   sizeof(g_rptr_focus_key));
+                                            om::rptrlink::unlock();
+                                            g_rptr_focus           = want;
+                                            g_rptr_focus_key_valid = true;
+                                        }
+                                    }
                                     dirty = true;
                                 } else if (is_char && ch == 's') {
                                     if (om::rptrlink::scanStart()) {
@@ -5316,8 +5332,11 @@ extern "C" void app_main(void) {
                                     uint8_t key[om::rptr::kPubKeyBytes] = {};
                                     {
                                         om::rptrlink::lock();
-                                        if (g_rptr_focus >= 0 && g_rptr_focus < om::rptrlink::found().count) {
-                                            const om::rptr::Found& f = om::rptrlink::found().rows[g_rptr_focus];
+                                        const om::rptr::FoundList& fl = om::rptrlink::found();
+                                        const int at = om::rptr::rptrFocusRow(fl, g_rptr_focus_key_valid,
+                                                                             g_rptr_focus_key);
+                                        if (at >= 0) {
+                                            const om::rptr::Found& f = fl.rows[at];
                                             rptrRememberName(f, shown, sizeof(shown));
                                             // S529 I2: the ONE key reader, now allowed to return the password
                                             // to the glass (never to a log). P: the full 32-byte key.
@@ -5340,11 +5359,12 @@ extern "C" void app_main(void) {
                                         snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Forget");
                                         g_confirm_danger = false;
                                         g_confirm_target = ConfirmTarget::RptrSavedLogin;
-                                        settings_frame.beginConfirm(g_rptr_focus);   // opens on Close
-                                    } else {
+                                        settings_frame.beginConfirm(0);   // opens on Close
+                                    } else if (row_ok) {
+                                        // S530 P4: a key that is gone does NOTHING (row_ok == false);
+                                        // a live row with no saved login still says so.
                                         char notice[80];
-                                        snprintf(notice, sizeof(notice), "No saved login for %s",
-                                                 row_ok ? shown : "this repeater");
+                                        snprintf(notice, sizeof(notice), "No saved login for %s", shown);
                                         om::ui::noticeSet(notice, 3000);
                                     }
                                     memset(saved_pw, 0, sizeof(saved_pw));
@@ -5356,8 +5376,11 @@ extern "C" void app_main(void) {
                                     bool     login_ok = false;
                                     {
                                         om::rptrlink::lock();
-                                        if (g_rptr_focus >= 0 && g_rptr_focus < om::rptrlink::found().count) {
-                                            const om::rptr::Found& f = om::rptrlink::found().rows[g_rptr_focus];
+                                        const om::rptr::FoundList& fl = om::rptrlink::found();
+                                        const int at = om::rptr::rptrFocusRow(fl, g_rptr_focus_key_valid,
+                                                                             g_rptr_focus_key);
+                                        if (at >= 0) {
+                                            const om::rptr::Found& f = fl.rows[at];
                                             memcpy(key, f.prefix, sizeof(key));
                                             // S529 P: the ONE lookup rule - the full 32-byte key, nothing else.
                                             login_ok = rptrRememberedLogin(f, pw, sizeof(pw));
@@ -5368,20 +5391,21 @@ extern "C" void app_main(void) {
                                     // The L2 remembers the password per repeater: a known one is pre-filled and the
                                     // page draws it in clear (S529 I1). rptrRememberedLogin() is the one reader
                                     // and it never logs.
-                                    g_rptr_pw[0] = '\0';
-                                    g_rptr_pw_len = 0;
-                                    g_rptr_pw_cursor = 0;
-                                    if (row_ok && login_ok)
-                                        g_rptr_pw_len =
-                                            (size_t)om::rptr::passwordFilter(pw, g_rptr_pw, sizeof(g_rptr_pw));
-                                    memset(pw, 0, sizeof(pw));
-                                    g_rptr_pw_cursor = g_rptr_pw_len;   // a remembered password opens with the caret at its end
                                     if (row_ok) {
+                                        g_rptr_pw[0] = '\0';
+                                        g_rptr_pw_len = 0;
+                                        g_rptr_pw_cursor = 0;
+                                        if (login_ok)
+                                            g_rptr_pw_len =
+                                                (size_t)om::rptr::passwordFilter(pw, g_rptr_pw, sizeof(g_rptr_pw));
+                                        memset(pw, 0, sizeof(pw));
+                                        g_rptr_pw_cursor = g_rptr_pw_len;   // a remembered password opens with the caret at its end
                                         memcpy(g_rptr_focus_key, key, sizeof(g_rptr_focus_key));
                                         g_rptr_focus_key_valid = true;
                                         g_rptr_mode = 1;
                                         g_rptr_note[0] = '\0';
                                     }
+                                    // S530 P4: a key that is gone does nothing at all (not even opening login).
                                     dirty = true;
                                 } else if (k == tm::Key::Esc) {
                                     handled = false;   // the normal OM Lite back path
@@ -7731,6 +7755,16 @@ extern "C" void app_main(void) {
 
         if (xTaskGetTickCount() - lastPoll > pdMS_TO_TICKS(2000)) {
             lastPoll = xTaskGetTickCount();
+            // S530 P10: remember what the bar SHOWS before the poll, so a static page is not repainted
+            // every 2 s. The icons have their own statusIconsNeedsRepaint() below.
+            char    old_clock[sizeof(view.clock)];
+            char    old_right[sizeof(view.right_head)];
+            snprintf(old_clock, sizeof(old_clock), "%s", view.clock);
+            snprintf(old_right, sizeof(old_right), "%s", view.right_head);
+            const int  old_batt     = view.battery_pct;
+            const bool old_charging = view.charging;
+            char       old_uptime[sizeof(om_uptime)];
+            snprintf(old_uptime, sizeof(old_uptime), "%s", om_uptime);
             batteryPoll();
             batteryStrings(battery, sizeof(battery), &charging);
             view.battery_pct = g_batt.battery_available ? (int)(g_batt.remaining_percentage + 0.5f) : -1;
@@ -7745,13 +7779,28 @@ extern "C" void app_main(void) {
                 if (chat_dm_open) om::mc::noteDmRead(chat_dm_pub);
                 else om::mc::noteChannelRead((uint8_t)chat_focus);
             }
+            // S530 P8: at most one SD append per 30 s while a seen point moved; leaving a chat forces it.
+            if (!powering_off) om::mc::flushSeenPoints(false);
             // S502: apply a time the radio task heard (and correct the CH32 RTC / store the floor), then show it.
             // S525: the floor is an NVS write; no NEW write after the goodbye has started.
             if (!powering_off) om::time_source::service();
             snprintf(view.clock, sizeof(view.clock), "%s", om::time_source::hhmm());
-            dirty = true;
+            if (strcmp(old_clock, view.clock) != 0 || strcmp(old_right, view.right_head) != 0 ||
+                old_batt != view.battery_pct || old_charging != view.charging)
+                dirty = true;
+            // S530 (Claude's review of P10): the pages with live lists keep the 2 s repaint. Their rows show
+            // ages that move with time alone ("45 s", "3 min ago" on Nodes, RPTR, Chat cards, the Map's
+            // NODES tab), and a message landing in the OPEN chat raises no pop-up, so before v130 this poll
+            // was what put it on screen. Only pages with nothing time-dependent (Settings) stay quiet.
+            {
+                const tm::Page live_pg = core.router().current();
+                if (live_pg == tm::Page::Nodes || live_pg == tm::Page::Chat || live_pg == tm::Page::Map ||
+                    live_pg == tm::Page::Rptr)
+                    dirty = true;
+            }
             core.tick();
             refreshOmNumbers();   // the running card's memory + uptime, refreshed with the rest of the chrome
+            if (strcmp(old_uptime, om_uptime) != 0) dirty = true;   // only the Launcher shows it
         }
 
         // S514/EST-447: while the Map page is on screen, a moved view is written at most once a minute. The
@@ -7925,9 +7974,11 @@ extern "C" void app_main(void) {
             uint32_t unread_all = 0;
             {
                 om::mc::StoreLock l;
+                static om::mc::UnreadCache unread_cache;   // S530 P5: keyed on rings/read state/store serial
                 uint32_t          unread_ch = 0, unread_dm = 0;
-                om::mc::unreadTotals(om::mc::messages(), om::mc::readState(), om::mc::channelCount(),
-                                     om::mc::dmThreads(), om::mc::contacts(), &unread_ch, &unread_dm);
+                om::mc::unreadTotalsCached(om::mc::messages(), om::mc::readState(), om::mc::channelCount(),
+                                           om::mc::dmThreads(), om::mc::contacts(), unread_cache, &unread_ch,
+                                           &unread_dm);
                 unread_all = unread_ch + unread_dm;
                 mask = om::ui::statusIconMask(unread_ch, unread_dm, om::mc::contactsFreshCount(om::mc::contacts()));
             }
@@ -8058,7 +8109,10 @@ extern "C" void app_main(void) {
                 // On the Map page the panel blit is a big share of a frame (it transposes 384k pixels on the CPU), so
                 // it is measured, not assumed: a fill-in only looks smooth if compose + present stays short.
                 if (core.router().current() == tm::Page::Map) {
-                    ESP_LOGI(TAG, "map frame: present %ld ms", present_us / 1000);
+                    // S530 P9: every 50th frame only; the 5 s summary below carries the rest.
+                    static uint32_t s_map_frame_no = 0;
+                    if ((++s_map_frame_no % 50u) == 0u)
+                        ESP_LOGI(TAG, "map frame: present %ld ms", present_us / 1000);
                     // S525 r3: the animation's own cost line, at most once every 5 s while a route is in flight.
                     if (map_traces && om::ui::mapTraceAnimating()) {
                         static uint32_t s_trace_log_ms = 0;

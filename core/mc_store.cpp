@@ -88,6 +88,7 @@ ContactStore::ContactStore(const ContactStore& o) : ContactStore() {
         for (size_t i = 0; i < n; i++) c[i] = o.c[i];
     }
     count = n;
+    serial = o.serial;
 }
 
 ContactStore& ContactStore::operator=(const ContactStore& o) {
@@ -97,6 +98,7 @@ ContactStore& ContactStore::operator=(const ContactStore& o) {
         for (size_t i = 0; i < n; i++) c[i] = o.c[i];
     }
     count = n;
+    serial = o.serial;
     return *this;
 }
 
@@ -157,6 +159,7 @@ int contactsUpsert(ContactStore& s, const uint8_t pub[32], const char* name, uin
     c.snr_x10   = (int16_t)snr_x10;
     // S525: the exact receive signal in dBm (RAM only; 0 when the caller has no stats).
     c.signal_dbm = (int16_t)signal_dbm;
+    s.serial++;   // S530 P5: an insert can make an old DM count as unread
     return idx;
 }
 
@@ -315,6 +318,7 @@ size_t contactsDropIncomplete(ContactStore& s) {
         kept++;
     }
     s.count = kept;
+    if (dropped > 0) s.serial++;
     return dropped;
 }
 
@@ -476,6 +480,7 @@ uint32_t unreadForChannel(const MessageRing& r, const ReadState& rs, uint8_t ch)
 
 void markChannelRead(const MessageRing& r, ReadState& rs, uint8_t ch) {
     if (ch >= kMaxChannels) return;
+    if (rs.seen[ch] != r.next_seq) rs.serial++;   // S530 P5: the unread cache key
     rs.seen[ch] = r.next_seq;   // everything pushed so far, on every channel: ids are global
 }
 
@@ -510,16 +515,52 @@ void formatAge(uint32_t now, uint32_t ts, char* out, size_t n) {
     else snprintf(out, n, "%ud", (unsigned)(d / 86400));
 }
 
+// S530 P5: a tiny open-hash index over the contact table, built in ONE pass, so a DM-ring walk can ask
+// "is this peer in the table?" without contactsFind() inside a ring/contact loop. 256 buckets x
+// kMaxNodes int16 links = ~4.3 KB of .bss; the caller holds the store lock (the UI and the tests are
+// single-threaded here), and the arrays are only scratch for the duration of one call.
+namespace {
+
+constexpr int kPeerBuckets = 256;
+int16_t       s_peer_head[kPeerBuckets];
+int16_t       s_peer_next[kMaxNodes];
+
+inline int peerBucket(const uint8_t pub[32]) { return (int)((pub[0] | ((uint32_t)pub[1] << 8)) & (kPeerBuckets - 1)); }
+
+void buildPeerIndex(const ContactStore& s) {
+    for (int b = 0; b < kPeerBuckets; ++b) s_peer_head[b] = -1;
+    for (size_t i = 0; i < s.count && i < kMaxNodes; ++i) {
+        if (contactKeyIncomplete(s.c[i].pub)) continue;   // the old rule: only a full key can hold unread
+        const int h  = peerBucket(s.c[i].pub);
+        s_peer_next[i] = s_peer_head[h];
+        s_peer_head[h] = (int16_t)i;
+    }
+}
+
+int peerIndex(const ContactStore& s, const uint8_t pub[32]) {
+    if (pub == nullptr) return -1;
+    for (int i = s_peer_head[peerBucket(pub)]; i >= 0; i = s_peer_next[i]) {
+        if (memcmp(s.c[i].pub, pub, sizeof(s.c[i].pub)) == 0) return (int)i;
+    }
+    return -1;
+}
+
+}  // namespace
+
 void unreadTotals(const MessageRing& r, const ReadState& rs, size_t channel_count, const DmRing& d,
                   const ContactStore& s, uint32_t* channel_unread, uint32_t* dm_unread) {
     uint32_t ch = 0;
     for (size_t i = 0; i < channel_count && i < kMaxChannels; i++) ch += unreadForChannel(r, rs, (uint8_t)i);
     // A DM thread's unread is counted against its contact row (dm_seen), so only peers IN the table can have
-    // any — the same answer dmThreadSummaries() puts on the cards, without a 64-entry summary array.
+    // any. S530 P5: build the peer index once, then walk the DM ring ONCE — no contactsFind in a loop over
+    // contacts, no ring scan per contact.
+    buildPeerIndex(s);
     uint32_t dm = 0;
-    for (size_t i = 0; i < s.count && i < kMaxContacts; i++) {
-        if (contactKeyIncomplete(s.c[i].pub)) continue;
-        dm += dmUnreadForPeer(d, s, s.c[i].pub);
+    for (size_t i = 0; i < d.count; ++i) {
+        const DmMessage* m = dmAt(d, i);
+        if (m == nullptr || m->outgoing) continue;   // our own DMs are never unread
+        const int ci = peerIndex(s, m->peer_pub);
+        if (ci >= 0 && m->seq > s.c[ci].dm_seen) ++dm;
     }
     if (channel_unread != nullptr) *channel_unread = ch;
     if (dm_unread != nullptr) *dm_unread = dm;
@@ -663,6 +704,7 @@ size_t dmDeletePeer(DmRing& r, ContactStore& s, const uint8_t pub[32]) {
         s.c[ci].dm_seen     = 0;
         s.c[ci].dm_seen_log = 0;
         s.c[ci].dm_log_next = 1;
+        s.serial++;   // S530 P5
     }
     return removed;
 }
@@ -706,6 +748,7 @@ uint32_t dmUnreadForPeer(const DmRing& r, const ContactStore& s, const uint8_t p
 void dmMarkPeerRead(const DmRing& r, ContactStore& s, const uint8_t pub[32]) {
     const int idx = contactsFind(s, pub);
     if (idx < 0) return;
+    if (s.c[idx].dm_seen != r.next_seq) s.serial++;   // S530 P5
     s.c[idx].dm_seen = r.next_seq;
 }
 
@@ -748,19 +791,50 @@ DmSummary dmSummaryForPeer(const DmRing& r, const ContactStore& s, const uint8_t
 size_t dmThreadSummaries(const DmRing& r, const ContactStore& s, DmSummary* out, size_t max_out) {
     if (out == nullptr) return 0;
     size_t n = 0;
-    // Walk the ring newest-first and take the FIRST message of each peer. A peer already taken has a LATER
-    // message than the current one, so it must be skipped: no extra table, just a second scan.
+    // S530 P5: newest-first, one pass. A peer already in `out` (at most max_out, 8 on the Chat page)
+    // is skipped; the summary is filled here instead of dmSummaryForPeer()+dmUnreadForPeer(), so this
+    // call does not scan the ring once per thread.
     for (size_t i = r.count; i > 0 && n < max_out; i--) {
         const DmMessage* m = dmAt(r, i - 1);
-        bool later = false;
-        for (size_t j = i; j < r.count; j++) {
-            if (samePub(dmAt(r, j)->peer_pub, m->peer_pub)) {
-                later = true;
+        if (m == nullptr) continue;
+        bool taken = false;
+        for (size_t j = 0; j < n; ++j) {
+            if (samePub(out[j].pub, m->peer_pub)) {
+                taken = true;
                 break;
             }
         }
-        if (later) continue;
-        out[n++] = dmSummaryForPeer(r, s, m->peer_pub);
+        if (taken) continue;
+
+        DmSummary sum;
+        memcpy(sum.pub, m->peer_pub, sizeof(sum.pub));
+        // The summary's contact/name rule is the old dmSummaryForPeer()'s: contactsFind() (which does
+        // see a restored prefix-only row), not the full-key unread index.
+        const int ci = contactsFind(s, m->peer_pub);
+        sum.has      = true;
+        sum.contact  = ci;
+        sum.name     = (ci >= 0 && s.c[ci].name[0] != '\0') ? s.c[ci].name : m->peer_name;
+        if (sum.name == nullptr || sum.name[0] == '\0') {
+            snprintf(sum.short_name, sizeof(sum.short_name), "%02x%02x%02x%02x", m->peer_pub[0],
+                     m->peer_pub[1], m->peer_pub[2], m->peer_pub[3]);
+            sum.name = sum.short_name;
+        }
+        sum.text   = m->text;
+        sum.ts     = m->local_ts ? m->local_ts : m->ts;
+        sum.unread = 0;
+        out[n++]   = sum;
+    }
+    // One more ring pass counts every shown thread's unread against its contact row (dm_seen). A thread
+    // whose contact left the table keeps 0, exactly as dmUnreadForPeer() says.
+    for (size_t i = 0; i < r.count; ++i) {
+        const DmMessage* m = dmAt(r, i);
+        if (m == nullptr || m->outgoing) continue;
+        for (size_t j = 0; j < n; ++j) {
+            if (!samePub(out[j].pub, m->peer_pub)) continue;
+            const int ci = out[j].contact;
+            if (ci >= 0 && m->seq > s.c[ci].dm_seen) ++out[j].unread;
+            break;
+        }
     }
     return n;
 }

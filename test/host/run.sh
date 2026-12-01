@@ -60,6 +60,7 @@ WIFIBOOT="$(mktemp /tmp/tm-wifi-boot.XXXXXX)"
 RXLOG="$(mktemp /tmp/tm-rx-log.XXXXXX)"
 MAPFOCUS="$(mktemp /tmp/tm-map-focus.XXXXXX)"
 FRAMESTATS="$(mktemp /tmp/tm-frame-stats.XXXXXX)"
+SCANP="$(mktemp /tmp/tm-scan-p.XXXXXX)"
 MAPPANEL="$(mktemp /tmp/tm-map-panel.XXXXXX)"
 RXPATH="$(mktemp /tmp/tm-rx-path.XXXXXX)"
 SCREENPOWER="$(mktemp /tmp/tm-screen-power.XXXXXX)"
@@ -69,7 +70,7 @@ RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -106,9 +107,9 @@ trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$STAT
 
 # The chat layout (S503): wrapping into lines, the visible window, and the seen-point read prefix. A fake 10 px
 # font goes through the same measure callback the device's real font uses.
-"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core -I ../../../firmware/src \
     test_layout.cpp \
-    ../../core/chat_layout.cpp \
+    ../../core/chat_layout.cpp ../../../firmware/src/ui/text_wrap.cpp \
     -o "$LAYOUT"
 "$LAYOUT"
 
@@ -237,9 +238,9 @@ g++ -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
 # visible and moves the view only at its edge, the menu rows per message kind, the name-to-node rule (a unique
 # full-key match only), the MeshCore reply prefix, and the Info sheet's lines — with "not kept after a restart"
 # for what a restored record does not carry.
-"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core -I ../../../firmware/src \
     test_chat_select.cpp \
-    ../../core/chat_select.cpp ../../core/chat_layout.cpp ../../core/chat_meta.cpp ../../core/chat_mentions.cpp ../../core/mc_store.cpp \
+    ../../core/chat_select.cpp ../../core/chat_layout.cpp ../../core/chat_meta.cpp ../../core/chat_mentions.cpp ../../core/mc_store.cpp ../../../firmware/src/ui/text_wrap.cpp \
     -o "$SELECT"
 "$SELECT"
 
@@ -646,6 +647,17 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
     test_frame_stats.cpp \
     -o "$FRAMESTATS"
 "$FRAMESTATS"
+
+# S530 round P: the scan fixes. Font offset prefix sums against the old walk on the six real blobs;
+# the O(L) wrap against the v129 body (long words, emoji, mentions, 160-byte texts); the one-pass clip;
+# focus by full key when the drawn order differs; the frozen order; the 30 s seen floor; and the
+# one-pass unread/summaries against the old functions on random stores, plus the unread cache key.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core -I ../../../firmware/src \
+    test_scan_p.cpp \
+    ../../core/chat_layout.cpp ../../core/mc_store.cpp ../../core/rptr_model.cpp ../../core/clock.cpp \
+    ../../../firmware/src/ui/text_wrap.cpp \
+    -o "$SCANP"
+"$SCANP"
 
 # S525: the power button's tap/hold rules (core/screen_power.h) and the goodbye phrase's id. A short tap toggles
 # on the RELEASE, a release with no press seen is ignored, a 250 ms hold gives PowerOff exactly ONCE (also while
