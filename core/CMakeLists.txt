@@ -79,6 +79,10 @@ idf_component_register(
          # (firmware/src/ui/text_wrap.cpp, compiled from that tree like sound_synth.cpp). The one
          # width rule the draw and the chat wrap share lives in emoji.cpp.
          "emoji.cpp" "../../firmware/src/ui/text_wrap.cpp"
+         # S529 M3: the Super key's emoji picker STATE (the arrows, category switch, RAM-only recent strip,
+         # insert-at-caret). emoji_picker.cpp here is OURS; ../../firmware/src/ui/emoji_picker.cpp is the
+         # L2's curated group list, compiled from that tree and never copied.
+         "emoji_picker.cpp" "../../firmware/src/ui/emoji_picker.cpp"
          # S514/EST-456: the node menu's Ping and Trace — the L2's status request reused, and upstream's
          # createTrace()/sendDirect() frame + its answer parser. Pure and bounds-checked, host-tested.
          "node_ops.cpp"

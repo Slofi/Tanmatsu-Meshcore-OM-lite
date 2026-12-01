@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "chrome.h"
+#include "emoji_sheet.h"     // S529 M4: the picker over a text page
 #include "launcher_page.h"   // textBaseline / drawText*: one home for baseline maths
 #include "text_edit.h"       // S529 I2: the sheet wraps by UTF-8 code point
 #include "tm_theme.h"
@@ -197,9 +198,20 @@ void drawSettings(Screen& s, const SettingsView& v) {
     // ---- the hint bar: this page's own keys; the six page keys live in the cluster on the right.
     // S516/EST-478: the diamond is SETTINGS in that cluster (the old `, settings` chip is gone), and inside
     // a sub-page it returns to the Settings root.
-    if (v.sub_page) {
+    // S529 M4: the picker is drawn over the page but under the bar, and it owns the bar while it is up. A text
+    // page shows "Super emoji" ONLY when the one field decision (fieldTakesEmoji) said this field takes one.
+    const bool picker_open = v.picker != nullptr && v.picker->open;
+    if (picker_open) {
+        drawEmojiSheet(s, *v.picker);
+        drawEmojiHintBar(s, tm::Page::Settings);
+    } else if (v.sub_page) {
         static const HintItem hints[] = {{"type", "write"}, {"Enter", "apply"}, {"esc", "back"}};
-        drawHintBar(s, tm::Page::Settings, hints, 3);
+        static const HintItem hints_emoji[] = {{"type", "write"}, {"Super", "emoji"}, {"Enter", "apply"},
+                                               {"esc", "back"}};
+        if (v.sub_emoji)
+            drawHintBar(s, tm::Page::Settings, hints_emoji, 4);
+        else
+            drawHintBar(s, tm::Page::Settings, hints, 3);
     } else if (v.volume_row) {
         // S514/EST-451: the Volume row adds '+' / '-'. The six-key page cluster leaves even less room than
         // the old five, so on this row the bar carries only the three keys that matter here.

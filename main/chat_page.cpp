@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "chrome.h"
+#include "emoji_sheet.h"     // S529 M3: the Super key's picker sheet
 #include "launcher_page.h"   // drawText* / textBaseline
 #include "nodes_page.h"      // drawTextClipped
 #include "tm_theme.h"
@@ -448,7 +449,12 @@ void drawChat(Screen& s, const ChatView& v) {
     // full bar since EST-482, so all five fit and none may be dropped.
     static const HintItem hints_list_dm[] = {{"Enter", "open"}, {"esc", "back"},      {"up/dn", "move"},
                                              {"l/r", "column"}, {"backspace", "delete"}};
-    static const HintItem hints_open[] = {{"Enter", "send"}, {"esc", "back"}, {"type", "write"}};
+    // S529 M3: the composer bar names Super = emoji. The width was measured on sans_hint11 (see the S529
+    // round M notes): the four chips fit the full 800 px bar, so none is dropped.
+    static const HintItem hints_open[] = {{"Enter", "send"}, {"esc", "back"}, {"type", "write"},
+                                          {"Super", "emoji"}};
+    // S529 M3: while the picker is up it owns the keys. S529 M4: the bar itself is drawEmojiHintBar(), the
+    // same one Settings/Nodes/RPTR use, so the sheet's keys are named once.
     // S515/EST-469: three states of the open chat, each with the keys that actually work there. Up/Down no
     // longer SCROLL — that was S503's "up/dn scroll". Up enters the selection box, and the box is what moves.
     // S524 r3: r replies and c copies the selected message, without opening the menu.
@@ -457,10 +463,18 @@ void drawChat(Screen& s, const ChatView& v) {
     static const HintItem hints_menu[] = {{"up/dn", "move"}, {"Enter", "choose"}, {"esc", "close"}};
     static const HintItem hints_info[] = {{"esc", "close"}};
     // S516/EST-481: mention mode has its own keys (and they are the ones that actually work: Enter picks, it
-    // does NOT send). Three chips, the same count as the normal composer's bar, so nothing is squeezed.
-    static const HintItem hints_mention[] = {{"up/dn", "choose"}, {"Enter", "pick"}, {"esc", "close"}};
+    // does NOT send). S529 M4: Super still opens the emoji picker while mentioning, so that chip is here too.
+    static const HintItem hints_mention[] = {{"up/dn", "choose"}, {"Enter", "pick"}, {"Super", "emoji"},
+                                             {"esc", "close"}};
+    // S529 M3: the sheet is drawn after the whole page (and above its menu/info sheets, which cannot be open
+    // together with it) but BEFORE the hint bar, so the picker's keys stay readable.
+    const bool picker_open = v.open && v.picker != nullptr && v.picker->open;
+    if (picker_open) drawEmojiSheet(s, *v.picker);
+
     // A DM thread types and sends exactly like a channel (EST-439), so the two open states share one hint bar.
-    if (!v.open && v.focus_col == mc::kColDms && v.dm_count > 0)
+    if (picker_open)
+        drawEmojiHintBar(s, tm::Page::Chat);
+    else if (!v.open && v.focus_col == mc::kColDms && v.dm_count > 0)
         drawHintBar(s, tm::Page::Chat, hints_list_dm, 5);
     else if (!v.open)
         drawHintBar(s, tm::Page::Chat, hints_list, 4);
@@ -471,9 +485,9 @@ void drawChat(Screen& s, const ChatView& v) {
     else if (v.sel >= 0)
         drawHintBar(s, tm::Page::Chat, hints_sel, 5);
     else if (v.mention_active)
-        drawHintBar(s, tm::Page::Chat, hints_mention, 3);
+        drawHintBar(s, tm::Page::Chat, hints_mention, 4);
     else
-        drawHintBar(s, tm::Page::Chat, hints_open, 3);
+        drawHintBar(s, tm::Page::Chat, hints_open, 4);
 }
 
 }  // namespace ui

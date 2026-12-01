@@ -46,6 +46,7 @@ RPTRASAN="$(mktemp /tmp/tm-rptr-asan.XXXXXX)"
 NODEOPS="$(mktemp /tmp/tm-node-ops.XXXXXX)"
 NODEOPSASAN="$(mktemp /tmp/tm-node-ops-asan.XXXXXX)"
 EMOJI="$(mktemp /tmp/tm-emoji.XXXXXX)"
+EMOJIPICK="$(mktemp /tmp/tm-emoji-pick.XXXXXX)"
 NODESFRESH="$(mktemp /tmp/tm-nodes-fresh.XXXXXX)"
 NODESFRESHASAN="$(mktemp /tmp/tm-nodes-fresh-asan.XXXXXX)"
 NODETABLE="$(mktemp /tmp/tm-node-table.XXXXXX)"
@@ -67,7 +68,7 @@ RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -392,6 +393,7 @@ PYORACLE
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core -I ../../core/ed25519 \
     test_rptr.cpp \
     ../../core/rptr_model.cpp ../../core/rptr_wire.cpp ../../core/chat_meta.cpp ../../core/mc_store.cpp \
+    ../../core/clock.cpp \
     ../../core/mc_wire.cpp ../../core/mc_crypto_psa.cpp ../../core/mc_identity.cpp ../../core/mc_dm.cpp \
     "$ED"/*.o \
     -lmbedcrypto \
@@ -408,6 +410,7 @@ done
     -I ../../core -I ../../core/ed25519 \
     test_rptr.cpp \
     ../../core/rptr_model.cpp ../../core/rptr_wire.cpp ../../core/chat_meta.cpp ../../core/mc_store.cpp \
+    ../../core/clock.cpp \
     ../../core/mc_wire.cpp ../../core/mc_crypto_psa.cpp ../../core/mc_identity.cpp ../../core/mc_dm.cpp \
     "$RPTRED"/*.o \
     -lmbedcrypto \
@@ -421,6 +424,7 @@ ASAN_OPTIONS=detect_leaks=1 "$RPTRASAN"
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core -I ../../core/ed25519 \
     test_node_ops.cpp \
     ../../core/node_ops.cpp ../../core/rptr_model.cpp ../../core/rptr_wire.cpp \
+    ../../core/mc_store.cpp ../../core/clock.cpp \
     ../../core/mc_wire.cpp ../../core/mc_crypto_psa.cpp ../../core/mc_identity.cpp \
     "$ED"/*.o \
     -lmbedcrypto \
@@ -431,6 +435,7 @@ ASAN_OPTIONS=detect_leaks=1 "$RPTRASAN"
     -I ../../core -I ../../core/ed25519 \
     test_node_ops.cpp \
     ../../core/node_ops.cpp ../../core/rptr_model.cpp ../../core/rptr_wire.cpp \
+    ../../core/mc_store.cpp ../../core/clock.cpp \
     ../../core/mc_wire.cpp ../../core/mc_crypto_psa.cpp ../../core/mc_identity.cpp \
     "$RPTRED"/*.o \
     -lmbedcrypto \
@@ -487,6 +492,15 @@ ASAN_OPTIONS=detect_leaks=1 "$NODEOPSASAN"
     ../../../firmware/src/ui/text_wrap.cpp \
     -o "$EMOJI"
 "$EMOJI"
+
+# S529 M3: the Super key's emoji picker — the L2's own five groups (compiled from firmware/src/ui/emoji_picker.cpp),
+# the grid moves, the row-end / Tab category switch, the RAM-only recent strip and insert-at-caret through
+# core/text_edit.h (including a byte cap that refuses the WHOLE emoji). ARMED: no picker existed before this round.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core -I ../../../firmware/src \
+    test_emoji_picker.cpp \
+    ../../core/emoji_picker.cpp ../../../firmware/src/ui/emoji_picker.cpp \
+    -o "$EMOJIPICK"
+"$EMOJIPICK"
 
 # NEW CONTACTS + STATUS ICONS + SCREEN OFF (S515/EST-461, S516/EST-482): the top-bar icon mask from the SAME counters the chat
 # list's badges use, the favourites -> fresh -> rest order, the ack rules (a key landing, a 1.5 s rest, page

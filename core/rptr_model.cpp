@@ -6,11 +6,22 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "clock.h"      // S529 M2: plausible(), the one "is this an epoch at all" rule
+#include "mc_store.h"   // S529 M2: formatAge(), the NODES/HEARD ago formatter reused by the RPTR rows
+
 namespace om {
 namespace rptr {
 namespace {
 
 bool samePrefix(const uint8_t* a, const uint8_t* b) { return memcmp(a, b, 6) == 0; }
+
+// The row's name, or its 3-byte prefix when it has none — the same string the page draws.
+void rowName(const Found& f, char* out, size_t cap) {
+  if (f.name[0] != '\0')
+    snprintf(out, cap, "%s", f.name);
+  else
+    snprintf(out, cap, "%02x%02x%02x", f.prefix[0], f.prefix[1], f.prefix[2]);
+}
 
 }  // namespace
 
@@ -109,6 +120,7 @@ void FoundList::begin(uint32_t tagSeed, uint32_t nowMs) {
   listening = true;
   scanned = true;   // S526 rE: the header keeps saying "· N answered" after the window closes
   startedMs = nowMs;
+  this->nowMs = nowMs;
   tag = tagSeed;
   refusedCount = 0;   // S526 rG: a new scan rebuilds the list, so the refusal ledger starts empty
   ++serial;
@@ -122,40 +134,111 @@ int FoundList::indexOf(const uint8_t* prefix6) const {
   return -1;
 }
 
+// S529 M2: the ONE comparable time is an AGE in seconds. A scan answer's source is monotonic millis since
+// boot (its arrival); a contact's is its epoch heardAt. Only the wall clock can turn epoch into an age, and
+// only when it is plausible. With an unset clock the contact source is simply absent — never a false "now"
+// from 1970. A 60 s future slack absorbs clock rounding; a farther-future heardAt is ignored like a broken one.
+uint32_t heardAgeSeconds(const Found& f, uint32_t nowEpoch, uint32_t nowMs) {
+  uint32_t best = kNeverHeard;
+  if (f.scanAnswer) {
+    // millis_t wraps after 49 days; the signed difference is the correct elapsed time across the wrap.
+    int32_t elapsed = (int32_t)(nowMs - f.scanMs);
+    if (elapsed < 0) elapsed = 0;
+    best = (uint32_t)elapsed / 1000u;
+  }
+  // A contact stored while the clock was at 1970 must not become "20000d ago" once the clock is real, so a
+  // past heardAt is used only within ten years. The floor 2024-01-01 makes "3 h before the floor" legitimate,
+  // which is why `heardAt` itself is not required to pass plausible(); the AGE is the sanity check instead.
+  constexpr uint32_t kMaxContactAgeS = 10u * 365u * 24u * 3600u;
+  if (f.heardAt != 0 && om::clock::plausible(nowEpoch)) {
+    uint32_t age = kNeverHeard;
+    if (f.heardAt <= nowEpoch) {
+      const uint32_t diff = nowEpoch - f.heardAt;
+      if (diff <= kMaxContactAgeS) age = diff;
+    } else if (f.heardAt - nowEpoch <= 60u) {
+      age = 0;   // a second or a minute of clock rounding, not a future timestamp to trust
+    }
+    // else: clearly in the future, so this clock/contact pair proves nothing (age stays "never")
+    if (age < best) best = age;
+  }
+  return best;
+}
+
+void heardAgoText(const Found& f, uint32_t nowEpoch, uint32_t nowMs, char* out, size_t cap) {
+  if (out == nullptr || cap == 0) return;
+  const uint32_t age = heardAgeSeconds(f, nowEpoch, nowMs);
+  if (age == kNeverHeard) {
+    snprintf(out, cap, "never");
+    return;
+  }
+  if (age < 60) {
+    snprintf(out, cap, "just now");
+    return;
+  }
+  // The NODES/HEARD formatter, unchanged: its thresholds and words are the app's one "time ago" grammar.
+  // formatAge() takes epochs; feed it a synthetic pair whose difference is exactly `age`.
+  char words[16];
+  mc::formatAge(age + 1u, 1u, words, sizeof(words));
+  snprintf(out, cap, "%s ago", words);
+}
+
 namespace {
 
-// The ONE order's group: current-scan answers first, then favourites, then every other contact.
-int orderGroup(const Found& f) {
-  if (f.scanAnswer) return 0;
-  if (f.favourite) return 1;
-  return 2;
+// The DISPLAY order: newest heard first (smallest age); never-heard rows last; then by name (the name the
+// page draws, so a nameless row uses its hex prefix); prefix is the final deterministic tie-break.
+bool orderBefore(const Found& a, const Found& b, uint32_t nowEpoch, uint32_t nowMs) {
+  const uint32_t aa = heardAgeSeconds(a, nowEpoch, nowMs);
+  const uint32_t ab = heardAgeSeconds(b, nowEpoch, nowMs);
+  if (aa != ab) return aa < ab;   // kNeverHeard is the largest value, so it lands last
+  char na[40], nb[40];
+  rowName(a, na, sizeof(na));
+  rowName(b, nb, sizeof(nb));
+  const int by_name = strcmp(na, nb);
+  if (by_name != 0) return by_name < 0;
+  return memcmp(a.prefix, b.prefix, 6) < 0;   // duplicate names still have one order
 }
 
-bool orderBefore(const Found& a, const Found& b) {
-  const int ga = orderGroup(a), gb = orderGroup(b);
-  if (ga != gb) return ga < gb;
-  if (ga == 0) {
-    // Strongest signal first. An answer with no signal reading is weaker than any measured one.
-    if (a.hasSignal != b.hasSignal) return a.hasSignal;
-    if (a.hasSignal && a.signalDbm != b.signalDbm) return a.signalDbm > b.signalDbm;
-  } else {
-    // Favourites and plain contacts: newest heard first. 0 is "never heard", so it sorts last.
-    if (a.heardAt != b.heardAt) return a.heardAt > b.heardAt;
-  }
-  return memcmp(a.prefix, b.prefix, 6) < 0;   // deterministic, and prefixes are unique
-}
-
-// S526 rG (1a): is a contact STRICTLY higher priority than another? Group first (favourite beats plain), then
-// last heard. A tie never evicts: "a higher-priority contact may replace a lower-priority row", not an equal.
+// S526 rG (1a): is a contact STRICTLY higher priority than another for a place in the 64 rows? Favourite
+// beats plain, then last heard. A tie never evicts. This is EVICTION order, deliberately NOT display order.
 bool contactHigher(bool favA, uint32_t heardA, bool favB, uint32_t heardB) {
   if (favA != favB) return favA;
   return heardA > heardB;
 }
 
+// The lowest-priority contact-only row: never a scan answer, a plain contact before a favourite, the oldest
+// heard first, then the largest prefix (exactly the old "last row of the sorted groups" victim). Returns -1
+// when every row answered the scan.
+int evictionVictim(const Found* rows, int count) {
+  int victim = -1;
+  for (int i = 0; i < count; ++i) {
+    if (rows[i].scanAnswer) continue;
+    if (victim < 0) {
+      victim = i;
+      continue;
+    }
+    const Found& c = rows[i];
+    const Found& v = rows[victim];
+    if (c.favourite != v.favourite) {
+      if (!c.favourite) victim = i;   // a plain contact is always the lower priority
+    } else if (c.heardAt != v.heardAt) {
+      if (c.heardAt < v.heardAt) victim = i;   // older heard = lower
+    } else if (memcmp(c.prefix, v.prefix, 6) > 0) {
+      victim = i;   // matches the old sorted-order final tie-break
+    }
+  }
+  return victim;
+}
+
 }  // namespace
 
 void FoundList::sort() {
-  std::sort(rows, rows + count, orderBefore);
+  std::sort(rows, rows + count,
+            [this](const Found& a, const Found& b) { return orderBefore(a, b, clockEpoch, nowMs); });
+}
+
+void FoundList::sortNow(uint32_t nowMsAt) {
+  nowMs = nowMsAt;
+  sort();
 }
 
 bool FoundList::refusalShouldLog(const uint8_t* prefix6) {
@@ -283,19 +366,13 @@ AddOutcome FoundList::addAnswer(const uint8_t* key, int keyLen, const char* name
                                 int8_t in4, bool hasSignal, int8_t signalDbm, uint8_t hops, uint32_t nowMs) {
   AddOutcome out;
   if (key == nullptr || keyLen <= 0) return out;
-  (void)nowMs;   // arrival millis is not part of the order any more (the answer group sorts by signal)
+  this->nowMs = nowMs;   // the one monotonic instant this update is aged against
   int at = indexOf(key);   // compares the first six bytes, whatever the key length
   if (at < 0) {
     if (count >= kMaxFound) {
-      // S526 rE (b): a SCAN ANSWER always gets a row. The lowest-priority row is the LAST one in the one
-      // order; it is evicted only when it is contact-only. An answer never evicts another answer.
-      int victim = -1;
-      for (int i = count - 1; i >= 0; --i) {
-        if (!rows[i].scanAnswer) {
-          victim = i;
-          break;
-        }
-      }
+      // S526 rE (b): a SCAN ANSWER always gets a row. The victim comes from the SEPARATE eviction order
+      // (plain before favourite, oldest heard first), never from the display order and never another answer.
+      const int victim = evictionVictim(rows, count);
       if (victim < 0) return out;   // every row is a current-scan answer: refuse rather than lie
       memcpy(out.evictedPrefix, rows[victim].prefix, 6);
       out.evicted = true;
@@ -327,6 +404,7 @@ AddOutcome FoundList::addAnswer(const uint8_t* key, int keyLen, const char* name
   if (hasSignal) f.signalDbm = signalDbm;
   f.hops = hops;
   f.scanAnswer = true;   // this row answered the scan that is open now
+  f.scanMs = nowMs;      // S529 M2: this answer's arrival on the monotonic timeline
   sort();
   ++serial;
   out.at = indexOf(key);
@@ -337,19 +415,13 @@ AddOutcome FoundList::upsertContact(const uint8_t* key, const char* name, bool f
                                     uint32_t nowMs) {
   AddOutcome out;
   if (key == nullptr) return out;
-  (void)nowMs;
+  this->nowMs = nowMs;
   int at = indexOf(key);
   if (at < 0) {
     if (count >= kMaxFound) {
-      // S526 rG (1a): the list is sorted, so the LAST contact-only row is the lowest-priority contact. A
-      // strictly higher-priority new contact may take its place; a scan answer is never a victim.
-      int victim = -1;
-      for (int i = count - 1; i >= 0; --i) {
-        if (!rows[i].scanAnswer) {
-          victim = i;
-          break;
-        }
-      }
+      // S526 rG (1a): the lowest-priority CONTACT-ONLY row is the victim, from the separate eviction order.
+      // A strictly higher-priority new contact may take its place; a scan answer is never a victim.
+      const int victim = evictionVictim(rows, count);
       if (victim < 0) return out;   // every row answered the scan: a contact may not push one out
       if (!contactHigher(favourite, heardAt, rows[victim].favourite, rows[victim].heardAt)) return out;
       memcpy(out.evictedPrefix, rows[victim].prefix, 6);
@@ -2356,11 +2428,14 @@ int cliName(char* out, size_t cap, const char* name, bool positionShared) {
   const size_t len = strlen(name);
   const size_t max = positionShared ? (size_t)kNameSharedMax : (size_t)kNameMax;
   if (len > max) return 0;
-  // The repeater itself refuses the seven characters its own isValidName forbids (CommonCLI.cpp:27-33); anything
-  // outside printable ASCII would be a JSON/UTF-8 surprise in its prefs, so the field's rules are enforced here.
+  // The repeater refuses only the seven characters its own isValidName forbids (CommonCLI.cpp:27-33). MeshCore
+  // names are UTF-8 (AdvertDataParser::isValidName checks `u < 0x20 || u == 0x7F`, then those seven ASCII
+  // bytes), so a 4-byte emoji is a legitimate name character. S529 M4: the cap above is BYTES, exactly as the
+  // repeater's `node_name[32]` is; the editor refuses the WHOLE emoji when it would cross that cap, so a half
+  // UTF-8 sequence can never reach `set name`.
   for (size_t i = 0; i < len; i++) {
-    const char c = name[i];
-    if (c < 0x20 || c > 0x7E) return 0;
+    const unsigned char c = (unsigned char)name[i];
+    if (c < 0x20 || c == 0x7F) return 0;
     if (c == '[' || c == ']' || c == '\\' || c == ':' || c == ',' || c == '?' || c == '*') return 0;
   }
   const int n = snprintf(out, cap, "set name %s", name);

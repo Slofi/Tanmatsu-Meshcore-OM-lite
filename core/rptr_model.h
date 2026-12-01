@@ -147,14 +147,28 @@ struct Found {
   bool hasSignal = false;            // S525: WE measured how we heard it, in dBm (our SNR is a misread)
   int8_t signalDbm = 0;
   uint8_t hops = 0;                  // path length of the answer (0: it came straight to us)
-  // S526 rE: the list's ONE order (FoundList::sort). `scanAnswer` marks a row from the CURRENT scan: those
-  // come first, strongest signal first. `favourite` and `heardAt` come from the contact table and order the
-  // contact-only rows after the answers (favourites, then the newest heard). These fit the three bytes that
-  // were already padding before the aligned uint32, so Found stays 84 B and 64 rows cost exactly +4032 B.
+  // S529 round M: the DISPLAY order is one rule now — when we last heard the repeater, newest first.
+  // `scanAnswer`/`scanMs` is this session's answer arrival (monotonic millis, never the wall clock);
+  // `heardAt` is the contact table's epoch seconds. They are compared as AGES against one now (see
+  // heardAgeSeconds()), so an unset device clock can never turn a 1970 timestamp into "just now".
+  // `favourite` no longer affects the display order; it still protects a row from eviction (evictionOrder).
   bool scanAnswer = false;           // this row answered the scan that is (or just was) open
   bool favourite = false;            // Contact::favourite, refreshed by mergeContacts()
-  uint32_t heardAt = 0;              // the contact's own heard_at (epoch s), newest first
+  uint32_t heardAt = 0;              // the contact's own heard_at (epoch s); 0 = never heard
+  uint32_t scanMs = 0;               // monotonic millis when this row's current-scan answer arrived
 };
+
+// Sentinel from heardAgeSeconds(): this row has never been heard, so it sorts last and draws "never".
+constexpr uint32_t kNeverHeard = 0xFFFFFFFFu;
+// The age (seconds) of the NEWEST source: a scan answer's monotonic arrival or the contact's heardAt.
+// Contact time is used only while the wall clock is PLAUSIBLE (om::clock, >= 2024-01-01): with an unset
+// clock the app runs at 1970, and subtracting a real heardAt from it would underflow into a false "now".
+// A future heardAt within kFutureSlack is treated as 0 (a second's clock rounding); a farther one is
+// ignored, exactly like an implausible one.
+uint32_t heardAgeSeconds(const Found& f, uint32_t nowEpoch, uint32_t nowMs);
+// The row's "time ago" words: "just now", "2m ago", "3h ago", "1d ago", or "never". It reuses
+// mc::formatAge() (the NODES/HEARD formatter) for every threshold above a minute.
+void heardAgoText(const Found& f, uint32_t nowEpoch, uint32_t nowMs, char* out, size_t cap);
 
 // What one addAnswer()/upsertContact() did. `at` is the row's index in the ONE order, or -1 when the row was
 // refused. `evicted` names the contact-only row a scan answer pushed out (the shell logs it: never silent).
@@ -177,8 +191,19 @@ struct FoundList {
   uint32_t serial = 0;       // bumps on every change, so the shell knows to redraw
   uint8_t refused[kMaxRefused][6] = {};
   int refusedCount = 0;
+  // The wall clock (epoch s) of the most recent sort; 0/implausible means contact heardAt values are not
+  // comparable to the monotonic scan-answer arrival, so they are treated as "never heard" until the clock
+  // is set. The shell sets it from time_source::epochNow() before every add/merge/draw sort.
+  uint32_t clockEpoch = 0;
+  uint32_t nowMs = 0;        // the monotonic instant of the most recent sort
 
   void begin(uint32_t tagSeed, uint32_t nowMs);
+  // The wall clock of the NEXT sort. Safe to call every pass: an implausible value simply disables the
+  // contact-time half of the order until the clock is real.
+  void setClock(uint32_t nowEpoch) { clockEpoch = nowEpoch; }
+  // Re-sort for the CURRENT instant (draw path): ages advance and a clock that just became real changes
+  // whether contact heardAt values are comparable.
+  void sortNow(uint32_t nowMsAt);
   // One SCAN answer. The row is found by prefix; a new one is appended, and when the list is full it REPLACES
   // the lowest-priority contact-only row (never another scan answer). Returns the row's index in the ONE order,
   // or -1 when even that is impossible (every row is an answer).
@@ -198,8 +223,9 @@ struct FoundList {
   int answeredCount() const;
   // S526 rG (1c): repeater contacts + scan answers not in contacts, counted once by key.
   int totalRepeaters(int contactRepeaters) const;
-  // THE one place the order is decided: current-scan answers (strongest signal first), then favourites, then
-  // the other contacts by last heard (newest first); prefix is the deterministic final tie-break.
+  // THE one DISPLAY order: newest heard first (see heardAgeSeconds), never-heard rows last, then by name.
+  // Favourites do NOT change this order. The 64-row eviction order is separate (evictionVictim) and still
+  // protects favourites and never evicts a scan answer.
   void sort();
   // "N found" for the header ("listening, 2 found" while the window is open).
   void stateText(char* out, size_t cap) const;

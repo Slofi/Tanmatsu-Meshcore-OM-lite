@@ -48,9 +48,9 @@ bool channelKeyToBase64(const uint8_t key[kKeyBytes], char* out, size_t cap);
 // The L2's decoder. False on a bad character, a short key, a key longer than 16 bytes, or a NULL text.
 bool channelKeyFromBase64(const char* text, uint8_t out[kKeyBytes]);
 
-// A local label: 1..31 bytes of printable ASCII, no leading/trailing space. (The L2 only refuses an
-// empty name; the editor's own rules keep it printable, and this is the check a pasted/restored value
-// needs.)
+// A local label: 1..31 BYTES of UTF-8 text, no control byte, no leading/trailing space. (The L2 only refuses
+// an empty name; the editor's own rules keep it printable, and this is the check a pasted/restored value
+// needs.) S529 M4: a channel label is local-only, so a 4-byte emoji is allowed while the 31-byte cap stays.
 bool channelLabelValid(const char* name);
 
 // The same key already in the table? (Duplicate refusal.)

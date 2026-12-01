@@ -11,6 +11,8 @@ idf_component_register(
         "font.cpp"
         # S514/EST-457: the emoji subset blob (tools/mkemoji_subset.py) handed to core/emoji.cpp.
         "emoji_blob.cpp"
+        # S529 M3: the Super key's picker sheet (state in core/emoji_picker.*, host-tested).
+        "emoji_sheet.cpp"
         "screen.cpp"
         "launcher_page.cpp"
         "radio_link.cpp"

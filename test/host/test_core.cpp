@@ -379,6 +379,13 @@ void test_symbol_keys_route_and_are_not_swallowed() {
   CHECK_EQ(tm::key_code(tm::Key::Up), 4);
   CHECK_EQ(tm::key_code(tm::Key::Down), 5);
   CHECK_EQ(tm::key_code(tm::Key::Enter), 13);
+  // S529 M3: the super/Tanmatsu-logo key is a PROVISIONAL table entry: 14 by the BSP enum's own order. The
+  // glass log (`[key] nav key=14`) is what confirms the physical key; until then nothing else may guess.
+  CHECK(strcmp(tm::key_name(tm::Key::Super), "super") == 0);
+  CHECK_EQ(tm::key_code(tm::Key::Super), 14);
+  CHECK(tm::key_from_code(14) == tm::Key::Super);
+  CHECK_EQ(tm::is_symbol(tm::Key::Super), false);
+  CHECK_EQ(tm::page_for_symbol(tm::Key::Super) == tm::Page::Count, true);
   // keys NOT yet pressed on the glass must still be placeholders, and a placeholder is never a key
   CHECK_EQ(tm::key_code(tm::Key::Left), tm::kUnlogged);
   CHECK_EQ(tm::key_code(tm::Key::Right), tm::kUnlogged);

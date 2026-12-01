@@ -6,6 +6,7 @@
 
 #include "chrome.h"
 #include "chat_meta.h"       // S525: signalText / signalDbmFromSnrX10, the ONE dBm label for OUR reading
+#include "emoji_sheet.h"     // S529 M4: the picker over the search bar
 #include "launcher_page.h"   // drawText* / textBaseline
 #include "map_nodes.h"       // S515/EST-466: positionDrawable, the Map row's state
 #include "node_menu.h"       // S514/EST-455: the rows the node menu offers
@@ -343,12 +344,18 @@ void drawNodes(Screen& s, const NodesView& v) {
     }
     static const HintItem hints_list[] = {{"<>", "view"}, {"Enter", "menu"}, {"s", "search"},
                                           {"esc", "back"}, {"f", "fav", false}, {"a", "adv"}};
-    static const HintItem hints_search[] = {{"type", "search"}, {"dn", "list"}, {"esc", "clear/back"}};
+    // S529 M4: the search is free text, so Super opens the picker there and the bar says so. Other Nodes
+    // states do not type, so they carry no chip.
+    static const HintItem hints_search[] = {{"type", "search"}, {"Super", "emoji"}, {"dn", "list"},
+                                            {"esc", "clear/back"}};
     static const HintItem hints_menu[]   = {{"up/dn", "move"}, {"Enter", "choose"}, {"esc", "close"}};
-    if (v.menu_open)
+    if (v.picker != nullptr && v.picker->open) {
+        drawEmojiSheet(s, *v.picker);
+        drawEmojiHintBar(s, tm::Page::Nodes);
+    } else if (v.menu_open)
         drawHintBar(s, tm::Page::Nodes, hints_menu, 3);
     else if (v.search_focused)
-        drawHintBar(s, tm::Page::Nodes, hints_search, 3);
+        drawHintBar(s, tm::Page::Nodes, hints_search, 4);
     else {
         HintItem bar[6];
         for (int i = 0; i < 6; ++i) bar[i] = hints_list[i];

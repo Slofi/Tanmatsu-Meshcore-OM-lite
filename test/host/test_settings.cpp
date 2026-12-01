@@ -71,7 +71,11 @@ void test_name_chars() {
   CHECK(!tm::nodeNameCharAllowed('*'));
   CHECK(!tm::nodeNameCharAllowed('\x1f'));   // a control byte
   CHECK(!tm::nodeNameCharAllowed('\x7f'));
-  CHECK(!tm::nodeNameCharAllowed('\xc5'));   // a UTF-8 lead byte: the L2's rule is printable ASCII
+  // S529 M4: MeshCore names are UTF-8 (the L2's own check only refuses <0x20, 0x7F and the seven ASCII
+  // characters), so a 4-byte emoji's bytes are allowed and the picker can put one in our own node name.
+  CHECK(tm::nodeNameCharAllowed('\xF0'));
+  CHECK(tm::nodeNameCharAllowed('\x9F'));
+  CHECK(tm::nodeNameCharAllowed('\xC5'));    // a UTF-8 lead byte (the old rule refused it)
 }
 
 void test_name_trim_and_length() {
@@ -111,6 +115,23 @@ void test_name_trim_and_length() {
   CHECK(!tm::nodeNameApply("bad*name", applied, sizeof(applied)));
   CHECK(!tm::nodeNameApply(max32, applied, sizeof(applied)));
   CHECK_STR(applied, "TNMT (SI)");   // a rejected draft never overwrites the confirmed one
+
+  // S529 M4: a 4-byte emoji survives nodeNameApply byte-for-byte; the cap is BYTES, so 27 + 4 = 31 fits and
+  // 28 + 4 = 32 is refused (the picker's text::insert refuses the WHOLE emoji before it gets this far).
+  CHECK(tm::nodeNameApply("A\xF0\x9F\x98\x80", applied, sizeof(applied)));
+  CHECK_EQ(strlen(applied), 5u);
+  CHECK(memcmp(applied, "A\xF0\x9F\x98\x80", 6) == 0);
+  char emoji31[32];
+  memset(emoji31, 'A', 27);
+  memcpy(emoji31 + 27, "\xF0\x9F\x98\x80", 4);
+  emoji31[31] = '\0';
+  CHECK(tm::nodeNameApply(emoji31, applied, sizeof(applied)));
+  CHECK_EQ(strlen(applied), 31u);
+  char emoji32[33];
+  memset(emoji32, 'A', 28);
+  memcpy(emoji32 + 28, "\xF0\x9F\x98\x80", 4);
+  emoji32[32] = '\0';
+  CHECK(!tm::nodeNameApply(emoji32, applied, sizeof(applied)));
 
   CHECK_STR(tm::kDefaultNodeName, "TNMT (SI)");
   CHECK_EQ(tm::kNodeNameMaxBytes, 31);

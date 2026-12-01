@@ -111,7 +111,10 @@ bool channelLabelValid(const char* name) {
     size_t n = 0;
     while (name[n] != 0) {
         const unsigned char u = (unsigned char)name[n];
-        if (u < 0x20 || u > 0x7E) return false;
+        // S529 M4: a channel label is a LOCAL display string (McChannel::name[32]); it is never hashed and
+        // never sent as a name, so UTF-8 is safe here. Only a control byte is refused. The cap stays 31
+        // BYTES, so the picker refuses a 4-byte emoji that does not fit whole instead of cutting it.
+        if (u < 0x20 || u == 0x7F) return false;
         ++n;
     }
     if (n == 0 || n > kChannelLabelMax) return false;

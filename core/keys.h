@@ -30,7 +30,7 @@ namespace tm {
 
 enum class Key : uint16_t {
   None = 0,
-  Up, Down, Left, Right, Home, End, Enter, Esc, Backspace, Tab,
+  Up, Down, Left, Right, Home, End, Enter, Esc, Super, Backspace, Tab,
   SymX, SymTriangle, SymSquare, SymCircle, SymCloud, SymDiamond,
   VolUp, VolDown,
   Char,
@@ -70,6 +70,11 @@ constexpr KeyEntry kKeys[] = {
     {Key::End, "end", kUnlogged},
     {Key::Enter, "enter", 13},      // [key] nav key=13
     {Key::Esc, "esc", kUnlogged},
+    // S529 M3: the Tanmatsu-logo "super" key is BSP_INPUT_NAVIGATION_KEY_SUPER, 14 by the enum's own order
+    // (badge-bsp/bsp/input.h:170). It has NEVER appeared in a device log, so this is PROVISIONAL exactly like
+    // F1 was: the table fills the number, mapKey() resolves it through this table, and the `[key] nav key=14`
+    // line on the glass is what confirms it. A wrong guess can only make an unknown key inert, never fake one.
+    {Key::Super, "super", 14},      // PROVISIONAL: [key] nav key=14 (to be confirmed on the glass)
     {Key::Backspace, "backspace", kUnlogged},
     // S524 r8: Tab arrives as a NAVIGATION event AND as keyboard ASCII 9 (badge_bsp_input.c:267-269, :373).
     // mapKey() keeps the keyboard copy only, the same rule Backspace already follows, so one press is one move.

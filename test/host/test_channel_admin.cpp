@@ -155,19 +155,32 @@ void test_base64() {
   char tiny[8];
   CHECK(!meshcore::channelKeyToBase64(key, tiny, sizeof(tiny)));
 
-  // A local label: 1..31 printable, no air at either end.
+  // A local label: 1..31 BYTES of UTF-8, no control byte, no air at either end.
   CHECK(meshcore::channelLabelValid("Public"));
   CHECK(!meshcore::channelLabelValid(""));
   CHECK(!meshcore::channelLabelValid(" lead"));
   CHECK(!meshcore::channelLabelValid("trail "));
   CHECK(!meshcore::channelLabelValid("tab\there"));
   CHECK(meshcore::channelLabelValid("Don't Panic"));
+  // S529 M4: a channel label is local-only, so a 4-byte emoji is valid when the whole sequence fits 31 bytes.
+  CHECK(meshcore::channelLabelValid("Public \xF0\x9F\x98\x80"));
   char longname[40];
   memset(longname, 'a', sizeof(longname));
   longname[32] = 0;
   CHECK(!meshcore::channelLabelValid(longname));   // 32 bytes
   longname[31] = 0;
   CHECK(meshcore::channelLabelValid(longname));    // 31 bytes
+  // 27 ASCII + a 4-byte emoji = 31 fits; 28 + 4 = 32 is refused (the picker would refuse the whole emoji).
+  char emoji31[32];
+  memset(emoji31, 'a', 27);
+  memcpy(emoji31 + 27, "\xF0\x9F\x98\x80", 4);
+  emoji31[31] = 0;
+  CHECK(meshcore::channelLabelValid(emoji31));
+  char emoji32[33];
+  memset(emoji32, 'a', 28);
+  memcpy(emoji32 + 28, "\xF0\x9F\x98\x80", 4);
+  emoji32[32] = 0;
+  CHECK(!meshcore::channelLabelValid(emoji32));
 }
 
 // ---------------------------------------------------------------------------------- 4. duplicate refusal

@@ -43,11 +43,13 @@ extern "C" {
 #include "emoji_blob.h"
 #include "launcher_page.h"
 #include "chat_page.h"           // step 4: the Chat page
+#include "emoji_sheet.h"         // S529 M3: the picker's grid size is the sheet's own arithmetic
 #include "chat_mentions.h"       // S516/EST-481: the drawn "@Name" form (the page, the composer)
 #include "chrome.h"               // status bar, page head, hint bar: one home
 #include "nodes_page.h"          // step 4: the Nodes page
 #include "nodes_search.h"        // S514/EST-449: the Nodes search (matcher, count, focus rules)
 #include "text_edit.h"           // S526 rG: ONE cursor/UTF-8 model for every text field
+#include "emoji_picker.h"        // S529 M3: the Super key's emoji picker (pure state, host-tested)
 #include "node_menu.h"           // S514/EST-455: the per-node actions + the favourite notice/focus rule
 #include "nodes_fresh.h"         // S515/EST-461: the NEW contact's frozen order + ack (pure, host-tested)
 #include "node_view.h"           // S515/EST-465: the Nodes page's All / Radio / Archive filter
@@ -1124,6 +1126,29 @@ enum : uint16_t {
 };
 enum class ChatSub : uint8_t { None = 0, Channel, Scope, AddKey, KeyShown };
 enum class ChatField : uint8_t { None = 0, Tag, KeyName, KeyB64, ScopeRegion, Rename, NodeName };
+
+// S529 M4: the two maps from the app's own field selectors to core/emoji_picker.h's Field. The DECISION
+// ("does this field take an emoji?") stays emoji::fieldTakesEmoji(); these only say WHICH field the live
+// caret is in, so the key handler, the drawer and the hint bar cannot drift apart.
+static om::emoji::Field emojiFieldForChatField(ChatField f) {
+    switch (f) {
+        case ChatField::NodeName:    return om::emoji::Field::NodeName;
+        case ChatField::Rename:
+        case ChatField::KeyName:     return om::emoji::Field::ChannelName;
+        case ChatField::Tag:         return om::emoji::Field::ChannelTag;
+        case ChatField::KeyB64:      return om::emoji::Field::ChannelKey;
+        case ChatField::ScopeRegion: return om::emoji::Field::RegionName;
+        default:                     return om::emoji::Field::None;
+    }
+}
+static om::emoji::Field emojiFieldForRptrRow(int row) {
+    if (row == (int)om::rptr::SetRow::Name) return om::emoji::Field::RptrName;
+    if (row == (int)om::rptr::SetRow::Owner) return om::emoji::Field::RptrOwner;
+    if (row == (int)om::rptr::SetRow::Position) return om::emoji::Field::Position;
+    if (row == (int)om::rptr::SetRow::AdminPassword) return om::emoji::Field::Password;
+    if (om::rptr::setRowRangeText(row) != nullptr) return om::emoji::Field::Numeric;
+    return om::emoji::Field::None;
+}
 enum class ConfirmTarget : uint8_t { Name = 0, RemoveChannel, ShowKey, RemoveContact, ClearContacts, ForgetRptr,
                                      DeleteEverywhere, ClearRadio, RemoveFromRadio,
                                      RptrSetting,    // EST-470: one sheet for every safe setting
@@ -1136,7 +1161,11 @@ enum class ConfirmTarget : uint8_t { Name = 0, RemoveChannel, ShowKey, RemoveCon
 // these are only where the cursor and the typed password are.
 int          g_rptr_mode      = 0;    // 0 list, 1 login, 2 status (matches om::ui::RptrMode)
 int          g_rptr_focus     = 0;
-// S526 rE: the list re-sorts as answers arrive (answers > favourites > contacts), so the cursor is held by
+// S529 M1: a page ENTRY starts the list at row 0. Map › Manage is the one deliberate landing on a NAMED row,
+// so it raises this flag before goPage(); the entry handler consumes it. A logged-in session is not thrown
+// away (g_rptr_mode stays), but its list position resets like any other entry.
+bool         g_rptr_keep_focus_on_entry = false;
+// S526 rE: the list re-sorts as answers arrive (newest heard first, S529 M2), so the cursor is held by
 // the row's key prefix. g_rptr_focus is only the index into the CURRENT order; it is re-resolved from the
 // prefix on every key and every draw, and loginStartByKey() resolves the same prefix, so the row shown is the
 // repeater logged in to.
@@ -1184,6 +1213,13 @@ om::rptr::Settings g_rptr_set_copy;                  // main task only: one copy
 // leaving the view drops it. It is never persisted and never holds a password.
 bool         g_rptr_enter_pending = false;
 int          g_rptr_enter_row = -1;
+
+// S529 M3/M4: the Super key's emoji picker. One RAM-only state for the whole app; its recent list is
+// deliberately never written to NVS. S529 M4: `g_emoji_target` is the ACTIVE field the picker was opened on
+// (core/emoji_picker.h's Field), so Enter can insert into that field's own buffer and the one field decision
+// is made in one place.
+om::emoji::Picker g_emoji_picker;
+om::emoji::Field  g_emoji_target = om::emoji::Field::None;
 
 ChatSub     g_chat_sub         = ChatSub::None;
 ChatField   g_chat_field       = ChatField::None;
@@ -1587,6 +1623,9 @@ tm::Key mapKey(const bsp_input_event_t& ev) {
         // cursor model; outside a field they are inert (the old Home -> Esc convenience is retired).
         case BSP_INPUT_NAVIGATION_KEY_HOME: return tm::Key::Home;
         case BSP_INPUT_NAVIGATION_KEY_END: return tm::Key::End;
+        // S529 M3: the Tanmatsu-logo key. It is a provisional table entry (14 by the BSP enum's order); the
+        // default path below would resolve it through the same table, but naming it here documents the key.
+        case BSP_INPUT_NAVIGATION_KEY_SUPER: return tm::Key::Super;
         // S516 (Claude; Filip: "when I press backspace, it deletes two characters, not just one"): ONE press of
         // Backspace sends BOTH a navigation event (key 16) and a keyboard event (ASCII 8) — every press in the
         // v74/v80/v82 console logs came as that exact pair — and both were mapped to Backspace. The keyboard
@@ -2191,6 +2230,8 @@ extern "C" void app_main(void) {
         sv.draft         = settings_draft;
         sv.draft_len     = settings_draft_len;
         sv.draft_cursor  = settings_draft_cursor;
+        // S529 M4: the picker is drawn by drawSettings; the hint bar's chip comes from the one field decision.
+        sv.picker        = &g_emoji_picker;
         // S514/EST-446: a chat LIST sub-page draws its own sections with the frame's own row renderer;
         // a chat TEXT page draws the shared field with that page's rules. The General Name editor keeps
         // the defaults above.
@@ -2198,6 +2239,7 @@ extern "C" void app_main(void) {
             sv.sections      = nullptr;
             sv.section_count = 0;
             sv.sub_title     = g_chat_title;
+            sv.sub_emoji     = om::emoji::fieldTakesEmoji(emojiFieldForChatField(g_chat_field));
             switch (g_chat_field) {
                 case ChatField::Tag:
                     sv.sub_hint = "One #, no spaces; A-Z becomes a-z. 30 characters maximum";
@@ -2404,6 +2446,121 @@ extern "C" void app_main(void) {
                 return;
         }
     };
+
+    // ---- S529 M4: Super in EVERY text field -------------------------------------------------------------
+    // `emojiFieldNow` maps the live UI state to core/emoji_picker.h's Field. It does NOT decide whether the
+    // picker opens: that is emoji::fieldTakesEmoji() alone, so a new field is wired in one place.
+    auto emojiFieldNow = [&]() -> om::emoji::Field {
+        if (core.router().current() == tm::Page::Chat) {
+            // The one composer is live while there is no selection/menu/info sheet; mention mode still types
+            // into the composer and is allowed.
+            return (chat_open && !chat_sel && !chat_menu_open && !chat_info_open)
+                       ? om::emoji::Field::ChatComposer
+                       : om::emoji::Field::None;
+        }
+        if (core.router().current() == tm::Page::Settings) {
+            if (settings_frame.subPage() && g_chat_field != ChatField::None && !settings_frame.confirmOpen())
+                return emojiFieldForChatField(g_chat_field);
+            return om::emoji::Field::None;
+        }
+        if (core.router().current() == tm::Page::Rptr) {
+            if (g_rptr_mode == 1) return om::emoji::Field::Password;
+            if (g_rptr_mode == 2) {
+                if (g_rptr_region_name_edit) return om::emoji::Field::RegionName;
+                if (g_rptr_set_edit) return emojiFieldForRptrRow(g_rptr_set_focus);
+            }
+            return om::emoji::Field::None;
+        }
+        if (core.router().current() == tm::Page::Nodes) return nodes_bar ? om::emoji::Field::Search
+                                                                        : om::emoji::Field::None;
+        return om::emoji::Field::None;
+    };
+
+    // The ONE door: open on an allowed field, or say the exact words on a field that cannot hold an emoji.
+    // Returns false only when no text field is active (Super then does nothing).
+    auto emojiTryOpen = [&]() -> bool {
+        const om::emoji::Field f = emojiFieldNow();
+        if (f == om::emoji::Field::None) return false;
+        if (!om::emoji::fieldTakesEmoji(f)) {
+            om::ui::noticeSet(om::emoji::kNoEmojiNotice, om::emoji::kNoEmojiNoticeMs);
+            ESP_LOGI(TAG, "emoji: field %u takes no emoji", (unsigned)f);   // a field id, never typed text
+            return true;
+        }
+        g_emoji_target = f;
+        g_emoji_picker.reset();
+        ESP_LOGI(TAG, "emoji: picker open (field %u)", (unsigned)f);
+        return true;
+    };
+
+    // Enter in the picker: insert the focused code point AT THE CARET of the field it was opened on, through
+    // core/text_edit.h. Every allowed field passes its REAL byte cap, so a 4-byte emoji that does not fit is
+    // refused WHOLE (nothing half-inserted). A refusal keeps the sheet open for another pick.
+    auto emojiInsertAtTarget = [&]() {
+        bool ok = false;
+        switch (g_emoji_target) {
+            case om::emoji::Field::ChatComposer: {
+                om::text::Edit e{composer, sizeof(composer), composer_len, composer_cursor};
+                if (g_emoji_picker.insertAtCaret(e, sizeof(composer) - 1)) {
+                    composer_len    = e.len;
+                    composer_cursor = e.cursor;
+                    ok              = true;
+                }
+                break;
+            }
+            case om::emoji::Field::NodeName:
+            case om::emoji::Field::ChannelName: {
+                om::text::Edit e{settings_draft, sizeof(settings_draft), settings_draft_len,
+                                 settings_draft_cursor};
+                if (g_emoji_picker.insertAtCaret(e, fieldMax(g_chat_field))) {
+                    settings_draft_len    = e.len;
+                    settings_draft_cursor = e.cursor;
+                    ok                    = true;
+                }
+                break;
+            }
+            case om::emoji::Field::RptrName:
+            case om::emoji::Field::RptrOwner: {
+                size_t max_len = (size_t)om::rptr::kOwnerMax;
+                if (g_emoji_target == om::emoji::Field::RptrName) {
+                    // The repeater's own name cap: 23 bytes while it shares its position, else 31. A name
+                    // that would cross it is refused by cliName() at Enter, so the picker refuses it here.
+                    om::rptrlink::lock();
+                    const bool shared = om::rptrlink::settings().positionOk();
+                    om::rptrlink::unlock();
+                    max_len = shared ? (size_t)om::rptr::kNameSharedMax : (size_t)om::rptr::kNameMax;
+                }
+                om::text::Edit e{g_rptr_set_text, sizeof(g_rptr_set_text), g_rptr_set_text_len,
+                                 g_rptr_set_cursor};
+                if (g_emoji_picker.insertAtCaret(e, max_len)) {
+                    g_rptr_set_text_len = e.len;
+                    g_rptr_set_cursor   = e.cursor;
+                    ok                  = true;
+                }
+                break;
+            }
+            case om::emoji::Field::Search: {
+                om::text::Edit e{nodes_query, sizeof(nodes_query), nodes_query_len, nodes_query_cursor};
+                if (g_emoji_picker.insertAtCaret(e, sizeof(nodes_query) - 1)) {
+                    nodes_query_len    = e.len;
+                    nodes_query_cursor = e.cursor;
+                    nodes_focus        = 0;   // a new query starts at its first match
+                    ok                 = true;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        if (!ok) {
+            if (g_emoji_target == om::emoji::Field::ChatComposer) {
+                chat_notice          = "no room for that emoji";
+                chat_notice_until_us = esp_timer_get_time() + 3 * 1000 * 1000;
+            } else {
+                om::ui::noticeSet("no room for that emoji", 2500);
+            }
+        }
+    };
+
     auto chatSubAction = [&](uint16_t id) {
         const size_t ch = g_chat_channel >= 0 ? (size_t)g_chat_channel : 0;
         switch (id) {
@@ -2624,6 +2781,7 @@ extern "C" void app_main(void) {
             nv.query          = nodes_query;
             nv.query_cursor   = nodes_query_cursor;
             nv.search_focused = nodes_bar;
+            nv.picker         = &g_emoji_picker;   // S529 M4: the picker over the free-text search
             nv.menu_open      = menu_shown;
             nv.menu_focus     = node_menu_focus;
             // S514/EST-456: a ping/trace in flight says so in the row; the trace result gets its own sheet.
@@ -2881,6 +3039,8 @@ extern "C" void app_main(void) {
         chat_mention_pick = false;
         chat_mention_focus = 0;
         chat_mention_count = 0;
+        g_emoji_picker.close();   // S529 M3: the sheet belongs to the composer it was opened from
+        g_emoji_target = om::emoji::Field::None;
         chatCloseSelection();
     };
 
@@ -3156,6 +3316,9 @@ extern "C" void app_main(void) {
         cv.scroll[1]     = chat_card_scroll[1];
         cv.composer      = composer;
         cv.composer_cursor = composer_cursor;
+        // S529 M3: the picker's cells are the sheet's cells; the pure state is fed the same numbers.
+        g_emoji_picker.setGrid(om::ui::kPickCols, om::ui::kPickRows);
+        cv.picker        = &g_emoji_picker;
         // S516/EST-481: the mention mode + the picker rows the page draws (rows are already copies).
         cv.mention_active = chat_mention;
         cv.mention_pick   = chat_mention_pick;
@@ -3799,6 +3962,8 @@ extern "C" void app_main(void) {
                 chat_mention_pick  = false;
                 chat_mention_focus = 0;
                 chat_mention_count = 0;
+                g_emoji_picker.close();   // S529 M3: never outlive the open chat that owns the composer
+                g_emoji_target = om::emoji::Field::None;
             }
             return closed;
         }
@@ -3959,6 +4124,8 @@ extern "C" void app_main(void) {
         static char target_copy[48];
         bool pending = false;
         uint32_t serial = 0;
+        const uint32_t now_epoch = om::time_source::epochNow();
+        const uint32_t now_ms    = (uint32_t)(esp_timer_get_time() / 1000);
         om::rptrlink::lock();
         found_copy = om::rptrlink::found();
         login_copy = om::rptrlink::login();
@@ -3966,6 +4133,10 @@ extern "C" void app_main(void) {
         pending = om::rptrlink::statusPending();
         serial = om::rptrlink::statusSerial();
         snprintf(target_copy, sizeof(target_copy), "%s", om::rptrlink::target());
+        // S529 M2: the display order is "newest heard first". Re-sort this frame's copy at THIS instant, with
+        // the current clock: ages advance, and a clock that just became real makes contact heardAt comparable.
+        found_copy.setClock(now_epoch);
+        found_copy.sortNow(now_ms);
         // Resolve the cursor against THIS copy (the same order the page will draw): find the focused row by
         // its prefix, or take the clamped index when the row is gone. Never a stale index over a re-sorted list.
         if (found_copy.count <= 0) {
@@ -3988,6 +4159,8 @@ extern "C" void app_main(void) {
         rv.scanning     = found_copy.listening;
         rv.found        = &found_copy;
         rv.focus        = g_rptr_focus;
+        rv.now_epoch    = now_epoch;
+        rv.now_ms       = now_ms;
         rv.target       = target_copy;
         rv.login_state  = login_copy.state;
         rv.password_text   = g_rptr_pw;   // S529 I1: the typed text, in clear; nothing here logs it
@@ -4022,6 +4195,10 @@ extern "C" void app_main(void) {
         rv.set_edit_text = g_rptr_set_text;
         rv.set_edit_len  = g_rptr_set_text_len;
         rv.set_edit_cursor = g_rptr_set_cursor;
+        // S529 M4: the picker and the hint bar chip for the row being edited (Name/Owner yes; Position,
+        // numeric rows and the Admin password no).
+        rv.picker = &g_emoji_picker;
+        rv.set_edit_emoji = om::emoji::fieldTakesEmoji(emojiFieldForRptrRow(g_rptr_set_focus));
         rv.set_tx_draft  = g_rptr_set_tx;
         rv.region_pick   = g_rptr_region_pick;               // S528 v113
         rv.region_pick_focus = g_rptr_region_pick_focus;
@@ -4533,13 +4710,39 @@ extern "C" void app_main(void) {
                 k = tm::Key::None;   // consumed here; no page branch below may see it
             }
             if (k != tm::Key::None) {
+                // S529 M4: the picker belongs to the field it was opened on. If that field is gone (a page
+                // change, or an answer closed the session), close it rather than insert into a stale buffer.
+                if (g_emoji_picker.open && emojiFieldNow() != g_emoji_target) {
+                    g_emoji_picker.close();
+                    g_emoji_target = om::emoji::Field::None;
+                    dirty          = true;
+                }
                 bool handled = false;
 
-                // ---- the Chat page owns its keys while a channel is open: typing goes to the composer.
-                if (page_now == tm::Page::Chat && chat_open) {
-                    // ---- S515/EST-469: the Info sheet, then the menu, then the box, own every key while they are
-                    // up. A typed key is SWALLOWED there (handled, and nothing reaches the composer): typing is off
-                    // while selecting, and the draft is kept exactly as it was for Esc to hand back.
+                // ---- S529 M4: the emoji picker is modal over the WHOLE app. It was opened from the active text
+                // field on whichever page owns it; Esc and Super close it, Tab (and Left/Right at a row end)
+                // change category, arrows move, Enter inserts through the OPENED FIELD's buffer and byte cap.
+                // Every other key is swallowed, so a stray letter cannot type behind the sheet.
+                if (g_emoji_picker.open) {
+                    handled = true;
+                    dirty   = true;
+                    if (k == tm::Key::Esc || k == tm::Key::Super) {
+                        g_emoji_picker.close();
+                        g_emoji_target = om::emoji::Field::None;
+                    } else if (k == tm::Key::Tab) {
+                        g_emoji_picker.nextGroup(1);
+                    } else if (k == tm::Key::Left) {
+                        g_emoji_picker.move(-1, 0);
+                    } else if (k == tm::Key::Right) {
+                        g_emoji_picker.move(1, 0);
+                    } else if (k == tm::Key::Up) {
+                        g_emoji_picker.move(0, -1);
+                    } else if (k == tm::Key::Down) {
+                        g_emoji_picker.move(0, 1);
+                    } else if (k == tm::Key::Enter) {
+                        emojiInsertAtTarget();
+                    }
+                } else if (page_now == tm::Page::Chat && chat_open) {
                     if (chat_info_open) {
                         handled = true;
                         dirty   = true;
@@ -4619,6 +4822,11 @@ extern "C" void app_main(void) {
                             if (chatSelLoad(&sm)) chatDoCopy(sm);
                         }
                         // every other key falls out of here swallowed: typing is off while selecting
+                    } else if (k == tm::Key::Super) {
+                        // S529 M4: the ONE door. The composer takes an emoji (channel, DM and mention mode);
+                        // emojiFieldNow/fieldTakesEmoji decide, never this branch.
+                        handled = emojiTryOpen();
+                        dirty   = true;
                     } else if (chat_mention && k == tm::Key::Esc && chat_mention_pick) {
                         // S516/EST-481: Esc closes the suggestion pop-up ONLY; the draft and the mention mode
                         // stay. A second Esc (now with no pop-up) does what Esc does in the composer today.
@@ -5081,7 +5289,12 @@ extern "C" void app_main(void) {
                             // S526 rG (2): the login password uses the ONE cursor model. Its own rule stays:
                             // printable ASCII only, at most kPasswordMax bytes.
                             om::text::Edit pw{g_rptr_pw, sizeof(g_rptr_pw), g_rptr_pw_len, g_rptr_pw_cursor};
-                            if (k == tm::Key::Esc) {
+                            if (k == tm::Key::Super) {
+                                // S529 M4: a password cannot hold an emoji (ASCII only, and never logged).
+                                // The one field decision says so; the notice is the exact words.
+                                emojiTryOpen();   // handled is already true on this branch
+                                dirty   = true;
+                            } else if (k == tm::Key::Esc) {
                                 g_rptr_mode = 0;
                                 pw.reset();
                                 // S529 sweep 4 #3 (Claude): reset() only ends the string; clear the whole buffer so
@@ -5397,7 +5610,11 @@ extern "C" void app_main(void) {
                                 dirty   = true;
                                 om::text::Edit te{g_rptr_region_name, sizeof(g_rptr_region_name),
                                                   g_rptr_region_name_len, g_rptr_region_name_cursor};
-                                if (k == tm::Key::Esc) {
+                                if (k == tm::Key::Super) {
+                                    // S529 M4: a region name goes through regionNameValid (MeshCore's region
+                                    // alphabet); an emoji is not a name character, so the picker stays shut.
+                                    emojiTryOpen();   // handled is already true on this branch
+                                } else if (k == tm::Key::Esc) {
                                     g_rptr_region_name_edit = false;
                                 } else if (k == tm::Key::Backspace) {
                                     if (om::text::backspace(te)) {
@@ -5446,7 +5663,12 @@ extern "C" void app_main(void) {
                                 const int row = g_rptr_set_focus;
                                 om::text::Edit te{g_rptr_set_text, sizeof(g_rptr_set_text), g_rptr_set_text_len,
                                                   g_rptr_set_cursor};
-                                if (k == tm::Key::Esc) {
+                                if (k == tm::Key::Super) {
+                                    // S529 M4: Name and Owner info take an emoji; Position, every numeric
+                                    // row and the Admin password do not. emojiFieldNow/fieldTakesEmoji decide
+                                    // from the row, and the notice is shown for a refusal.
+                                    emojiTryOpen();   // handled is already true on this branch
+                                } else if (k == tm::Key::Esc) {
                                     g_rptr_set_edit = false;
                                 } else if (k == tm::Key::Backspace) {
                                     if (om::text::backspace(te)) {
@@ -5801,6 +6023,11 @@ extern "C" void app_main(void) {
                             if (own_settings_key) {
                                 closeChatPage();
                                 dirty = true;
+                            } else if (k == tm::Key::Super) {
+                                // S529 M4: our own node name and both channel-name pages take an emoji; the
+                                // tag, the base64 key and the region name do not. One decision, one notice.
+                                emojiTryOpen();   // handled is already true on this page branch
+                                dirty   = true;
                             } else if (k == tm::Key::Esc) {
                                 if (g_chat_sub != ChatSub::None)
                                     g_chat_field = ChatField::None;
@@ -6429,6 +6656,9 @@ extern "C" void app_main(void) {
                                                 memcpy(g_rptr_focus_key, key6, sizeof(g_rptr_focus_key));
                                                 g_rptr_focus_key_valid = true;
                                                 g_rptr_focus           = at;
+                                                // S529 M1: this is the ONE page entry that must NOT reset to
+                                                // row 0 — Manage deliberately lands on this repeater's row.
+                                                g_rptr_keep_focus_on_entry = true;
                                                 g_rptr_mode            = 1;
                                                 g_rptr_note[0]         = '\0';
                                                 g_rptr_pw[0]           = '\0';
@@ -6988,7 +7218,10 @@ extern "C" void app_main(void) {
                         handled = true;
                         dirty   = true;
                         om::text::Edit qe{nodes_query, sizeof(nodes_query), nodes_query_len, nodes_query_cursor};
-                        if (k == tm::Key::Esc) {
+                        if (k == tm::Key::Super) {
+                            // S529 M4: the search is free text, so Super opens the picker here.
+                            emojiTryOpen();   // handled is already true on this branch
+                        } else if (k == tm::Key::Esc) {
                             // Esc clears a non-empty query first; a second Esc (empty) returns to the list.
                             om::ui::nodesFocusEsc(&nodes_bar, nodes_query, &nodes_query_len, &nodes_focus);
                             nodes_query_cursor = nodes_query_len;
@@ -7259,6 +7492,18 @@ extern "C" void app_main(void) {
             // ticket: "written at most once a minute and on leaving"). It is still only written when the view
             // moved, so opening and closing the page without touching it writes nothing.
             if (page_now == tm::Page::Map && core.router().current() != tm::Page::Map) saveMapLastView(true);
+            // S529 M1: every ENTRY to RPTR starts the LIST at row 0 — focus and the page-local scroll. This
+            // catches every door (symbol keys, Launcher, router history) after the switch and before the draw.
+            // Map › Manage raises the keep-flag because landing on a named repeater is its whole purpose.
+            if (page_now != tm::Page::Rptr && core.router().current() == tm::Page::Rptr) {
+                if (!g_rptr_keep_focus_on_entry) {
+                    g_rptr_focus           = 0;
+                    g_rptr_focus_key_valid = false;
+                }
+                g_rptr_keep_focus_on_entry = false;
+                om::ui::rptrListResetScroll();
+                dirty = true;
+            }
             // S526 review (Claude): pick mode belongs to the Map page. Enter/Esc end it (endMapPick); any OTHER
             // way off the page must not leave it half-active for the next visit or a stale Settings return.
             if (map_pick && core.router().current() != tm::Page::Map) {

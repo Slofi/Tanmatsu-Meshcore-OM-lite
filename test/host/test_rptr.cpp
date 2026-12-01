@@ -314,11 +314,12 @@ void testFoundList() {
     CHECK_EQ(l.rows[0].snrIn4, 16);
     CHECK_EQ(l.rows[0].signalDbm, 8);   // S525: our reading overwrote the earlier -? value in dBm
     CHECK_EQ(l.rows[0].hops, 1);
-    // A prefix-only answer for a new key keeps only the bytes it carried.
+    // A prefix-only answer for a new key keeps only the bytes it carried. S529 M2: a NEWER answer is now
+    // first (the display order is newest heard first), so it is at index 0, not after the older one.
     const uint8_t p2[6] = {9, 8, 7, 6, 5, 4};
     o = l.addAnswer(p2, 6, nullptr, false, false, 0, false, 0, 2, 1300);
-    CHECK_EQ(o.at, 1);
-    CHECK_EQ(l.rows[1].keyLen, 6);
+    CHECK_EQ(o.at, 0);
+    CHECK_EQ(l.rows[o.at].keyLen, 6);
     // The window closes exactly at kScanWindowMs.
     l.tick(1000 + om::rptr::kScanWindowMs - 1);
     CHECK(l.listening);
@@ -377,7 +378,7 @@ void testFoundListOrder() {
         CHECK_EQ(a.at, 0);
     }
 
-    // (2) strongest signal first inside the current scan.
+    // (2) S529 M2: inside the current scan the order is ARRIVAL, newest first (signal no longer decides it).
     {
         FoundList l;
         l.begin(1, 1000);
@@ -388,25 +389,26 @@ void testFoundListOrder() {
         (void)l.addAnswer(weak, 32, "weak", true, false, 0, true, -80, 0, 1100);
         (void)l.addAnswer(strong, 32, "strong", true, false, 0, true, -40, 0, 1200);
         (void)l.addAnswer(none, 32, "none", true, false, 0, false, 0, 0, 1300);
-        CHECK_EQ(l.indexOf(strong), 0);
-        CHECK_EQ(l.indexOf(weak), 1);
-        CHECK_EQ(l.indexOf(none), 2);   // no reading is weaker than any measured one
+        CHECK_EQ(l.indexOf(none), 0);     // arrived last
+        CHECK_EQ(l.indexOf(strong), 1);
+        CHECK_EQ(l.indexOf(weak), 2);     // arrived first
     }
 
-    // (3) favourites, then the other contacts by last heard (newest first).
+    // (3) S529 M2: one display order by last heard (newest first); a favourite does NOT jump ahead.
     {
         FoundList l;
         l.begin(2, 1000);
+        const uint32_t now_epoch = 1704067200u;   // 2024-01-01, the app's plausible clock floor
+        l.setClock(now_epoch);
         uint8_t fav[32] = {0}, old[32] = {0}, recent[32] = {0};
         fav[0] = 0x51;
         old[0] = 0x52;
         recent[0] = 0x53;
-        (void)l.upsertContact(old, "old", false, 100, 1000);
-        (void)l.upsertContact(recent, "recent", false, 300, 1000);
-        (void)l.upsertContact(fav, "favourite", true, 50, 1000);
-        CHECK(l.indexOf(fav) < l.indexOf(recent));
-        CHECK(l.indexOf(fav) < l.indexOf(old));
+        (void)l.upsertContact(old, "old", false, now_epoch - 7200u, 1000);
+        (void)l.upsertContact(recent, "recent", false, now_epoch - 120u, 1000);
+        (void)l.upsertContact(fav, "favourite", true, now_epoch - 10800u, 1000);
         CHECK(l.indexOf(recent) < l.indexOf(old));
+        CHECK(l.indexOf(old) < l.indexOf(fav));   // 2 h ago before 3 h ago, favourite or not
     }
 
     // (4) the evicted row is the lowest-priority CONTACT-ONLY one (here: the oldest heard), never an answer.
@@ -435,6 +437,77 @@ void testFoundListOrder() {
         CHECK_EQ(l.count, om::rptr::kMaxFound);
         CHECK_EQ(l.answeredCount(), 1);
     }
+}
+
+// S529 M2 (armed): ONE display order by when we last heard the repeater, newest first. The four rows the
+// ticket names must come out scan-now, contact-2m, favourite-3h, never-heard; the never row is last by name.
+// The eviction order is SEPARATE: the favourite is the OLDEST row here, so the old "last row" victim would
+// evict it; the 64-row rule must take a plain contact and keep the favourite.
+void testFoundListHeardOrderS529() {
+    using om::rptr::AddOutcome;
+    using om::rptr::FoundList;
+    const uint32_t now_epoch = 1704067200u;   // 2024-01-01, the clock floor the app calls plausible
+
+    uint8_t scan[32] = {0}, recent[32] = {0}, fav[32] = {0}, never[32] = {0};
+    scan[0]   = 0x11;
+    recent[0] = 0x22;
+    fav[0]    = 0x33;
+    never[0]  = 0x44;
+
+    FoundList l;
+    l.begin(77, 1000);
+    l.setClock(now_epoch);
+    (void)l.upsertContact(never, "aaa-never", false, 0, 1000);                          // never heard
+    (void)l.upsertContact(fav, "bbb-favourite", true, now_epoch - 3u * 3600u, 1000);   // 3 h ago
+    (void)l.upsertContact(recent, "ccc-two-min", false, now_epoch - 2u * 60u, 1000);    // 2 min ago
+    (void)l.addAnswer(scan, 32, "ddd-scan", true, false, 0, true, -50, 0, 1000);        // now (arrival)
+    CHECK_EQ(l.indexOf(scan), 0);
+    CHECK_EQ(l.indexOf(recent), 1);
+    CHECK_EQ(l.indexOf(fav), 2);      // favourite no longer jumps the display order
+    CHECK_EQ(l.indexOf(never), 3);    // never heard is last, then by name
+    CHECK_EQ(l.answeredCount(), 1);
+
+    // The rows show the SAME ages the order used, through the app's formatter; an unset clock cannot turn a
+    // contact's epoch heardAt into a false "just now".
+    char ago[20];
+    om::rptr::heardAgoText(l.rows[l.indexOf(scan)], now_epoch, 1000, ago, sizeof(ago));
+    CHECK_STR(ago, "just now");
+    om::rptr::heardAgoText(l.rows[l.indexOf(recent)], now_epoch, 1000, ago, sizeof(ago));
+    CHECK_STR(ago, "2m ago");
+    om::rptr::heardAgoText(l.rows[l.indexOf(fav)], now_epoch, 1000, ago, sizeof(ago));
+    CHECK_STR(ago, "3h ago");
+    om::rptr::heardAgoText(l.rows[l.indexOf(never)], now_epoch, 1000, ago, sizeof(ago));
+    CHECK_STR(ago, "never");
+    om::rptr::heardAgoText(l.rows[l.indexOf(recent)], 0, 1000, ago, sizeof(ago));
+    CHECK_STR(ago, "never");   // unset clock: the safe rule, not a 1970 subtraction
+
+    // Eviction: fill the 64 rows with the favourite OLDEST of all, then a scan answer arrives. The old
+    // display-last victim would be the favourite; the separate eviction order must take a plain contact.
+    FoundList f;
+    f.begin(78, 2000);
+    f.setClock(now_epoch);
+    uint8_t favourite[32] = {0}, oldest_plain[32] = {0};
+    favourite[0] = 0x55;
+    (void)f.upsertContact(favourite, "favourite", true, now_epoch - 100000u, 2000);   // the oldest row
+    for (int i = 0; i < om::rptr::kMaxFound - 1; ++i) {
+        uint8_t pub[32] = {0};
+        pub[0] = (uint8_t)(0x60 + i);
+        pub[1] = 0x99;
+        if (i == 0) memcpy(oldest_plain, pub, sizeof(oldest_plain));
+        (void)f.upsertContact(pub, "plain", false, now_epoch - 5000u + (uint32_t)i, 2000);
+    }
+    CHECK_EQ(f.count, om::rptr::kMaxFound);
+    CHECK_EQ(f.indexOf(favourite), f.count - 1);   // the DISPLAY puts the oldest favourite last...
+    uint8_t answer[32] = {0};
+    answer[0] = 0xAA;
+    answer[1] = 0xBB;
+    const AddOutcome a = f.addAnswer(answer, 32, "new", true, false, 0, true, -40, 0, 2100);
+    CHECK(a.at >= 0);
+    CHECK(a.evicted);
+    CHECK(memcmp(a.evictedPrefix, oldest_plain, 6) == 0);   // ...but EVICTION takes the oldest plain contact
+    CHECK(f.indexOf(favourite) >= 0);                       // the favourite is protected
+    CHECK(f.indexOf(oldest_plain) < 0);
+    CHECK(f.indexOf(answer) >= 0);
 }
 
 // S526 rG (1a-1d): contacts compete for the 64 rows. Armed: v105 kept the first 64 contacts in table order,
@@ -973,7 +1046,8 @@ void testCliLines() {
     CHECK_STR(line, "");
     CHECK(om::rptr::cliName(line, sizeof(line), "ABCDEFGHIJKLMNOPQRSTUVWXY", false) > 0);       // 25, not shared
     CHECK_EQ(om::rptr::cliName(line, sizeof(line), "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345", false), 0);  // 32 > 31
-    // The characters the repeater's own isValidName refuses, and nothing outside printable ASCII.
+    // The characters the repeater's own isValidName refuses. S529 M4: UTF-8 is NOT refused — MeshCore names
+    // are UTF-8, so "aé" is a valid name and so is a 4-byte emoji.
     CHECK_EQ(om::rptr::cliName(line, sizeof(line), "a[b", true), 0);
     CHECK_EQ(om::rptr::cliName(line, sizeof(line), "a]b", true), 0);
     CHECK_EQ(om::rptr::cliName(line, sizeof(line), "a\\b", true), 0);
@@ -982,7 +1056,32 @@ void testCliLines() {
     CHECK_EQ(om::rptr::cliName(line, sizeof(line), "a?b", true), 0);
     CHECK_EQ(om::rptr::cliName(line, sizeof(line), "a*b", true), 0);
     CHECK_EQ(om::rptr::cliName(line, sizeof(line), "a\tb", true), 0);
-    CHECK_EQ(om::rptr::cliName(line, sizeof(line), "a\xc3\xa9", true), 0);   // UTF-8: 2 bytes, both > 0x7E
+    CHECK(om::rptr::cliName(line, sizeof(line), "a\xC3\xA9", true) > 0);   // 2-byte UTF-8, 3 bytes
+    CHECK_STR(line, "set name a\xC3\xA9");
+    CHECK(om::rptr::cliName(line, sizeof(line), "A\xF0\x9F\x98\x80", true) > 0);   // 1 + 4-byte emoji = 5
+    CHECK_STR(line, "set name A\xF0\x9F\x98\x80");
+    // The cap is BYTES: 19 ASCII + the emoji = 23 fits the shared cap, 20 + 4 = 24 is refused; 27 + 4 = 31
+    // fits the unshared cap and 28 + 4 = 32 is refused. The editor refuses the WHOLE emoji at the cap.
+    char name23[24];
+    memset(name23, 'A', 19);
+    memcpy(name23 + 19, "\xF0\x9F\x98\x80", 4);
+    name23[23] = '\0';
+    CHECK(om::rptr::cliName(line, sizeof(line), name23, true) > 0);
+    char name24[25];
+    memset(name24, 'A', 20);
+    memcpy(name24 + 20, "\xF0\x9F\x98\x80", 4);
+    name24[24] = '\0';
+    CHECK_EQ(om::rptr::cliName(line, sizeof(line), name24, true), 0);
+    char name31[32];
+    memset(name31, 'A', 27);
+    memcpy(name31 + 27, "\xF0\x9F\x98\x80", 4);
+    name31[31] = '\0';
+    CHECK(om::rptr::cliName(line, sizeof(line), name31, false) > 0);
+    char name32[33];
+    memset(name32, 'A', 28);
+    memcpy(name32 + 28, "\xF0\x9F\x98\x80", 4);
+    name32[32] = '\0';
+    CHECK_EQ(om::rptr::cliName(line, sizeof(line), name32, false), 0);
     CHECK_EQ(om::rptr::cliName(line, sizeof(line), "", true), 0);
 
     // Owner: S526 v104, an empty owner CLEARS the field ("set owner.info " with the space, CommonCLI.cpp:577);
@@ -992,6 +1091,9 @@ void testCliLines() {
     CHECK_EQ(om::rptr::cliOwner(line, sizeof(line), "ops\nTestBox"),
              (int)strlen("set owner.info ops|TestBox"));
     CHECK_STR(line, "set owner.info ops|TestBox");
+    // S529 M4: owner info is free text too; a 4-byte emoji passes through byte-for-byte.
+    CHECK(om::rptr::cliOwner(line, sizeof(line), "ops \xF0\x9F\x98\x80") > 0);
+    CHECK_STR(line, "set owner.info ops \xF0\x9F\x98\x80");
 
     // Position: five decimals, and the two lines joined exactly as cliRadioApply joins its two.
     CHECK_EQ(om::rptr::cliLat(line, sizeof(line), 46250000), (int)strlen("set lat 46.25000"));
@@ -2596,6 +2698,7 @@ int main() {
     testPingSheetSignalRow();
     testFoundList();
     testFoundListOrder();
+    testFoundListHeardOrderS529();
     testFoundListPriority();
     testPassword();
     testPasswordCommand();

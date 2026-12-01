@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 
+#include "emoji_picker.h"   // S529 M4: the Super key's picker over the RPTR text rows
 #include "font.h"
 #include "rptr_model.h"
 #include "screen.h"
@@ -33,6 +34,10 @@ struct RptrView {
     int                    focus = 0;
     bool                   scanning = false;
     int                    found_total = 0;   // S526 rG: repeater contacts + answers not in contacts
+    // S529 M2: the ONE now the rows are aged against. `now_epoch` is 0/implausible when the device clock is
+    // unset; the pure model then treats a contact heardAt as "never heard" rather than subtracting 1970.
+    uint32_t               now_epoch = 0;
+    uint32_t               now_ms = 0;
 
     // Login sub-page.
     const char*  target = "";          // the repeater's name (or its key prefix)
@@ -81,9 +86,19 @@ struct RptrView {
     bool         region_name_edit = false;
     const char*  region_name_text = "";
     size_t       region_name_cursor = 0;
+
+    // S529 M4: the Super key's picker, when it is open on a text row. `set_edit_emoji` is the ONE field
+    // decision's answer for the row being edited (true only for Name and Owner info), so the hint bar can show
+    // "Super emoji" only where it works.
+    const emoji::Picker* picker = nullptr;
+    bool                 set_edit_emoji = false;
 };
 
 void drawRptr(Screen& s, const RptrView& v);
+
+// S529 M1: entering the RPTR page starts the LIST at row 0, so the page-local scroll that follows the focus
+// must start there too. main.cpp calls this on a page ENTRY (never on a redraw or a Map › Manage landing).
+void rptrListResetScroll();
 
 }  // namespace ui
 }  // namespace om

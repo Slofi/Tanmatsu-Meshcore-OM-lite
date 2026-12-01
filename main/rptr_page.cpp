@@ -6,6 +6,7 @@
 
 #include "chat_meta.h"   // S527 rB: signalReadingText, the ONE packet-signal label
 #include "chrome.h"
+#include "emoji_sheet.h" // S529 M4: the picker over the Name/Owner field
 #include "launcher_page.h"
 #include "nodes_page.h"   // drawTextClipped: one clipping rule with Nodes/Chat
 #include "pages.h"
@@ -71,15 +72,19 @@ void drawFoundRows(Screen& s, const RptrView& v, int x0, int x1, int top) {
             snprintf(name, sizeof(name), "%s", f.name);
         else
             hexPrefix(name, sizeof(name), f.prefix);
-        char meta[64];
+        char meta[80];
         // S525: OUR reading of the answer, through the ONE label. S528: an empty reading drops its segment.
+        // S529 M2: every row shows when it was last heard, using the app's ONE ago formatter ("never" if not).
         char signal[24];
+        char ago[20];
+        rptr::heardAgoText(f, v.now_epoch, v.now_ms, ago, sizeof(ago));
         mc::signalReadingText(signal, sizeof(signal), f.hasSignal ? (int)f.signalDbm : 0);
         if (signal[0] != '\0')
-            snprintf(meta, sizeof(meta), "%s · %s · %u B key", f.hops == 0 ? "direct" : "path", signal,
-                     (unsigned)f.keyLen);
+            snprintf(meta, sizeof(meta), "%s · %s · %s · %u B key", f.hops == 0 ? "direct" : "path", ago,
+                     signal, (unsigned)f.keyLen);
         else
-            snprintf(meta, sizeof(meta), "%s · %u B key", f.hops == 0 ? "direct" : "path", (unsigned)f.keyLen);
+            snprintf(meta, sizeof(meta), "%s · %s · %u B key", f.hops == 0 ? "direct" : "path", ago,
+                     (unsigned)f.keyLen);
         drawTextClipped(s, Face::Row, x0 + 24, y0 + 22, row_right - x0 - 32, name,
                         focused ? kAccInk : kInk);
         drawTextClipped(s, Face::Meta, x0 + 24, y0 + 42, row_right - x0 - 32, meta, kDimmer);
@@ -538,6 +543,9 @@ void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
 
 }  // namespace
 
+// S529 M1: public, because main.cpp resets it on a page ENTRY. It reaches the file-local first-visible row.
+void rptrListResetScroll() { s_rptr_first = 0; }
+
 void drawRptr(Screen& s, const RptrView& v) {
     const int W = kTmW, H = kTmH;
     s.clear((uint16_t)kBg);
@@ -627,6 +635,9 @@ void drawRptr(Screen& s, const RptrView& v) {
             hints[n++] = {"bksp", "delete"};
         } else if (v.set_edit) {
             hints[n++] = {"Enter", "send"};
+            // S529 M4: Name and Owner info take an emoji; Position, numeric rows and the Admin password do
+            // not, and their bars carry no Super chip (the one field decision said so).
+            if (v.set_edit_emoji) hints[n++] = {"Super", "emoji"};
             hints[n++] = {"bksp", "delete"};
         } else if (v.set_focus == (int)om::rptr::SetRow::TxPower) {
             hints[n++] = {"l/r", "dBm"};
@@ -646,7 +657,13 @@ void drawRptr(Screen& s, const RptrView& v) {
                                  ? "cancel"
                                  : "log out"};
     }
-    drawHintBar(s, tm::Page::Rptr, hints, n);
+    // S529 M4: the picker is drawn over the pane but under the bar, and it owns the bar while it is up.
+    if (v.picker != nullptr && v.picker->open) {
+        drawEmojiSheet(s, *v.picker);
+        drawEmojiHintBar(s, tm::Page::Rptr);
+    } else {
+        drawHintBar(s, tm::Page::Rptr, hints, n);
+    }
 }
 
 }  // namespace ui

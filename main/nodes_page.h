@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 
+#include "emoji_picker.h"   // S529 M4: the Super key's picker over the search bar
 #include "font.h"
 #include "mc_store.h"
 #include "node_ops.h"    // S514/EST-456: the node menu's Ping/Trace result view
@@ -43,6 +44,9 @@ struct NodesView {
     const char* query = nullptr;
     size_t      query_cursor = 0;   // S526 rG: caret byte index into query
     bool        search_focused = false;
+    // S529 M4: the Super key's picker, when it is open over the search bar. The search field is free text,
+    // so the bar carries "Super emoji" (fieldTakesEmoji(Field::Search)).
+    const emoji::Picker* picker = nullptr;
 
     // S514/EST-455: the node menu of the FOCUSED row. `menu_focus` is a row index inside core/node_menu.h's
     // list; main.cpp owns it and the side effects, this view only says whether the sheet is up.

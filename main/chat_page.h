@@ -17,6 +17,7 @@
 #include "chat_select.h"   // S515/EST-469: the selection, the message menu's rows and the Info sheet's lines
 #include "chat_mentions.h"      // S516/EST-481: the "@Name" drawn form and its accent spans
 #include "chat_mention_edit.h"  // S516/EST-481: the composer's mention mode and the picker's rows
+#include "emoji_picker.h"       // S529 M3: the Super key's emoji state machine (pure, host-tested)
 #include "mc_store.h"
 #include "screen.h"
 #include "tm_theme.h"
@@ -123,6 +124,9 @@ struct ChatView {
     int hidden_below = 0;
     const char* composer = "";
     size_t      composer_cursor = 0;   // S526 rG: caret byte index (mention mode puts it before the auto ']')
+    // S529 M3: the Super key's picker, when it is open. The page draws the sheet and the picker's own hint
+    // bar; main.cpp owns the state and feeds it keys.
+    const emoji::Picker* picker = nullptr;
     // S516/EST-481: the composer's mention mode and the name picker. `mention_active` = the draft's tail is
     // "@[typed]" and the caret sits before the auto ']'; `mention_pick` = the suggestion pop-up is up (Esc closes
     // it without leaving the draft). The rows are COPIES taken out of the node table under StoreLock.

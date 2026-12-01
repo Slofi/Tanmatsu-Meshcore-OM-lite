@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "emoji_picker.h"   // S529 M4: the picker's state and the one field decision
 #include "font.h"
 #include "screen.h"
 #include "settings.h"
@@ -64,6 +65,10 @@ struct SettingsView {
   const char* draft = "";
   size_t draft_len = 0;
   size_t draft_cursor = 0;   // S526 rG: caret byte index into draft
+  // S529 M4: the Super key's picker, when it is open on THIS text page, and the one field decision's answer
+  // for the hint bar ("Super emoji" is drawn only where fieldTakesEmoji() said yes). main.cpp owns both.
+  const emoji::Picker* picker = nullptr;
+  bool sub_emoji = false;
   // The shared text field's own rules, per page (S514/EST-446): what may be typed, and the counter's
   // maximum. Defaults keep EST-445's node-name editor exactly as it was.
   const char* sub_hint = "Allowed: letters, digits, space; no [ ] \\ : , ? *";

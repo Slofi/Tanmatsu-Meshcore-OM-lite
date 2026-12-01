@@ -527,6 +527,10 @@ void mergeContacts() {
         }
     }
     lock();
+    // S529 M2: the display order compares contact heardAt (epoch) with this session's answer arrival
+    // (monotonic millis), so every add/merge needs the wall clock of THIS sort. epochNow() is 0/1970 when
+    // the clock is unset; the model then treats heardAt as "never heard" rather than inventing "just now".
+    s_found.setClock(time_source::epochNow());
     s_contactRepeaters = (int)n;
     int listed = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -1009,6 +1013,7 @@ void onControl(const meshcore::View& pkt, int signal_dbm) {
         }
     }
     lock();
+    s_found.setClock(time_source::epochNow());   // S529 M2: the wall clock this answer is aged against
     const rptr::AddOutcome out = s_found.addAnswer(f.key, f.keyLen, name, in_contacts, f.hasSnrIn, f.snrIn4,
                                                    f.hasSignal, f.signalDbm, f.hops, nowMs());
     unlock();
