@@ -899,7 +899,9 @@ void verifyDecoders(double lat, double lon) {
 // app_main initialises it before the card is mounted) so a Settings getter never opens NVS on a draw.
 
 namespace {
-uint8_t            g_start_position     = om::map::kStartLjubljana;
+// S529 N1: the cache holds the RESOLVED choice (0 Ljubljana / 1 Last position / 2 My position). A device with no
+// `mapstart` key resolves to the new default, My position; a stored 0 stays an explicit Ljubljana.
+uint8_t            g_start_position     = om::map::kStartPositionDefault;
 uint8_t            g_start_zoom         = (uint8_t)om::map::kStartZoomDefault;
 bool               g_map_settings_loaded = false;
 om::map::SavedView g_last_view;
@@ -920,8 +922,17 @@ void loadMapSettings() {
     nvs_handle_t h;
     if (nvs_open("mcset", NVS_READONLY, &h) != ESP_OK) return;
     uint8_t v = 0;
+    // S529 N1 migration, and PRESENCE is the discriminator: `nvs_get_u8` returns ESP_OK only when the key
+    // exists. "Never set" and "explicitly Ljubljana" are both 0 in the BYTE, so the byte alone cannot tell them
+    // apart — but a missing key can:
+    //   · absent -> My position (nothing was ever chosen: the new default);
+    //   · stored 0 -> Ljubljana, kept (the user stored that on purpose);  · stored 1 -> Last position, kept;
+    //   · stored 2 -> My position;                                        · corrupt -> Ljubljana.
+    g_start_position = om::map::startPositionFromStored(0, false);
     if (nvs_get_u8(h, "mapstart", &v) == ESP_OK)
         g_start_position = om::map::startPositionFromStored(v, true);
+    else
+        ESP_LOGI(TAG, "map settings: no stored start choice -> My position (the new default)");
     if (nvs_get_u8(h, "mapzoom", &v) == ESP_OK)
         g_start_zoom = (uint8_t)om::map::startZoomFromStored(v, true);
     nvs_close(h);
@@ -956,7 +967,7 @@ uint8_t mapStartPosition() {
 
 bool setMapStartPosition(uint8_t value) {
     loadMapSettings();
-    if (value != om::map::kStartLjubljana && value != om::map::kStartLast) return false;
+    if (!om::map::startPositionValid(value)) return false;   // S529 N1: 0, 1 or 2
     if (!writeU8("mapstart", value)) return false;
     g_start_position = value;
     ESP_LOGI(TAG, "map settings: start position -> %s", om::map::startPositionLabel(value));

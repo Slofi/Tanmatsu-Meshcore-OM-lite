@@ -59,8 +59,10 @@ void verifyDecoders(double lat, double lon);
 // the zoom range, and WHEN a write is allowed) are core/map_settings.h and host-tested; these functions
 // only read and write NVS "mcset" after the card/NVS are up. All values are cached, so a Settings row's
 // getter called on every draw does no flash read.
-uint8_t  mapStartPosition();                 // 0 = Ljubljana (default), 1 = Last position
-bool     setMapStartPosition(uint8_t value); // only 0 or 1; anything else is refused
+// S529 N1: 0 = Ljubljana, 1 = Last position, 2 = My position. The getter returns the RESOLVED choice: a device
+// with no `mapstart` key answers My position (the new default), a stored 0 stays an explicit Ljubljana.
+uint8_t  mapStartPosition();
+bool     setMapStartPosition(uint8_t value); // 0, 1 or 2; anything else is refused
 uint8_t  mapStartZoom();                     // 12..17, default 16
 bool     setMapStartZoom(uint8_t zoom);
 

@@ -5,9 +5,18 @@
 // The map itself is `map_view.h` + `map_pack.h`; this header is the two settings rows above them and the
 // one write rule that keeps a pan from turning into a flash write per keypress.
 //
-//   * Start position: Ljubljana (the default, today's behaviour) or Last position (where the Map page was
-//     left). The stored byte is 1 for Last; anything else, or a missing key, is Ljubljana, so a corrupt NVS
-//     cannot silently move the map to a stale place.
+//   * Start position (S529 N1): My position (the NEW default), Last position (where the Map page was left)
+//     or Ljubljana. The stored byte is 0 Ljubljana / 1 Last / 2 My position.
+//     MIGRATION, and it is a stored-byte question: "never set" and "explicitly Ljubljana" BOTH look like 0 in
+//     the byte, so the byte alone cannot tell them apart. What CAN tell them apart is the NVS key's PRESENCE
+//     (`nvs_get_u8` returns ESP_OK only when the key exists), so `present` is an argument:
+//       · key absent  -> My position (nothing was ever chosen; the ticket's new default);
+//       · key 0       -> Ljubljana (the user stored that choice on purpose: kept as it is);
+//       · key 1       -> Last position (unchanged);
+//       · key 2       -> My position (written by this round);
+//       · corrupt     -> Ljubljana, as before (a bad byte must not silently move the map to a stale place).
+//     v127 writes nothing to `mapstart` except Settings › MAP › Start position's Enter (main.cpp
+//     mapCycleStartPosition -> maplink::setMapStartPosition), so a device that never touched that row has no key.
 //   * Start zoom: 12..17, default 16 (today's). A stored value outside the range is the default, not a
 //     clamped edge: a corrupt byte must not pick a zoom the user never chose.
 //   * The last position is written ON LEAVING the Map page, and while on it at most once a minute. Time is
@@ -24,28 +33,63 @@ namespace om {
 namespace map {
 
 // --------------------------------------------------------------------------------------------- start position
-constexpr uint8_t kStartLjubljana = 0;
-constexpr uint8_t kStartLast      = 1;
+constexpr uint8_t kStartLjubljana  = 0;   // explicit Ljubljana: the user stored this choice
+constexpr uint8_t kStartLast       = 1;   // Last position (the saved view)
+constexpr uint8_t kStartMyPosition = 2;   // S529 N1: My position, and the default when nothing is stored
 
-// One stored byte -> the choice. Only a present 1 is Last; absent, corrupt, or 0 is Ljubljana.
+// The NEW default: what a device with no `mapstart` key uses.
+constexpr uint8_t kStartPositionDefault = kStartMyPosition;
+
+// One stored byte (+ whether the key exists at all) -> the choice. A present 0 is an EXPLICIT Ljubljana and is
+// kept; only an ABSENT key gets the new default; a corrupt byte falls back to Ljubljana, never to a guess.
 constexpr uint8_t startPositionFromStored(uint32_t value, bool present) {
-    return (present && value == kStartLast) ? kStartLast : kStartLjubljana;
+    if (!present) return kStartPositionDefault;
+    if (value == kStartLjubljana || value == kStartLast || value == kStartMyPosition) return (uint8_t)value;
+    return kStartLjubljana;
+}
+
+constexpr bool startPositionValid(uint8_t position) {
+    return position == kStartLjubljana || position == kStartLast || position == kStartMyPosition;
 }
 
 // The row's value: short enough for the value column.
 constexpr const char* startPositionLabel(uint8_t position) {
-    return position == kStartLast ? "Last position" : "Ljubljana";
+    if (position == kStartLast) return "Last position";
+    if (position == kStartMyPosition) return "My position";
+    return "Ljubljana";
 }
 
 // The sub-page/preview wording, where the default may be spelled out.
 constexpr const char* startPositionLongLabel(uint8_t position) {
-    return position == kStartLast ? "Last position" : "Ljubljana (default)";
+    if (position == kStartLast) return "Last position";
+    if (position == kStartMyPosition) return "My position (default)";
+    return "Ljubljana";
 }
 
-// Enter: the other choice (there are two).
+// Enter: My position -> Last position -> Ljubljana -> My position. A value that is none of the three is
+// normalised to the default first, never carried into a neighbour.
 constexpr uint8_t startPositionCycle(uint8_t position) {
-    return position == kStartLast ? kStartLjubljana : kStartLast;
+    if (position == kStartMyPosition) return kStartLast;
+    if (position == kStartLast) return kStartLjubljana;
+    if (position == kStartLjubljana) return kStartMyPosition;
+    return kStartPositionDefault;
 }
+
+// S529 N1: WHAT the first draw centres on, once the stored choice is known. The decision is pure; main.cpp does
+// the pixels (map_pack's own slippy maths) and the clamp, exactly as it does for every other move.
+//   · Last position asked for and a valid saved view exists -> that view (unchanged since S514);
+//   · Last position asked for but nothing usable is saved  -> Ljubljana, as today (never a surprise place);
+//   · My position asked for and one is stored              -> My position;
+//   · My position asked for but none is stored             -> Ljubljana (the ticket's fallback);
+//   · Ljubljana                                            -> Ljubljana.
+enum class StartCentre : uint8_t { Ljubljana = 0, SavedView = 1, MyPosition = 2 };
+
+constexpr StartCentre startCentreFor(uint8_t choice, bool my_set, bool saved_view_ok) {
+    if (choice == kStartLast) return saved_view_ok ? StartCentre::SavedView : StartCentre::Ljubljana;
+    if (choice == kStartMyPosition && my_set) return StartCentre::MyPosition;
+    return StartCentre::Ljubljana;
+}
+
 
 // ------------------------------------------------------------------------------------------------- start zoom
 constexpr int kStartZoomMin     = 12;

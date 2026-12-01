@@ -75,6 +75,9 @@ struct MapView {
     // S526 rB: PICK MODE. The centre crosshair gets the steady (not 2 s) centre mark, the top edge says what
     // Enter does, and the hint bar carries only move/zoom/save/cancel. The panel is closed, so it is full width.
     bool    picking        = false;
+    // S529 N2: FOLLOW ('c'): the view is about My position, so the `c` chip reads "follow" and is drawn as an
+    // ON chip (gold cap + outline + label) like `t traces` / `a all` / `l names`.
+    bool    follow         = false;
 
     // The transmission menu and its two sheets. The rows/lines are file-scope buffers in main.cpp (no large
     // object on a task stack); this view only points at them.

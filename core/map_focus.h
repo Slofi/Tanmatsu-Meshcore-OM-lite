@@ -41,6 +41,7 @@ enum class MapAction : uint8_t {
     OpenMenu,        // Enter on the selected row (NOTHING selected = None: Enter does nothing)
     ClearSelection,  // S526 rA: Esc with a row selected -> fp 0, no path, panel stays open, focus -> MAP
     ToggleNames,     // S526 rA: 'l' shows/hides the node + repeater name labels (markers stay)
+    CentreFollow,    // S529 N2: 'c' = centre on My position and turn FOLLOW on (local only)
 };
 
 // S526 rA: the pan steps. 64 px is the old kTilePx/4 and stays the plain arrow's step; a modifier picks the
@@ -60,8 +61,11 @@ inline int mapPanStepPx(bool shift, bool ctrl) {
 // `has_selection` is the panel's sel_fp != 0. S526 rA: Esc is ONE LEVEL PER PRESS, and the ONE decision that needs
 // to know whether a row is selected is this function (host-tested in test_map_focus.cpp).
 // S526 rB: `picking` is the fixed-crosshair PICK MODE. It owns the keys: arrows pan (+ modifiers), +/- zoom,
-// Enter saves, Esc cancels, and EVERY other map key (t/d/a/l/p/tab…) is None, so nothing else can change under
+// Enter saves, Esc cancels, and EVERY other map key (t/d/a/l/p/c/tab…) is None, so nothing else can change under
 // the crosshair. The panel is closed while picking, so this branch is checked first.
+// S529 N2: `c` (and `C`) -> CentreFollow wherever the MAP owns the keys: the panel closed, and the panel open
+// with MAP focus. The LIST focus keeps Up/Down/Enter (its bar does not offer `c`, exactly as it does not offer
+// `d`/`p`). The Chat page's `c` copy key lives inside the Chat branch; the Map page has no text field at all.
 inline MapAction mapKeyAction(bool panel_open, MapFocus focus, bool has_selection, tm::Key key, char ch,
                               bool picking = false) {
     if (picking) {
@@ -91,6 +95,7 @@ inline MapAction mapKeyAction(bool panel_open, MapFocus focus, bool has_selectio
                 if (ch == 't' || ch == 'T') return MapAction::ToggleTraces;
                 if (ch == 'p' || ch == 'P') return MapAction::SetMyPosition;
                 if (ch == 'l' || ch == 'L') return MapAction::ToggleNames;
+                if (ch == 'c' || ch == 'C') return MapAction::CentreFollow;
                 if (ch == '+' || ch == '=') return MapAction::ZoomIn;
                 if (ch == '-') return MapAction::ZoomOut;
                 return MapAction::None;
@@ -122,7 +127,7 @@ inline MapAction mapKeyAction(bool panel_open, MapFocus focus, bool has_selectio
     }
 
     // MAP focus with the panel open: all four arrows pan, +/- zoom, T traces, A all, L names, P my position,
-    // D closes, Esc clears a selection first (then closes), Tab -> LIST.
+    // C centre+follow, D closes, Esc clears a selection first (then closes), Tab -> LIST.
     switch (key) {
         case tm::Key::Up: return MapAction::PanUp;
         case tm::Key::Down: return MapAction::PanDown;
@@ -138,6 +143,7 @@ inline MapAction mapKeyAction(bool panel_open, MapFocus focus, bool has_selectio
             if (ch == 'a' || ch == 'A') return MapAction::ToggleAll;
             if (ch == 'l' || ch == 'L') return MapAction::ToggleNames;
             if (ch == 'p' || ch == 'P') return MapAction::SetMyPosition;
+            if (ch == 'c' || ch == 'C') return MapAction::CentreFollow;
             if (ch == '+' || ch == '=') return MapAction::ZoomIn;
             if (ch == '-') return MapAction::ZoomOut;
             return MapAction::None;
@@ -145,5 +151,46 @@ inline MapAction mapKeyAction(bool panel_open, MapFocus focus, bool has_selectio
     }
 }
 
+// ------------------------------------------------------------------------ S529 N2: FOLLOW (the 'c' flag)
+// FOLLOW means "the view is about My position": every change of My position re-centres the view (clamped like
+// every other move) at the CURRENT zoom. It is RAM only — never an NVS byte — so a reboot can never leave a map
+// that silently follows something the user has forgotten about.
+//
+// The five events, each one a pure decision, so main.cpp only performs them:
+//   · 'c'               -> centre now and FOLLOW ON; with no My position, FOLLOW stays OFF and the caller says
+//                          "My position is not set: Settings › MAP › My position" (2.5 s);
+//   · a pan (any arrow, any modifier) -> FOLLOW OFF (the user chose to look somewhere else);
+//   · a zoom            -> FOLLOW STAYS, and the view is re-centred on My position at the new zoom (the ticket:
+//                          "zooms about My position");
+//   · My position changed (manual save now, GPS later) while FOLLOW is ON -> re-centre at the current zoom;
+//   · My position cleared while FOLLOW is ON -> FOLLOW OFF (nothing left to follow).
+// Leaving the Map page keeps the flag: it is one bool, the view state already survives the page, and no write
+// is involved, so "cheap and safe" is the honest answer (a GPS position that moves while the user is away is
+// exactly what he asked to follow).
+struct MapFollow {
+    bool follow       = false;   // the flag AFTER this event
+    bool centre       = false;   // re-centre the view on My position now (the caller clamps)
+    bool notice_unset = false;   // My position is not set: say so, do not follow
+};
+
+constexpr MapFollow mapFollowCentre(bool my_set) {
+    if (!my_set) return MapFollow{false, false, true};
+    return MapFollow{true, true, false};
+}
+
+constexpr MapFollow mapFollowPan() { return MapFollow{false, false, false}; }
+
+constexpr MapFollow mapFollowZoom(bool follow, bool my_set) {
+    const bool on = follow && my_set;   // an unset position cannot be zoomed about: it turns FOLLOW off
+    return MapFollow{on, on, false};
+}
+
+constexpr MapFollow mapFollowPosition(bool follow, bool my_set, bool moved) {
+    if (!my_set) return MapFollow{false, false, false};
+    if (follow && moved) return MapFollow{true, true, false};
+    return MapFollow{follow, false, false};
+}
+
 }  // namespace ui
 }  // namespace om
+

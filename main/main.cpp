@@ -2052,10 +2052,19 @@ extern "C" void app_main(void) {
     // the view) went with it: nothing clamps this any more, and a message arriving above the box does not move it.
     static int chat_scroll = 0;
     // Step 6: the Map page's view. wx/wy are the world pixel at the top-left of the map area; -1 means
-    // "not placed yet", which the first draw places from the MAP settings (Last position or Ljubljana) at the
-    // chosen Start zoom (S514/EST-447; the default is still today's Ljubljana at z16).
+    // "not placed yet", which the first draw places from the MAP settings at the chosen Start zoom
+    // (S514/EST-447; S529 N1: the choices are My position — the new default — Last position or Ljubljana).
     int64_t map_wx = -1, map_wy = -1;
     int     map_z  = om::map::startZoomFromStored((uint32_t)om::maplink::mapStartZoom(), true);
+    // S529 N2: FOLLOW ('c'). RAM only — never an NVS byte — and the transitions are core/map_focus.h
+    // (mapFollowCentre/Pan/Zoom/Position, host-tested). `seen_*` is the My position the follow logic last saw,
+    // so a change from ANY source (the manual pick today, GPS later) is one comparison, not a callback.
+    bool     map_follow         = false;
+    bool     map_follow_seen_set = false;
+    int32_t  map_follow_lat_e6  = 0;
+    int32_t  map_follow_lon_e6  = 0;
+    // The one wording for "there is nothing to follow" (2.5 s). Local only: it names a Settings row, not a place.
+    static const char* const kMapNoMyPos = "My position is not set: Settings \xE2\x80\xBA MAP \xE2\x80\xBA My position";
     // The last-position write's state: the monotonic ms of the last successful write (0 = none this boot) and
     // whether the view has moved since. The RULE is core/map_settings.h::lastPositionWriteDue (time passed in).
     uint32_t map_last_write_ms = 0;
@@ -3663,6 +3672,77 @@ extern "C" void app_main(void) {
         return n;
     };
 
+    // ---- S529 N1/N2: WHERE the map is, in one place ------------------------------------------------------
+    // mapPlaceAt: centre the view ON a coordinate at zoom z, clamped exactly like a pan. The pixels are
+    // map_pack's own slippy maths (worldPxXForLon/YForLat), never a second copy of the formula.
+    auto mapPlaceAt = [&](double lat, double lon, int z, int w, int h, int64_t* wx, int64_t* wy) {
+        *wx = om::map::worldPxXForLon(lon, z) - w / 2;
+        *wy = om::map::worldPxYForLat(lat, z) - h / 2;
+        om::map::clampWorldPixel(z, wx, wy, w, h);
+    };
+    // Presernov trg, Ljubljana — Filip's S513 ask (the map used to open on the tile near Litija).
+    static constexpr double kMapLjLat = 46.0514, kMapLjLon = 14.5060;
+    // Centre on My position at zoom z (false when there is none: the caller says so, it never guesses).
+    auto mapCentreMy = [&](const om::map::MyPosition& my, int z, int w) -> bool {
+        if (!my.set) return false;
+        mapPlaceAt((double)my.lat_e6 / 1000000.0, (double)my.lon_e6 / 1000000.0, z, w, om::ui::kMapAreaH,
+                   &map_wx, &map_wy);
+        map_highlight    = false;
+        map_view_changed = true;
+        return true;
+    };
+    // THE START VIEW (S529 N1): the decision is core/map_settings.h::startCentreFor, host-tested; this only
+    // performs it. My position (the new default) / Last position / Ljubljana, and My position-not-set falls
+    // back to Ljubljana. Used by the first draw and by the 'p' pick's implied view, so they cannot disagree.
+    auto mapStartView = [&](int z, int w, int64_t* wx, int64_t* wy) {
+        om::map::SavedView   saved;
+        om::map::MyPosition  my;
+        int64_t              sx = 0, sy = 0;
+        const bool saved_ok = om::maplink::loadLastView(&saved) &&
+                              om::map::startViewFromSaved(saved, z, w, om::ui::kMapAreaH, &sx, &sy);
+        om::maplink::loadMyPosition(&my);
+        const om::map::StartCentre sc = om::map::startCentreFor(om::maplink::mapStartPosition(), my.set, saved_ok);
+        if (sc == om::map::StartCentre::SavedView) {
+            *wx = sx;
+            *wy = sy;
+            om::map::clampWorldPixel(z, wx, wy, w, om::ui::kMapAreaH);
+            return;
+        }
+        if (sc == om::map::StartCentre::MyPosition) {
+            mapPlaceAt((double)my.lat_e6 / 1000000.0, (double)my.lon_e6 / 1000000.0, z, w, om::ui::kMapAreaH, wx,
+                       wy);
+            return;
+        }
+        mapPlaceAt(kMapLjLat, kMapLjLon, z, w, om::ui::kMapAreaH, wx, wy);
+    };
+    // S529 N2: FOLLOW's once-a-pass sync. A My-position change from ANY source (the manual pick today, GPS
+    // later) re-centres the view at the CURRENT zoom while FOLLOW is on; a cleared position turns it off and
+    // says why. The DECISION is core/map_focus.h::mapFollowPosition (host-tested). Returns true when it moved
+    // the view or raised the notice, so the caller repaints.
+    auto mapFollowSync = [&]() -> bool {
+        om::map::MyPosition my;
+        om::maplink::loadMyPosition(&my);
+        const bool moved = (my.set != map_follow_seen_set) ||
+                           (my.set && (my.lat_e6 != map_follow_lat_e6 || my.lon_e6 != map_follow_lon_e6));
+        const om::ui::MapFollow st = om::ui::mapFollowPosition(map_follow, my.set, moved);
+        const bool was_on = map_follow;
+        map_follow          = st.follow;
+        map_follow_seen_set = my.set;
+        map_follow_lat_e6   = my.lat_e6;
+        map_follow_lon_e6   = my.lon_e6;
+        bool repaint = false;
+        if (was_on && !st.follow && !my.set) {
+            om::ui::noticeSet(kMapNoMyPos, 2500);
+            ESP_LOGI(TAG, "map: follow off, My position cleared");
+            repaint = true;
+        }
+        if (st.centre && mapCentreMy(my, map_z, om::ui::mapDrawW(map_panel_open))) {
+            ESP_LOGI(TAG, "map: follow re-centred at z%d", map_z);   // no coordinates: local only
+            repaint = true;
+        }
+        return repaint;
+    };
+
     // ---- the Map page (step 6): the offline tiles from the card, pan with the arrows, zoom with +/-.
     auto drawMapPage = [&]() {
         if (map_panel_open) mapPanelResync();
@@ -3677,26 +3757,12 @@ extern "C" void app_main(void) {
             mv.problem = "No card: the map packs live on the SD card.";
         } else {
             if (map_wx < 0 || map_wy < 0) {
-                // First draw. S514/EST-447: the MAP settings decide. "Last position" restores the centre of the
-                // view the Map page was left at (NVS), converted to the chosen Start zoom; Ljubljana is the
-                // default and today's behaviour. Either answer is clamped, and a missing/invalid saved view
-                // falls back to Ljubljana rather than guessing.
-                bool placed = false;
-                if (om::map::startPositionFromStored(om::maplink::mapStartPosition(), true) == om::map::kStartLast) {
-                    om::map::SavedView saved;
-                    if (om::maplink::loadLastView(&saved)) {
-                        placed = om::map::startViewFromSaved(saved, map_z, map_w, om::ui::kMapAreaH,
-                                                            &map_wx, &map_wy);
-                    }
-                }
-                if (!placed) {
-                    // Centre ON Ljubljana (Presernov trg, 46.0514 N 14.5060 E), Filip's ask in S513. It used to
-                    // centre the TILE containing 46.15 N 14.99 E (near Litija), so the map opened somewhere else
-                    // and up to half a tile off.
-                    map_wx = om::map::worldPxXForLon(14.5060, map_z) - map_w / 2;
-                    map_wy = om::map::worldPxYForLat(46.0514, map_z) - om::ui::kMapAreaH / 2;
-                }
-                om::map::clampWorldPixel(map_z, &map_wx, &map_wy, map_w, om::ui::kMapAreaH);
+                // First draw. S514/EST-447, extended by S529 N1: the START POSITION row decides, and it now has
+                // three answers — My position (the new default), Last position (the saved view, converted to the
+                // Start zoom) and Ljubljana. With My position not set the default falls back to Ljubljana, so a
+                // device that never set a position opens exactly where it did before. The rule is
+                // core/map_settings.h::startCentreFor (host-tested); this only performs it and clamps.
+                mapStartView(map_z, map_w, &map_wx, &map_wy);
             }
             mv.wx = map_wx;
             mv.wy = map_wy;
@@ -3718,6 +3784,7 @@ extern "C" void app_main(void) {
                             (int32_t)(mynow - map_my_centre_until_ms) < 0;
         mv.traces        = map_traces;
         mv.picking       = map_pick;   // S526 rB: full-width fixed-crosshair pick mode
+        mv.follow        = map_follow; // S529 N2: the 'c' chip's ON state
         mv.show_names    = om::maplink::namesShown();   // S526 rA: cached in map_link, no flash read on a draw
         mv.screen_on     = !g_screen_power.off;   // S525: a dark panel samples no trace frames
         mv.show_all      = map_show_all;
@@ -3796,8 +3863,9 @@ extern "C" void app_main(void) {
         }
     };
 
-    // S525 r4: the centre of the CURRENT view, or (never opened this boot) the view the Map would open at:
-    // Last position at the Start zoom when that is the MAP choice, else Ljubljana — the MAP start position.
+    // S525 r4: the centre of the CURRENT view, or (never opened this boot) the view the Map would open at —
+    // S529 N1: the SAME start rule the first draw uses (mapStartView: My position / Last position / Ljubljana),
+    // so the crosshair and the map can never open in different places.
     // The inverse is map_pack's own slippy maths (core/my_position.h), never a second formula.
     auto mapCentreLatLon = [&](int32_t* out_lat, int32_t* out_lon) -> bool {
         if (out_lat == nullptr || out_lon == nullptr) return false;
@@ -3807,18 +3875,7 @@ extern "C" void app_main(void) {
         if (wx < 0 || wy < 0) {
             z = (int)om::maplink::mapStartZoom();
             w = om::ui::kMapAreaW;
-            bool placed = false;
-            if (om::map::startPositionFromStored(om::maplink::mapStartPosition(), true) ==
-                om::map::kStartLast) {
-                om::map::SavedView sv;
-                if (om::maplink::loadLastView(&sv))
-                    placed = om::map::startViewFromSaved(sv, z, w, om::ui::kMapAreaH, &wx, &wy);
-            }
-            if (!placed) {
-                wx = om::map::worldPxXForLon(14.5060, z) - w / 2;
-                wy = om::map::worldPxYForLat(46.0514, z) - om::ui::kMapAreaH / 2;
-            }
-            om::map::clampWorldPixel(z, &wx, &wy, w, om::ui::kMapAreaH);
+            mapStartView(z, w, &wx, &wy);
         }
         om::map::MyPosition mp;
         if (!om::map::myPositionCentre(z, wx, wy, w, om::ui::kMapAreaH, &mp)) return false;
@@ -6896,20 +6953,33 @@ extern "C" void app_main(void) {
                                 om::map::panBy(map_z, &map_wx, &map_wy, dx, dy, map_w, om::ui::kMapAreaH);
                                 map_highlight    = false;
                                 map_view_changed = true;
+                                // S529 N2: a pan asks to look SOMEWHERE ELSE, so FOLLOW goes off (the 'c' chip
+                                // loses its gold). Pure transition, host-tested: mapFollowPan.
+                                if (map_follow) ESP_LOGI(TAG, "map: follow off (panned)");
+                                map_follow = om::ui::mapFollowPan().follow;
                                 handled = true;
                                 dirty   = true;
                                 break;
                             }
                             case MapAction::ZoomIn:
-                                mapZoom(map_z + 1);
+                            case MapAction::ZoomOut: {
+                                mapZoom(map_z + (act == MapAction::ZoomIn ? 1 : -1));
+                                // S529 N2: zooming KEEPS follow and zooms ABOUT My position: the new zoom's
+                                // centre is My position again (clamped like every other move).
+                                om::map::MyPosition my;
+                                om::maplink::loadMyPosition(&my);
+                                const om::ui::MapFollow st = om::ui::mapFollowZoom(map_follow, my.set);
+                                map_follow = st.follow;
+                                if (st.centre) {
+                                    mapCentreMy(my, map_z, om::ui::mapDrawW(map_panel_open));
+                                    map_follow_seen_set = my.set;
+                                    map_follow_lat_e6   = my.lat_e6;
+                                    map_follow_lon_e6   = my.lon_e6;
+                                }
                                 handled = true;
                                 dirty   = true;
                                 break;
-                            case MapAction::ZoomOut:
-                                mapZoom(map_z - 1);
-                                handled = true;
-                                dirty   = true;
-                                break;
+                            }
                             case MapAction::ToggleTraces:
                                 map_traces = !map_traces;
                                 // S525 r3: ON replays the newest 12 HEARD rows, oldest first, 260 ms apart; OFF
@@ -6932,6 +7002,31 @@ extern "C" void app_main(void) {
                                 handled = true;
                                 dirty   = true;
                                 break;
+                            case MapAction::CentreFollow: {
+                                // S529 N2: 'c' centres on My position and turns FOLLOW ON. With no position
+                                // stored nothing moves and FOLLOW stays OFF: the notice names the Settings row
+                                // (2.5 s, the ticket's wording) instead of guessing a place.
+                                om::map::MyPosition my;
+                                om::maplink::loadMyPosition(&my);
+                                const om::ui::MapFollow st = om::ui::mapFollowCentre(my.set);
+                                map_follow = st.follow;
+                                if (st.notice_unset) {
+                                    om::ui::noticeSet(kMapNoMyPos, 2500);
+                                    ESP_LOGI(TAG, "map: 'c' with My position unset; follow stays off");
+                                } else if (st.centre) {
+                                    mapCentreMy(my, map_z, om::ui::mapDrawW(map_panel_open));
+                                    map_follow_seen_set = my.set;
+                                    map_follow_lat_e6   = my.lat_e6;
+                                    map_follow_lon_e6   = my.lon_e6;
+                                    map_my_centre_until_ms =
+                                        (uint32_t)(esp_timer_get_time() / 1000) + 2000u;
+                                    om::ui::noticeSet("Following my position", 1500);
+                                    ESP_LOGI(TAG, "map: follow on (centred at z%d)", map_z);   // no coordinates
+                                }
+                                handled = true;
+                                dirty   = true;
+                                break;
+                            }
                             case MapAction::SetMyPosition:
                                 // S526 rB: 'p' is DOOR (b). It no longer saves the centre on the spot (the
                                 // user: "My position in settings should open up a map to select position");
@@ -7623,6 +7718,14 @@ extern "C" void app_main(void) {
         // RULE is core/map_settings.h (time passed in); this only supplies the monotonic clock and the view.
         // S525: after a PowerOff no NEW SD write may start.
         if (!powering_off && core.router().current() == tm::Page::Map) saveMapLastView(false);
+
+        // S529 N2: FOLLOW, once per pass while the Map page is on screen and the view is placed. A My-position
+        // change (the manual pick today, GPS later) re-centres the view at the CURRENT zoom; a cleared position
+        // turns FOLLOW off with the one notice. Nothing happens (and nothing is read from flash) when unchanged:
+        // loadMyPosition is a cached copy and this is one compare. The first placement is always the START
+        // position row's job, so the sync waits for map_wx >= 0.
+        if (core.router().current() == tm::Page::Map && map_wx >= 0 && map_wy >= 0 && mapFollowSync())
+            dirty = true;
 
         // S513/EST-437: the contact table's one NVS write, on the MAIN task. The radio task only raised a flag;
         // a structural change goes on this pass, last-heard/SNR waits for the blob's 10-minute floor. Cheap when

@@ -154,8 +154,92 @@ void testPickMode() {
     CHECK_EQ(actpick(tm::Key::Char, 'a'), MapAction::None);
     CHECK_EQ(actpick(tm::Key::Char, 'l'), MapAction::None);
     CHECK_EQ(actpick(tm::Key::Char, 'p'), MapAction::None);
+    CHECK_EQ(actpick(tm::Key::Char, 'c'), MapAction::None);   // S529 N2: 'c' never shifts the crosshair
     CHECK_EQ(actpick(tm::Key::Tab), MapAction::None);
     CHECK_EQ(actpick(tm::Key::Backspace), MapAction::None);
+}
+
+// S529 N2: `c` (and `C`) = centre on My position + FOLLOW on. It works where the MAP owns the keys and nowhere
+// else. ARMED: v127 returned None for 'c' on every one of these (it was not a Map key at all).
+void testCentreFollowKey() {
+    printf("test  c/C: centre + follow where the MAP owns the keys\n");
+    CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, 'c'), MapAction::CentreFollow);
+    CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, 'C'), MapAction::CentreFollow);
+    CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, 'c'), MapAction::CentreFollow);
+    CHECK_EQ(act(true, MapFocus::Map, tm::Key::Char, 'C'), MapAction::CentreFollow);
+    // Armed, the v127 answer: None in both places.
+    {
+        const long got = static_cast<long>(act(false, MapFocus::Map, tm::Key::Char, 'c'));
+        const long want = static_cast<long>(MapAction::CentreFollow);
+        printf("  armed  panel closed, 'c': got %ld (v127 None=%ld), want %ld\n", got,
+               (long)MapAction::None, want);
+    }
+    // The LIST owns Up/Down/Enter, so 'c' stays out of it (its bar does not offer it either, like 'd'/'p').
+    CHECK_EQ(act(true, MapFocus::List, tm::Key::Char, 'c'), MapAction::None);
+    // Unchanged neighbours: 'd' still opens/closes, '-' still zooms.
+    CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, 'd'), MapAction::OpenPanel);
+    CHECK_EQ(act(false, MapFocus::Map, tm::Key::Char, '-'), MapAction::ZoomOut);
+}
+
+// S529 N2: FOLLOW's five transitions, each a pure decision (core/map_focus.h::mapFollow*).
+void testFollowTransitions() {
+    printf("test  follow: c centres, pan drops it, zoom keeps it about My position, unset turns it off\n");
+    using om::ui::MapFollow;
+    // 'c' with a position: centre now, FOLLOW on.
+    {
+        const MapFollow d = om::ui::mapFollowCentre(true);
+        printf("  armed  'c' with a position: got follow=%d centre=%d, want follow=1 centre=1\n", (int)d.follow,
+               (int)d.centre);
+        CHECK(d.follow);
+        CHECK(d.centre);
+        CHECK(!d.notice_unset);
+    }
+    // 'c' with NO position: nothing moves, FOLLOW stays OFF, and the caller says why.
+    {
+        const MapFollow d = om::ui::mapFollowCentre(false);
+        printf("  armed  'c' unset: got follow=%d centre=%d notice=%d, want 0/0/1\n", (int)d.follow, (int)d.centre,
+               (int)d.notice_unset);
+        CHECK(!d.follow);
+        CHECK(!d.centre);
+        CHECK(d.notice_unset);
+    }
+    // Pan: FOLLOW off, no re-centre (whatever it was).
+    CHECK(!om::ui::mapFollowPan().follow);
+    CHECK(!om::ui::mapFollowPan().centre);
+    // Zoom keeps FOLLOW and re-centres on My position at the NEW zoom.
+    {
+        const MapFollow d = om::ui::mapFollowZoom(true, true);
+        CHECK(d.follow);
+        CHECK(d.centre);
+        // A zoom with FOLLOW OFF only zooms: about the screen centre, as it always did.
+        const MapFollow off = om::ui::mapFollowZoom(false, true);
+        CHECK(!off.follow);
+        CHECK(!off.centre);
+        // A zoom with no My position cannot be about one: FOLLOW goes off rather than pretending.
+        const MapFollow gone = om::ui::mapFollowZoom(true, false);
+        CHECK(!gone.follow);
+        CHECK(!gone.centre);
+    }
+    // A position change while FOLLOW is on: re-centre, keep following.
+    {
+        const MapFollow d = om::ui::mapFollowPosition(true, true, true);
+        printf("  armed  position changed: got centre=%d, want 1\n", (int)d.centre);
+        CHECK(d.follow);
+        CHECK(d.centre);
+        // Nothing moved: no re-centre (a redraw must not steal the view back).
+        const MapFollow same = om::ui::mapFollowPosition(true, true, false);
+        CHECK(same.follow);
+        CHECK(!same.centre);
+        // FOLLOW off: a change moves nothing (the user's own view wins until 'c').
+        const MapFollow off = om::ui::mapFollowPosition(false, true, true);
+        CHECK(!off.follow);
+        CHECK(!off.centre);
+        // Cleared while following: FOLLOW goes off, the view stays where it is.
+        const MapFollow cleared = om::ui::mapFollowPosition(true, false, true);
+        CHECK(!cleared.follow);
+        CHECK(!cleared.centre);
+        CHECK(!cleared.notice_unset);   // the notice belongs to the 'c' key, not to a background change
+    }
 }
 
 void testMenuRows() {
@@ -308,6 +392,8 @@ int main() {
     testMapFocus();
     testListFocus();
     testPickMode();
+    testCentreFollowKey();
+    testFollowTransitions();
     testMenuRows();
     testDirectHopList();
     testHopListOrderAndDistances();

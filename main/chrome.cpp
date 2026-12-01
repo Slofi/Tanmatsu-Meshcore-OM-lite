@@ -744,7 +744,9 @@ void drawHintBar(Screen& s, tm::Page active, const HintItem* hints, int hint_cou
     int hx = kTmPad;
     // S526 rA: the Map now carries up to 7 chips with the panel open, all of which fit 800 px (measured on
     // sans_hint11: see the S526 notes). The 6 cap was the Launcher-era limit and would silently drop the last one.
-    for (int i = 0; i < hint_count && hints && i < 8; i++) {
+    // S529 N2: the Map's panel-open bar gained `c centre`, so the cap is 9 — measured at x = 742 of 774 for that
+    // row, i.e. the widest bar in the app still fits and no chip is dropped.
+    for (int i = 0; i < hint_count && hints && i < 9; i++) {
         if (hints[i].key == nullptr || hints[i].key[0] == '\0') continue;
         // S515/EST-467: the cap grows with its key text, because "Enter" is five glyphs and a 30 px cap
         // clipped it. A short key still gets the old 30 px, so no bar quietly changes width for nothing.

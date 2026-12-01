@@ -961,26 +961,37 @@ void drawMap(Screen& s, const MapView& v) {
         bar[5].on = v.show_names;
         drawHintBar(s, tm::Page::Map, bar, 6);
     } else if (v.panel_open) {
-        // 8 chips: the 6 that exist today, plus 'l names' and the Esc level ('close' / 'clear'). Measured on
-        // sans_hint11: they end at x = 653, so 121 px stay clear of the right edge (the bar is 800 wide).
+        // S529 N2: 9 chips now — the 8 above plus `c centre` (which reads "follow" in gold while FOLLOW is on).
+        // Measured on the shipped sans_hint11 advances with chrome.cpp's own rule (kw = max(textWidth(key)+10,
+        // 30); item = kw+4+8+lw+10; start x = 18; limit 774 = 800 - 18 - 8):
+        //   · the 8 without `c`            ends at x = 654 (120 px spare);
+        //   · + `c centre`                 ends at x = 742 ( 32 px spare);
+        //   · + `c follow` (the ON label)  ends at x = 739 ( 35 px spare).
+        // So no chip is dropped and nothing else moves; the bar's loop cap was raised from 8 to 9 for this row.
         static const HintItem hints[] = {{"dpad", "pan"},  {"+/-", "zoom"},  {"tab", "list"}, {"t", "traces", false},
                                          {"a", "all", false}, {"l", "names", false}, {"d", "close"},
-                                         {"esc", "close"}};
-        HintItem bar[8];
-        for (int i = 0; i < 8; ++i) bar[i] = hints[i];
+                                         {"esc", "close"}, {"c", "centre", false}};
+        HintItem bar[9];
+        for (int i = 0; i < 9; ++i) bar[i] = hints[i];
         bar[3].on = v.traces;
         bar[4].on = v.show_all;
         bar[5].on = v.show_names;
         if (v.sel_fp != 0) bar[7].label = "clear";
-        drawHintBar(s, tm::Page::Map, bar, 8);
+        bar[8].on = v.follow;
+        if (v.follow) bar[8].label = "follow";   // the ON chip says FOLLOW, in gold
+        drawHintBar(s, tm::Page::Map, bar, 9);
     } else {
+        // S529 N2: the `c centre` chip (5 -> 6). Measured the same way: the 5 above end at x = 444; with
+        // `c centre` they end at x = 532 (242 px spare), and with the ON label `c follow` at x = 529.
         static const HintItem hints[] = {{"dpad", "pan"}, {"+/-", "zoom"}, {"t", "traces", false},
-                                         {"l", "names", false}, {"d", "heard"}};
-        HintItem on[5];
-        for (int i = 0; i < 5; ++i) on[i] = hints[i];
+                                         {"l", "names", false}, {"d", "heard"}, {"c", "centre", false}};
+        HintItem on[6];
+        for (int i = 0; i < 6; ++i) on[i] = hints[i];
         on[2].on = v.traces;
         on[3].on = v.show_names;
-        drawHintBar(s, tm::Page::Map, on, 5);
+        on[5].on = v.follow;
+        if (v.follow) on[5].label = "follow";
+        drawHintBar(s, tm::Page::Map, on, 6);
     }
 }
 

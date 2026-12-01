@@ -170,19 +170,73 @@ void test_new_node_notice_default() {
 
 // ----------------------------------------------------------------------------------- 5. start position
 void test_map_start_position_choice() {
-  printf("test  map start position: Ljubljana unless a stored 1, and Enter flips it\n");
-  CHECK_EQ(om::map::startPositionFromStored(0, true), om::map::kStartLjubljana);
+  printf("test  map start position: absent -> My position (the new default), a stored 0 stays Ljubljana\n");
+  // S529 N1 — ARMED. The v127 code returned Ljubljana for an ABSENT key
+  // (`startPositionFromStored(0,false)` got 0 = Ljubljana); this round wants My position (2), because the
+  // ticket makes it the default. The byte alone cannot tell "never set" from "explicitly Ljubljana": BOTH are 0.
+  // The key's PRESENCE is the discriminator, which is why `present` is an argument (map_link passes the result
+  // of nvs_get_u8 == ESP_OK).
+  {
+    const long gone = static_cast<long>(om::map::startPositionFromStored(0, false));
+    const long want = static_cast<long>(om::map::kStartMyPosition);
+    printf("  armed  absent key: got %ld (v127 Ljubljana), want %ld (My position)\n", gone, want);
+    CHECK_EQ(om::map::startPositionFromStored(0, false), om::map::kStartMyPosition);
+    CHECK_EQ(om::map::startPositionFromStored(1, false), om::map::kStartMyPosition);  // absent: the byte is not read
+    CHECK_EQ(om::map::kStartPositionDefault, om::map::kStartMyPosition);
+  }
+  // A PRESENT byte is the user's choice and is kept exactly as stored (the migration rule).
+  CHECK_EQ(om::map::startPositionFromStored(0, true), om::map::kStartLjubljana);      // explicit Ljubljana survives
   CHECK_EQ(om::map::startPositionFromStored(1, true), om::map::kStartLast);
-  CHECK_EQ(om::map::startPositionFromStored(0, false), om::map::kStartLjubljana);
-  CHECK_EQ(om::map::startPositionFromStored(1, false), om::map::kStartLjubljana);   // absent
-  CHECK_EQ(om::map::startPositionFromStored(9, true), om::map::kStartLjubljana);    // corrupt
+  CHECK_EQ(om::map::startPositionFromStored(2, true), om::map::kStartMyPosition);
+  CHECK_EQ(om::map::startPositionFromStored(9, true), om::map::kStartLjubljana);      // corrupt -> Ljubljana
+  CHECK_EQ(om::map::startPositionFromStored(200, true), om::map::kStartLjubljana);
+
+  CHECK(om::map::startPositionValid(om::map::kStartLjubljana));
+  CHECK(om::map::startPositionValid(om::map::kStartLast));
+  CHECK(om::map::startPositionValid(om::map::kStartMyPosition));
+  CHECK(!om::map::startPositionValid(3));
+  CHECK(!om::map::startPositionValid(255));
 
   CHECK_STR(om::map::startPositionLabel(om::map::kStartLjubljana), "Ljubljana");
   CHECK_STR(om::map::startPositionLabel(om::map::kStartLast), "Last position");
-  CHECK_STR(om::map::startPositionLongLabel(om::map::kStartLjubljana), "Ljubljana (default)");
+  CHECK_STR(om::map::startPositionLabel(om::map::kStartMyPosition), "My position");
+  CHECK_STR(om::map::startPositionLongLabel(om::map::kStartMyPosition), "My position (default)");
+  CHECK_STR(om::map::startPositionLongLabel(om::map::kStartLjubljana), "Ljubljana");
+  CHECK_STR(om::map::startPositionLongLabel(om::map::kStartLast), "Last position");
 
-  CHECK_EQ(om::map::startPositionCycle(om::map::kStartLjubljana), om::map::kStartLast);
+  // Enter walks the three; a bad value is normalised to the default first, never carried into a neighbour.
+  CHECK_EQ(om::map::startPositionCycle(om::map::kStartMyPosition), om::map::kStartLast);
   CHECK_EQ(om::map::startPositionCycle(om::map::kStartLast), om::map::kStartLjubljana);
+  CHECK_EQ(om::map::startPositionCycle(om::map::kStartLjubljana), om::map::kStartMyPosition);
+  CHECK_EQ(om::map::startPositionCycle(9), om::map::kStartMyPosition);
+}
+
+// ------------------------------------------------------ 5b. the START CENTRE (three choices x set/unset)
+// S529 N1: what the FIRST DRAW centres on. Pure, so "My position is the default" and "not set falls back to
+// Ljubljana" are tests rather than a hope. ARMED: the v127 first draw had no My-position branch at all (a set
+// position would have opened on Ljubljana).
+void test_map_start_centre() {
+  printf("test  start centre: My position (default) / Last position / Ljubljana, with My position set or not\n");
+  using om::map::StartCentre;
+  const uint8_t my   = om::map::kStartMyPosition;
+  const uint8_t last = om::map::kStartLast;
+  const uint8_t lj   = om::map::kStartLjubljana;
+
+  // My position set: the choice decides.
+  CHECK_EQ((int)om::map::startCentreFor(my, true, false), (int)StartCentre::MyPosition);
+  CHECK_EQ((int)om::map::startCentreFor(my, true, true), (int)StartCentre::MyPosition);
+  // My position NOT set: Ljubljana, never a guess (and never a stale saved view either).
+  CHECK_EQ((int)om::map::startCentreFor(my, false, false), (int)StartCentre::Ljubljana);
+  CHECK_EQ((int)om::map::startCentreFor(my, false, true), (int)StartCentre::Ljubljana);
+  // Last position: the saved view when it is valid, else Ljubljana — exactly as in v127.
+  CHECK_EQ((int)om::map::startCentreFor(last, true, true), (int)StartCentre::SavedView);
+  CHECK_EQ((int)om::map::startCentreFor(last, true, false), (int)StartCentre::Ljubljana);
+  CHECK_EQ((int)om::map::startCentreFor(last, false, false), (int)StartCentre::Ljubljana);
+  // Ljubljana: Ljubljana, whatever else is stored.
+  CHECK_EQ((int)om::map::startCentreFor(lj, true, true), (int)StartCentre::Ljubljana);
+  CHECK_EQ((int)om::map::startCentreFor(lj, false, false), (int)StartCentre::Ljubljana);
+  printf("  armed  My position set + chosen: got My position(%d), v127 had no such branch (drew Ljubljana)\n",
+         (int)StartCentre::MyPosition);
 }
 
 // --------------------------------------------------------------------------------------- 6. start zoom
@@ -276,6 +330,7 @@ int main() {
   test_contact_clear_all();
   test_new_node_notice_default();
   test_map_start_position_choice();
+  test_map_start_centre();
   test_map_start_zoom_range();
   test_map_last_position_write_rule();
   test_map_saved_view_conversion();
