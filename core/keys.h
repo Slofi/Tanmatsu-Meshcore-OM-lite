@@ -74,7 +74,7 @@ constexpr KeyEntry kKeys[] = {
     // (badge-bsp/bsp/input.h:170). It has NEVER appeared in a device log, so this is PROVISIONAL exactly like
     // F1 was: the table fills the number, mapKey() resolves it through this table, and the `[key] nav key=14`
     // line on the glass is what confirms it. A wrong guess can only make an unknown key inert, never fake one.
-    {Key::Super, "super", 14},      // PROVISIONAL: [key] nav key=14 (to be confirmed on the glass)
+    {Key::Super, "super", 14},      // [key] nav key=14, CONFIRMED on the device 2026-12-01 12:03:09 (S529, v126 log)
     {Key::Backspace, "backspace", kUnlogged},
     // S524 r8: Tab arrives as a NAVIGATION event AND as keyboard ASCII 9 (badge_bsp_input.c:267-269, :373).
     // mapKey() keeps the keyboard copy only, the same rule Backspace already follows, so one press is one move.

@@ -3975,6 +3975,13 @@ extern "C" void app_main(void) {
             top.row   = g_rptr_focus;
             const bool closed = tm::ownTopList(top);
             g_rptr_focus = top.row;
+            if (!closed) {
+                // S529 (Filip: "pressing the RPTR mngmnt key should also do the same"): the SAME reset as a page
+                // entry (M1). Without dropping the key-follow, the list snapped back to the focused repeater,
+                // and the page-local scroll stayed where it was.
+                g_rptr_focus_key_valid = false;
+                om::ui::rptrListResetScroll();
+            }
             if (closed) {
                 g_rptr_mode  = 0;
                 g_rptr_pw[0] = '\0';
