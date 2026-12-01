@@ -1126,8 +1126,8 @@ enum class ChatSub : uint8_t { None = 0, Channel, Scope, AddKey, KeyShown };
 enum class ChatField : uint8_t { None = 0, Tag, KeyName, KeyB64, ScopeRegion, Rename, NodeName };
 enum class ConfirmTarget : uint8_t { Name = 0, RemoveChannel, ShowKey, RemoveContact, ClearContacts, ForgetRptr,
                                      DeleteEverywhere, ClearRadio, RemoveFromRadio,
-                                     RptrSetting,     // EST-470: one sheet for every safe setting
-                                     RptrForgetLogin, // S526 rE: 'r' on the RPTR list, ONE remembered login
+                                     RptrSetting,    // EST-470: one sheet for every safe setting
+                                     RptrSavedLogin, // S529 I2: 'r' on the RPTR list, the saved login in clear
                                      DeleteDmConversation,   // S524: the Chat list's Backspace
                                      MyPosition,             // S525 r4: Set / Clear the manual position
                                      Advert };               // S526 rC: the 'a' key's Local / Flood sheet
@@ -1144,7 +1144,7 @@ uint8_t      g_rptr_focus_key[6] = {};
 bool         g_rptr_focus_key_valid = false;
 char         g_rptr_pw[om::rptr::kPasswordMax + 1] = "";
 size_t       g_rptr_pw_len    = 0;
-size_t       g_rptr_pw_cursor = 0;   // S526 rG: byte index into g_rptr_pw (ASCII, so one byte per dot)
+size_t       g_rptr_pw_cursor = 0;   // S526 rG: byte index into g_rptr_pw (ASCII, one byte per character)
 uint32_t     g_rptr_status_ms = 0;
 char         g_rptr_note[64]  = "";
 
@@ -1230,11 +1230,20 @@ char          g_confirm_text[224] = "Other nodes will see the new name after the
 char          g_confirm_apply[16] = "Apply";
 char          g_confirm_alt[16]  = "";   // S525 r4: the optional third button ("Clear"); empty = none
 bool          g_confirm_danger  = false;
-// S529 G7 + P: the Forget-login sheet, its result notice and the erase all name/use the SAME repeater. `shown`
-// is what the user sees (the advertised name, or the 3-byte hex when nameless); `key` is what finds the record.
+// S529 G7 + P + I2: the Saved login sheet, its result notice and the erase all name/use the SAME repeater.
+// `shown` is what the user sees (the advertised name, or the 3-byte hex when nameless); `key` is what finds the
+// record; `pw` is the saved password shown in clear and cleared (memset) as soon as the sheet closes.
 char          g_confirm_rptr_shown[40] = "";
 uint8_t       g_confirm_rptr_key[om::rptr::kPubKeyBytes] = {};
 bool          g_confirm_rptr_key_ok = false;
+char          g_confirm_rptr_pw[om::rptr::kPasswordMax + 1] = "";
+
+// S529 I2: the password exists only while the sheet is up. Every close path (Close/Esc, Forget, a page switch)
+// calls this, so the buffer and the drawn sentence do not outlive the glass.
+void clearRptrSavedLoginPassword() {
+    memset(g_confirm_rptr_pw, 0, sizeof(g_confirm_rptr_pw));
+    memset(g_confirm_text, 0, sizeof(g_confirm_text));
+}
 
 // One getter per row, with the ROW's id naming the slot (core/settings_model.h's row-aware getter). It
 // reads the live table + stored scope on every draw; the ticket's words are "default"/"no scope"/"scope #x".
@@ -1507,6 +1516,13 @@ void mountSd() {
     }
 }
 
+// S529 I1: the key logger must never print a password. While a password field has the keyboard focus, a
+// KEYBOARD event is logged with no ASCII value at all; every non-password field keeps the old verbatim line.
+bool passwordFieldHasKeyboardFocus() {
+    if (g_rptr_mode == 1) return true;   // RPTR login
+    return g_rptr_set_edit && g_rptr_set_focus >= 0 && om::rptr::setRowIsPassword(g_rptr_set_focus);
+}
+
 // The key logger: EVERY event, verbatim, once — that is the deliverable for core/keys.h.
 void logInputEvent(const bsp_input_event_t& ev) {
     switch (ev.type) {
@@ -1515,8 +1531,18 @@ void logInputEvent(const bsp_input_event_t& ev) {
                    (unsigned)ev.args_navigation.state);
             break;
         case INPUT_EVENT_TYPE_KEYBOARD:
-            printf("[key] kbd ascii=%u '%c'\n", (unsigned)(uint8_t)ev.args_keyboard.ascii,
-                   (ev.args_keyboard.ascii >= 32 && ev.args_keyboard.ascii < 127) ? ev.args_keyboard.ascii : '.');
+            // S529 Claude review: a PRINTABLE character is never logged, in ANY field. Per-field hiding needs a
+            // list of every secret field (RPTR login and Admin password today, channel keys or Wi-Fi tomorrow)
+            // and one missed field leaks; the S513-S514 console logs held a repeater admin password this way.
+            // Control keys (Enter, Backspace, Tab, Esc ...) keep their code: that is what key debugging needs.
+            {
+                const uint8_t a = (uint8_t)ev.args_keyboard.ascii;
+                if (a < 32 || a == 127) {   // control codes only; every other byte (ASCII or not) is a character
+                    printf("[key] kbd ascii=%u\n", (unsigned)a);
+                } else {
+                    printf("[key] kbd printable%s\n", passwordFieldHasKeyboardFocus() ? " (password field)" : "");
+                }
+            }
             break;
         default:
             printf("[key] type=%d\n", (int)ev.type);
@@ -3959,9 +3985,9 @@ extern "C" void app_main(void) {
         rv.focus        = g_rptr_focus;
         rv.target       = target_copy;
         rv.login_state  = login_copy.state;
-        rv.password_len = g_rptr_pw_len;
+        rv.password_text   = g_rptr_pw;   // S529 I1: the typed text, in clear; nothing here logs it
+        rv.password_len    = g_rptr_pw_len;
         rv.password_cursor = g_rptr_pw_cursor;
-        rv.password_dots = "";
         rv.remember     = om::rptrlink::rememberEnabled();
         rv.status       = &status_copy;
         rv.status_pending = pending;
@@ -4016,7 +4042,7 @@ extern "C" void app_main(void) {
         // what will put a line on the air, and only an answer from the repeater changes a value.
         if (settings_frame.confirmOpen() &&
             (g_confirm_target == ConfirmTarget::RptrSetting ||
-             g_confirm_target == ConfirmTarget::RptrForgetLogin)) {
+             g_confirm_target == ConfirmTarget::RptrSavedLogin)) {
             om::ui::SettingsView sv;
             sv.confirm        = true;
             sv.confirm_title  = g_confirm_title;
@@ -4024,6 +4050,7 @@ extern "C" void app_main(void) {
             sv.confirm_apply  = g_confirm_apply;
             sv.confirm_danger = g_confirm_danger;
             sv.confirm_cancel = settings_frame.confirm_cancel;
+            sv.confirm_cancel_label = g_confirm_target == ConfirmTarget::RptrSavedLogin ? "Close" : nullptr;
             om::ui::drawConfirmSheet(g_screen, sv);
         }
     };
@@ -4670,16 +4697,24 @@ extern "C" void app_main(void) {
                     // S514/EST-453: RPTR part 1. The page has three levels (list -> login -> status); the link owns
                     // the radio and NVS, this branch only feeds it keys and moves the cursor.
                     if (tm::is_symbol(k)) {
+                        // S529 I2: a page switch also closes the Saved login sheet, so the password does not
+                        // outlive its glass even on that path.
+                        if (settings_frame.confirmOpen() &&
+                            g_confirm_target == ConfirmTarget::RptrSavedLogin) {
+                            settings_frame.cancelConfirm();
+                            clearRptrSavedLoginPassword();
+                            dirty = true;
+                        }
                         handled = false;   // the core's page switch wins
                     } else {
                         handled = true;
                         const bool is_char = (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD);
                         const char ch      = is_char ? (char)ev.args_keyboard.ascii : '\0';
                         if (g_rptr_mode == 0) {
-                            // S526 rE: the Forget-login sheet owns every key while it is up; it opens on
-                            // Cancel and Cancel changes nothing.
+                            // S529 I2: the Saved login sheet owns every key while it is up; it opens on
+                            // Close (the default) and Close changes nothing.
                             if (settings_frame.confirmOpen() &&
-                                g_confirm_target == ConfirmTarget::RptrForgetLogin) {
+                                g_confirm_target == ConfirmTarget::RptrSavedLogin) {
                                 handled = true;
                                 dirty   = true;
                                 const tm::SetKey sk = (k == tm::Key::Enter) ? tm::SetKey::Enter
@@ -4698,11 +4733,15 @@ extern "C" void app_main(void) {
                                         snprintf(notice, sizeof(notice), "Stored login forgotten for %s",
                                                  g_confirm_rptr_shown);
                                     } else {
-                                        snprintf(notice, sizeof(notice), "No stored login for %s",
-                                                 g_confirm_rptr_shown);
+                                        // S529 H7's rule: only claim success when NVS committed. This sheet
+                                        // only opens for a record that existed, so false means storage failed.
+                                        snprintf(notice, sizeof(notice), "Login not forgotten: storage error");
                                     }
                                     om::ui::noticeSet(notice, 3000);
                                 }
+                                // Close/Esc (ConfirmCancelled) and Forget (ConfirmApplied) both close the
+                                // sheet; the password must not outlive it.
+                                if (!settings_frame.confirmOpen()) clearRptrSavedLoginPassword();
                             } else {
                                 resolveRptrFocus();   // the order may have changed since the last frame
                                 int n = 0;
@@ -4734,6 +4773,7 @@ extern "C" void app_main(void) {
                                     // S526 rE: 'r' forgets THAT row's remembered login. The contact (and
                                     // therefore the row) is deliberately NOT removed.
                                     char shown[40]  = "";
+                                    char saved_pw[om::rptr::kPasswordMax + 1] = "";
                                     bool row_ok     = false;
                                     bool found_ok   = false;
                                     uint8_t key[om::rptr::kPubKeyBytes] = {};
@@ -4742,8 +4782,9 @@ extern "C" void app_main(void) {
                                         if (g_rptr_focus >= 0 && g_rptr_focus < om::rptrlink::found().count) {
                                             const om::rptr::Found& f = om::rptrlink::found().rows[g_rptr_focus];
                                             rptrRememberName(f, shown, sizeof(shown));
-                                            // P: the record is found by the FULL key; the erase uses that key.
-                                            found_ok = rptrRememberedLogin(f, nullptr, 0);
+                                            // S529 I2: the ONE key reader, now allowed to return the password
+                                            // to the glass (never to a log). P: the full 32-byte key.
+                                            found_ok = rptrRememberedLogin(f, saved_pw, sizeof(saved_pw));
                                             if (f.keyLen >= om::rptr::kPubKeyBytes)
                                                 memcpy(key, f.key, sizeof(key));
                                             row_ok = true;
@@ -4755,21 +4796,21 @@ extern "C" void app_main(void) {
                                         snprintf(g_confirm_rptr_shown, sizeof(g_confirm_rptr_shown), "%s", shown);
                                         memcpy(g_confirm_rptr_key, key, sizeof(key));
                                         g_confirm_rptr_key_ok = true;
-                                        snprintf(g_confirm_title, sizeof(g_confirm_title), "Forget login");
+                                        snprintf(g_confirm_rptr_pw, sizeof(g_confirm_rptr_pw), "%s", saved_pw);
+                                        snprintf(g_confirm_title, sizeof(g_confirm_title), "Saved login");
                                         snprintf(g_confirm_text, sizeof(g_confirm_text),
-                                                 "Forget the stored password for %s? The repeater stays in your "
-                                                 "contacts.",
-                                                 shown);
+                                                 "Name: %s\nPassword: %s", shown, g_confirm_rptr_pw);
                                         snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Forget");
                                         g_confirm_danger = false;
-                                        g_confirm_target = ConfirmTarget::RptrForgetLogin;
-                                        settings_frame.beginConfirm(g_rptr_focus);   // opens on Cancel
+                                        g_confirm_target = ConfirmTarget::RptrSavedLogin;
+                                        settings_frame.beginConfirm(g_rptr_focus);   // opens on Close
                                     } else {
                                         char notice[80];
-                                        snprintf(notice, sizeof(notice), "No stored login for %s",
+                                        snprintf(notice, sizeof(notice), "No saved login for %s",
                                                  row_ok ? shown : "this repeater");
                                         om::ui::noticeSet(notice, 3000);
                                     }
+                                    memset(saved_pw, 0, sizeof(saved_pw));
                                     dirty = true;
                                 } else if (k == tm::Key::Enter && n > 0) {
                                     uint8_t  key[6]       = {};
@@ -4788,8 +4829,8 @@ extern "C" void app_main(void) {
                                         om::rptrlink::unlock();
                                     }
                                     // The L2 remembers the password per repeater: a known one is pre-filled and the
-                                    // page only shows its dots. rptrRememberedLogin() is the one reader and it
-                                    // never logs.
+                                    // page draws it in clear (S529 I1). rptrRememberedLogin() is the one reader
+                                    // and it never logs.
                                     g_rptr_pw[0] = '\0';
                                     g_rptr_pw_len = 0;
                                     g_rptr_pw_cursor = 0;
@@ -5418,8 +5459,8 @@ extern "C" void app_main(void) {
                                         }
                                     }
                                 } else if (om::rptr::setRowIsPassword(row)) {
-                                    // S526 rE: the field opens EMPTY and is drawn as dots; the stored password
-                                    // is never read back into it.
+                                    // S529 I1: the field opens EMPTY and is drawn in clear; the stored password
+                                    // is never read back into it (this is a NEW admin password, not a saved one).
                                     g_rptr_set_text[0]  = '\0';
                                     g_rptr_set_text_len = 0;
                                     g_rptr_set_cursor   = 0;

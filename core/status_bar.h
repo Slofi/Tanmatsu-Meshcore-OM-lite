@@ -101,14 +101,22 @@ constexpr bool statusBarBatteryLow(int pct) { return pct >= 0 && pct < 15; }
 // percentage text, inside the 10 px gap that already separated the text from the Wi-Fi icon; the icon and the
 // percentage do not move, and the Wi-Fi centre does not either. `right` is the bar's inner right edge (W - pad);
 // `text_w` is the measured percentage width (0 = no text). bolt_x is -1 when no bolt is drawn.
-constexpr int kBatteryIconW = 22;
-constexpr int kBatteryIconH = 11;
-constexpr int kBatteryBoltW = 7;
-constexpr int kBatteryBoltH = 11;
+//
+// S529 I3: the battery's "+" terminal is a 2 x 5 px nub OUTSIDE the right wall, at icon_x + kBatteryIconW. The
+// caller passes W - kTmPad as `right`, so nub_x .. nub_x+1 is still inside the glass (W - pad + 2 <= W); no
+// other element sits to the icon's right. Drawing it outside is what makes it read as a terminal, not a bar.
+constexpr int kBatteryIconW  = 22;
+constexpr int kBatteryIconH  = 11;
+constexpr int kBatteryBoltW  = 7;
+constexpr int kBatteryBoltH  = 11;
+constexpr int kBatteryNubW   = 2;
+constexpr int kBatteryNubH   = 5;
+constexpr int kBatteryNubY   = (kBatteryIconH - kBatteryNubH) / 2;   // vertically centred in the icon
 struct BatteryBlock {
     int icon_x;
     int pct_right;
     int bolt_x;
+    int nub_x;
     int wifi_cx;
 };
 constexpr BatteryBlock statusBarBatteryBlock(int right, int text_w, bool charging) {
@@ -118,6 +126,7 @@ constexpr BatteryBlock statusBarBatteryBlock(int right, int text_w, bool chargin
     const int icon_left  = b.icon_x;
     b.pct_right          = icon_left - 6;
     b.bolt_x             = -1;
+    b.nub_x              = b.icon_x + kBatteryIconW;   // attached to the outside of the right wall
     int r                = icon_left;
     if (text_w > 0) {
         const int pct_left = b.pct_right - text_w;

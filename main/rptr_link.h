@@ -8,7 +8,8 @@
 // NVS namespace "mcrp": `rem` (Remember passwords, default On, the L2's behaviour) and up to four RPT2
 // { magic, key[32], name (display only), password[16] } blobs keyed "k0".."k3". The old RPT1 blobs ("e0".."e3")
 // are kept as the rollback copy; the one-time conversion reads them. The password is written only after a
-// successful login and is NEVER logged, drawn or returned to the page: passwordForKey() is for the login path.
+// successful login and is NEVER logged. S529: passwordForKey() returns it to the page for the login pre-fill and
+// the Saved login sheet, which may DRAW it in clear on the user's own glass; the page clears its copy on close.
 #pragma once
 
 #include <stddef.h>
@@ -90,6 +91,8 @@ bool setRememberEnabled(bool on);
 int  rememberedCount();
 // S529 P: the ONE rule -- an exact 32-byte public-key match. No name and no hex fallback exists anywhere.
 bool hasRememberedKey(const uint8_t key[rptr::kPubKeyBytes]);
+// Copy the saved password in clear to `out`. The page may SHOW it (login pre-fill, Saved login sheet) but must
+// never log it; the Saved login sheet memset()s both its own buffer and the text when it closes.
 bool passwordForKey(const uint8_t key[rptr::kPubKeyBytes], char* out, size_t cap);
 bool forgetPasswordByKey(const uint8_t key[rptr::kPubKeyBytes]);   // forget ONE repeater's login (contact stays)
 bool forgetAllPasswords();

@@ -151,20 +151,17 @@ void drawLoginDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
     int y = top + 16;
     drawText(s, Face::Title, x, y + 24, v.target != nullptr ? v.target : "Repeater", kInk);
     y += 44;
-    drawText(s, Face::Meta, x, y, "Password (shown as dots; never logged, never shown again)", kDim);
+    drawText(s, Face::Meta, x, y, "Password (never logged)", kDim);
     y += 14;
     const int field_h = 52;
     s.fillRect(x, y, rw, field_h, kFieldBg);
     s.frame(x, y, rw, field_h, 2, kAcc);
-    char dots[24];
-    const size_t n = v.password_len < sizeof(dots) - 1 ? v.password_len : sizeof(dots) - 1;
-    for (size_t i = 0; i < n; ++i) dots[i] = '.';
-    dots[n] = '\0';
-    if (n == 0)
+    const char* typed = v.password_text != nullptr ? v.password_text : "";
+    if (typed[0] == '\0')
         drawText(s, Face::Meta, x + 14, textBaseline(s, Face::Meta, y, field_h), "type the password",
                  kDimmer);
-    // S526 rG (2d): the caret moves BETWEEN the dots; the view never carries the password itself.
-    drawTextField(s, Face::Row, x + 14, y, field_h, rw - 24, dots, v.password_cursor, kInk, false);
+    // S529 I1: the typed password is drawn in clear; the ONE caret/scroll painter still walks the UTF-8 cursor.
+    drawTextField(s, Face::Row, x + 14, y, field_h, rw - 24, typed, v.password_cursor, kInk, false);
     y += field_h + 16;
     char line[96];
     snprintf(line, sizeof(line), "%u / %d characters · Enter logs in · Esc back", (unsigned)v.password_len,
@@ -510,20 +507,10 @@ void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
         s.frame(x - 8, fy, rw, field_h, 2, kAcc);
         snprintf(line, sizeof(line), "%s", v.set_edit_label != nullptr ? v.set_edit_label : "");
         drawText(s, Face::Hint, x - 2, fy - 16, line, kDim);
-        if (v.set_focus >= 0 && om::rptr::setRowIsPassword(v.set_focus)) {
-            // S526 rE: the Admin password field is drawn as dots, never as the typed text. S526 rG: the caret
-            // moves between the dots like every other field.
-            const char* typed = v.set_edit_text != nullptr ? v.set_edit_text : "";
-            size_t      n     = strlen(typed);
-            if (n > (size_t)om::rptr::kPasswordMax) n = (size_t)om::rptr::kPasswordMax;
-            char dots[80];
-            for (size_t i = 0; i < n; ++i) dots[i] = '.';
-            dots[n] = '\0';
-            drawTextField(s, Face::Row, x + 6, fy, field_h, rw - 20, dots, v.set_edit_cursor, kInk, false);
-        } else {
-            drawTextField(s, Face::Row, x + 6, fy, field_h, rw - 20,
-                          v.set_edit_text != nullptr ? v.set_edit_text : "", v.set_edit_cursor, kInk, false);
-        }
+        // S529 I1: the Admin password is drawn in clear like every other field. Its max length and its ASCII
+        // rule are unchanged; only the glass changes, never the log.
+        drawTextField(s, Face::Row, x + 6, fy, field_h, rw - 20,
+                      v.set_edit_text != nullptr ? v.set_edit_text : "", v.set_edit_cursor, kInk, false);
         drawText(s, Face::Hint, x - 2, fy + field_h + 4, "Enter sends · Esc cancels",
                  kDimmer);
     }

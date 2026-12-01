@@ -223,7 +223,7 @@ struct RememberedRecord {
   uint32_t magic = 0;
   uint8_t  key[kPubKeyBytes] = {};
   char     name[kNameMax + 1] = "";          // display only: never a lookup key
-  char     password[kPasswordMax + 1] = "";  // never logged, drawn or returned to the page
+  char     password[kPasswordMax + 1] = "";  // never logged; shown only by the Saved login sheet (S529 I2)
 };
 
 // The ONE contact shape the legacy conversion may look at: type-2 repeaters with a FULL key. `name` is the
@@ -447,7 +447,7 @@ const char* setRowLabel(int row);       // "Name", "Owner info", ... ("" out of 
 bool        setRowIsText(int row);      // Name/Owner/Position: the shared text field
 bool        setRowIsToggle(int row);    // Repeat/Power save: Enter flips it (behind the confirm)
 bool        setRowIsStepper(int row);   // TX power: `+`/`-` move the draft, Enter opens the confirm
-bool        setRowIsPassword(int row);  // Admin password: a text field shown as dots, then the confirm
+bool        setRowIsPassword(int row);  // Admin password: a text field shown in clear, then the confirm
 bool        setRowIsAction(int row);    // Advert local/flood, Clock sync, Reboot
 // S527 rB: the new groups' own kinds. A READ-ONLY row never sends; Enter only says so. A CYCLE row is
 // loop.detect (upstream's four words); a CONFIRM row is path.hash.mode, whose Enter raises the shared sheet and

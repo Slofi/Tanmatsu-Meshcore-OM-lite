@@ -7,6 +7,7 @@
 
 #include "chrome.h"
 #include "launcher_page.h"   // textBaseline / drawText*: one home for baseline maths
+#include "text_edit.h"       // S529 I2: the sheet wraps by UTF-8 code point
 #include "tm_theme.h"
 #include "../../firmware/src/ui/theme.h"   // the L2 palette: one source of truth
 
@@ -235,28 +236,37 @@ void drawConfirmSheet(Screen& s, const SettingsView& v) {
     int  ly = y0 + 66;
     const char* p = v.confirm_text != nullptr ? v.confirm_text : "";
     while (*p && ly < y1 - 62) {
-        size_t n = 0;
-        size_t last_space = 0;
+        // S529 I2: a hard '\n' starts a new line (the Saved login sheet uses it between the name and the
+        // password). The wrap walks UTF-8 code points, so a long word is split only BETWEEN characters, never
+        // through the middle of one; a character is never dropped.
+        if (*p == '\n') {
+            ++p;
+            ly += 24;
+            continue;
+        }
+        size_t       n          = 0;
+        size_t       last_space = 0;
+        const size_t total      = strlen(p);
         line[0] = '\0';
-        while (p[n] && n < sizeof(line) - 1) {
-            line[n] = p[n];
-            line[n + 1] = '\0';
-            const int wpx = (f && f->ready()) ? f->textWidth(line) : (int)n * 7;
+        while (n < total && p[n] != '\n' && n < sizeof(line) - 1) {
+            const size_t next = om::text::nextCodepoint(p, n, total);
+            if (next > sizeof(line) - 1) break;
+            memcpy(line, p, next);
+            line[next] = '\0';
+            const int wpx = (f && f->ready()) ? f->textWidth(line) : (int)next * 7;
             if (wpx > maxw && n > 0) {
-                if (last_space > 0) {
-                    line[last_space] = '\0';
-                    n = last_space;
-                } else {
-                    line[n] = '\0';
-                }
+                if (last_space > 0) n = last_space;
+                line[n] = '\0';
                 break;
             }
             if (p[n] == ' ') last_space = n;
-            ++n;
+            n = next;
         }
+        line[n] = '\0';
         drawText(s, Face::Body, x0 + 22, textBaseline(s, Face::Body, ly, 24), line, kInk);
         ly += 24;
         p += n;
+        if (*p == '\n') ++p;
         while (*p == ' ') ++p;
     }
 
@@ -287,7 +297,8 @@ void drawConfirmSheet(Screen& s, const SettingsView& v) {
         const int ax = x1 - 22 - bw;
 
         plate(cx, bw, v.confirm_cancel);
-        label(cx, "Cancel");
+        // S529 I2: "Close" on the Saved login sheet, "Cancel" everywhere else.
+        label(cx, v.confirm_cancel_label != nullptr ? v.confirm_cancel_label : "Cancel");
         // The esc cap stays on Cancel. When Cancel has the focus it also carries the Enter cap, so the two
         // caps sit side by side: esc [bw-94, bw-60], Enter [bw-56, bw-12].
         if (v.confirm_cancel) {

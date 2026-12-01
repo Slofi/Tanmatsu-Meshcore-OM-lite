@@ -65,8 +65,9 @@ void noticeSet(const char* text, uint32_t ttl_ms);
 void noticeClear();
 
 // S526 rG (2d): ONE text-field painter. Draws the text, scrolls it so the CARET (byte index into `text`) stays
-// visible, and draws a 2 px caret in the field's own ink. `dots` is the password form: one '.' per typed byte and
-// the caret still moves between them. `y0`/`h` are the field box; the baseline is this app's textBaseline().
+// visible, and draws a 2 px caret in the field's own ink. `dots` is a generic one-'.'-per-byte form; since
+// S529 I1 no password field passes true (both draw clear text). `y0`/`h` are the field box; the baseline is
+// this app's textBaseline().
 void drawTextField(Screen& s, Face face, int x, int y0, int h, int max_w, const char* text, size_t cursor,
                    uint16_t colour, bool dots);
 

@@ -132,6 +132,26 @@ void batteryBlock() {
     CHECK_EQ(b.icon_x, 760);
     CHECK_EQ(b.bolt_x, -1);
     CHECK_EQ(b.wifi_cx, 738);
+
+    // S529 I3: the "+" terminal is a 2 x 5 nub OUTSIDE the right wall, at icon_x + icon_w. The old 2 x 5
+    // stripe at icon_x + icon_h + 2 = 773 sat INSIDE the 22 px box and the 100 % fill (760+2..780) painted
+    // over it. Armed against that: the old x must be inside the fill, the new x must be past the wall.
+    const int old_terminal_x = b.icon_x + om::ui::kBatteryIconH + 2;
+    CHECK_EQ(old_terminal_x, 773);
+    CHECK(old_terminal_x < b.icon_x + 2 + (om::ui::kBatteryIconW - 4));   // 773 < 780: covered at 100 %
+    CHECK_EQ(b.nub_x, b.icon_x + om::ui::kBatteryIconW);                  // 782: attached outside the wall
+    CHECK(b.nub_x > old_terminal_x);                                     // never the old inside stripe
+    CHECK_EQ(om::ui::kBatteryNubW, 2);
+    CHECK_EQ(om::ui::kBatteryNubH, 5);
+    CHECK_EQ(om::ui::kBatteryNubY, (om::ui::kBatteryIconH - om::ui::kBatteryNubH) / 2);   // centred
+    CHECK(om::ui::kBatteryNubY >= 0 &&
+          om::ui::kBatteryNubY + om::ui::kBatteryNubH <= om::ui::kBatteryIconH);
+    // The nub is inside the 800 px glass: x = 782..783, 16 px clear of the right edge (the pad is 18).
+    CHECK(b.nub_x + om::ui::kBatteryNubW <= 800);
+    CHECK(b.nub_x >= b.pct_right);   // nothing of the percentage text is to its right
+    // It does not move with the charging bolt or the text width: the same nub on every block.
+    CHECK_EQ(om::ui::statusBarBatteryBlock(782, 31, true).nub_x, b.nub_x);
+    CHECK_EQ(om::ui::statusBarBatteryBlock(782, 24, false).nub_x, b.nub_x);
 }
 
 }  // namespace

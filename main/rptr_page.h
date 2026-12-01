@@ -3,8 +3,8 @@
 //
 // The decisions (what is found, whether a login is still waiting, every unit) are in core/rptr_model.* and the
 // packets are in core/rptr_wire.*; the radio and NVS are in main/rptr_link.*. This file only paints the view it
-// is given. Nothing here reads NVS, the radio or the clock by itself, and a stored password is NEVER drawn: the
-// login field shows one dot per character instead.
+// is given. Nothing here reads NVS, the radio or the clock by itself. S529 I1/I2: the login field and the Saved
+// login sheet draw passwords in clear for the user of this personal device; neither path logs one.
 #pragma once
 
 #include <stdint.h>
@@ -36,9 +36,9 @@ struct RptrView {
 
     // Login sub-page.
     const char*  target = "";          // the repeater's name (or its key prefix)
-    const char*  password_dots = "";   // one '.' per typed character; NEVER the password itself
+    const char*  password_text = "";   // S529 I1: the typed text, drawn in clear (never logged)
     size_t       password_len = 0;
-    size_t       password_cursor = 0;   // S526 rG: caret position between the dots
+    size_t       password_cursor = 0;   // S526 rG: caret byte index into password_text
     rptr::LoginState login_state = rptr::LoginState::Idle;
     bool         remember = true;      // the Settings switch, shown as a hint only
     const char*  note = "";            // one honest line: "sending...", "no answer", "remembered"

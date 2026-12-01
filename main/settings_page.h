@@ -77,6 +77,9 @@ struct SettingsView {
   bool confirm_danger = false;
   // S515/EST-467: the sheet opens with Cancel focused; Left/Right move it. The drawer shows where the focus is.
   bool confirm_cancel = true;
+  // S529 I2: the left button's label. nullptr keeps the old "Cancel" everywhere; the Saved login sheet says
+  // "Close" because it neither asks a question nor changes anything unless the right button is chosen.
+  const char* confirm_cancel_label = nullptr;
   // S525: an OPTIONAL third button, used ONLY by the Launcher's "Reboot to launcher?" sheet. nullptr is the old
   // two-button sheet, drawn exactly as before (no other sheet passes this). When set, the row is
   // Cancel (left), this button (middle), Apply (right), and `confirm_pick` says which is focused:

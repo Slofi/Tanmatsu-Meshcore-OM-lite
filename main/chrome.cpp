@@ -551,11 +551,13 @@ void drawStatusBar(Screen& s, const char* clock, int battery_pct, bool charging)
         const BatteryBlock bb = statusBarBatteryBlock(right, pw, charging);
         const int by = (kTmStatusH - kBatteryIconH) / 2;
         s.frame(bb.icon_x, by, kBatteryIconW, kBatteryIconH, 1, kDim);
-        s.fillRect(bb.icon_x + kBatteryIconH + 2, by + 3, 2, kBatteryIconH - 6, kDim);   // terminal
         const int shown_pct = statusBarBatteryPct(battery_pct);
         const int inner_w   = (kBatteryIconW - 4) * shown_pct / 100;
         s.fillRect(bb.icon_x + 2, by + 2, inner_w, kBatteryIconH - 4,
                    statusBarBatteryLow(battery_pct) ? (uint16_t)0xF800 : (uint16_t)kGreen);
+        // S529 I3: the "+" terminal is OUTSIDE the right wall, so the green fill can never cover it. The old
+        // 2 x 5 stripe at icon_x + kBatteryIconH + 2 was inside the box and the fill painted over it.
+        s.fillRect(bb.nub_x, by + kBatteryNubY, kBatteryNubW, kBatteryNubH, kDim);
         if (charging && bb.bolt_x >= 0) {
             drawChargeBolt(s, bb.bolt_x, by + (kBatteryIconH - kBatteryBoltH) / 2, kAcc);
         }
