@@ -548,8 +548,12 @@ void tick() {
     // S529 round J: the status request's own wait. At the deadline it does NOT become "no answer" yet: it enters
     // the late window (one more deadline, the CLI's rule) in which a slow answer is still parsed and shown. Only
     // when that window closes does the page say "No status yet"; `r` starts a fresh wait (begin() replaces this).
-    const rptr::StatusWait status_before = s_statusWait.phase(nowMs());
+    // S529 Claude: the "waiting more" line needs the phase of the PREVIOUS tick. Comparing phase(now) with
+    // tick(now) at the same instant made before == now always, so this line never printed (Argus capture 09:44).
+    static rptr::StatusWait s_statusLogged = rptr::StatusWait::Idle;
     const rptr::StatusWait status_now = s_statusWait.tick(nowMs());
+    const rptr::StatusWait status_before = s_statusLogged;
+    s_statusLogged = status_now;
     if (status_now == rptr::StatusWait::Late && status_before != rptr::StatusWait::Late) {
         ESP_LOGW("rptr", "status: no answer within %lu ms yet; waiting %lu ms more",
                  (unsigned long)(s_statusWait.deadlineMs - s_statusWait.sentMs),
