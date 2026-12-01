@@ -613,11 +613,12 @@ bool parseUnsigned(const char* s, unsigned long* whole, unsigned long* frac, int
   return true;
 }
 
-// The reads, in the order the link sends them: one value per row, Position taking two. S527 rB adds the new
-// rows after the first seven, in list order; `get radio` is ONE line that fills the four RADIO rows.
+// The reads, in the order the link sends them: one value per row, Position taking two. S529 round L reorders the
+// first six to be exactly the LOGIN's lines (name, lat, lon, repeat, tx, radio); Owner and Power save follow, so
+// the login stops at six and every later row is still filled by its own `get` or by `a`'s full 23.
 const char* const kReads[kSetReadCount] = {
-    kCliGetName, kCliGetOwner, kCliGetLat, kCliGetLon, kCliGetRepeat, kCliPowerSavingRead, kCliGetTx,
-    kCliGetRadio,
+    kCliGetName, kCliGetLat, kCliGetLon, kCliGetRepeat, kCliGetTx, kCliGetRadio,
+    kCliGetOwner, kCliPowerSavingRead,
     kCliGetRxDelay, kCliGetTxDelay, kCliGetDirectTxDelay, kCliGetAf, kCliGetFloodMax, kCliGetLoopDetect,
     kCliGetMultiAcks, kCliGetAdvertInterval, kCliGetFloodAdvertInterval,
     kCliGetPathHash,
@@ -710,6 +711,48 @@ const char* setRowActionCmd(int row) {
     case SetRow::Reboot: return kCliReboot;
     default: return nullptr;
   }
+}
+
+// S529 round K: the row family, in the SAME order the Enter body dispatches. Read-only comes first for the four
+// RADIO rows (Enter never sends), and every REGIONS row is one family because its own sheet/read owns the row.
+SetRowKind setRowKind(int row) {
+  if (row < 0 || row >= kSetRowCount) return SetRowKind::None;
+  if (setRowIsRegionHeading(row) || setRowIsRegionDefault(row) || setRowIsRegionHome(row) ||
+      setRowIsRegionAdd(row) || setRowIsRegionSave(row) || setRowIsRegionSlot(row))
+    return SetRowKind::Region;
+  if (setRowIsReadOnly(row)) return SetRowKind::ReadOnly;
+  if (setRowIsAction(row)) return SetRowKind::Action;
+  if (setRowIsPassword(row)) return SetRowKind::Password;
+  if (setRowIsStepper(row)) return SetRowKind::Stepper;
+  if (setRowIsCycle(row)) return SetRowKind::Cycle;
+  if (setRowIsConfirm(row)) return SetRowKind::Confirm;
+  if (setRowIsToggle(row)) return SetRowKind::Toggle;
+  if (setRowIsText(row)) return SetRowKind::Text;
+  return SetRowKind::None;
+}
+
+SettingsEnterAction settingsEnterAction(SetRowKind kind, bool hasValue, bool readInFlight,
+                                        bool focusStillOnRow, bool sheetOpen) {
+  // A pending Enter belongs to the row and to the moment it was pressed. Moving the focus or opening any
+  // sheet/edit makes it stale: doing the old row's action on the new screen would be a change nobody asked for.
+  if (!focusStillOnRow || sheetOpen) return SettingsEnterAction::Drop;
+  if (kind == SetRowKind::None || kind == SetRowKind::ReadOnly) return SettingsEnterAction::Refuse;
+  if (hasValue) return SettingsEnterAction::RunNow;
+  // These three have no value to wait for: an action has no read line, the password field is a NEW value, and
+  // a region row does its own read/sheet (the REGIONS heading's Enter is the three-line region read).
+  if (kind == SetRowKind::Action || kind == SetRowKind::Password || kind == SetRowKind::Region)
+    return SettingsEnterAction::RunNow;
+  // Text, toggle, cycle, confirm and the TX stepper all need the repeater's own value: a flip or a pre-filled
+  // field built from a guess would be a value nobody read.
+  if (readInFlight) return SettingsEnterAction::Refuse;
+  return SettingsEnterAction::StartRead;
+}
+
+RequestRetryAction requestMissAction(bool loginRequest, bool alreadyRetried) {
+  // Only the login's own seven requests retry, and only once each. A manual `r`/`a` miss is final: the user
+  // asked for it and can ask again.
+  if (!loginRequest) return RequestRetryAction::None;
+  return alreadyRetried ? RequestRetryAction::Stop : RequestRetryAction::Retry;
 }
 
 bool setRowReadOnDemand(int row) {

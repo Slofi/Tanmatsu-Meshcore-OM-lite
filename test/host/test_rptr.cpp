@@ -11,6 +11,7 @@
 //
 // The reply frames below were built by the SAME oracle from the layouts in rptr_wire.h; the parsers must
 // recover every field. Then a junk pass feeds arbitrary bytes straight into the parsers (also under ASan).
+#include <initializer_list>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -812,15 +813,16 @@ void testCliAnswerIsATxtMsg() {
 void testCliAnswersPerCommand() {
     om::rptr::Settings s;
     // The read ladder, in the order the link sends it: one value per row, Position taking two lines.
+    // S529 round L: the first SIX are the login's lines (name, lat, lon, repeat, tx, radio); Owner info and
+    // Power save follow, which is exactly why they now show "r reads" after a login.
     CHECK_STR(om::rptr::setReadCmd(0), om::rptr::kCliGetName);
-    CHECK_STR(om::rptr::setReadCmd(1), om::rptr::kCliGetOwner);
-    CHECK_STR(om::rptr::setReadCmd(2), om::rptr::kCliGetLat);
-    CHECK_STR(om::rptr::setReadCmd(3), om::rptr::kCliGetLon);
-    CHECK_STR(om::rptr::setReadCmd(4), om::rptr::kCliGetRepeat);
-    CHECK_STR(om::rptr::setReadCmd(5), om::rptr::kCliPowerSavingRead);
-    CHECK_STR(om::rptr::setReadCmd(6), om::rptr::kCliGetTx);
-    // S527 rB: the new reads follow the first seven, in list order.
-    CHECK_STR(om::rptr::setReadCmd(7), om::rptr::kCliGetRadio);
+    CHECK_STR(om::rptr::setReadCmd(1), om::rptr::kCliGetLat);
+    CHECK_STR(om::rptr::setReadCmd(2), om::rptr::kCliGetLon);
+    CHECK_STR(om::rptr::setReadCmd(3), om::rptr::kCliGetRepeat);
+    CHECK_STR(om::rptr::setReadCmd(4), om::rptr::kCliGetTx);
+    CHECK_STR(om::rptr::setReadCmd(5), om::rptr::kCliGetRadio);
+    CHECK_STR(om::rptr::setReadCmd(6), om::rptr::kCliGetOwner);
+    CHECK_STR(om::rptr::setReadCmd(7), om::rptr::kCliPowerSavingRead);
     CHECK_STR(om::rptr::setReadCmd(8), om::rptr::kCliGetRxDelay);
     CHECK_STR(om::rptr::setReadCmd(9), om::rptr::kCliGetTxDelay);
     CHECK_STR(om::rptr::setReadCmd(10), om::rptr::kCliGetDirectTxDelay);
@@ -842,11 +844,14 @@ void testCliAnswersPerCommand() {
     CHECK_EQ(om::rptr::setReadRow(om::rptr::kCliGetDutycycle), (int)om::rptr::SetRow::Dutycycle);
     CHECK_EQ(om::rptr::setReadRow(om::rptr::kCliGetLon), (int)om::rptr::SetRow::Position);
     CHECK_EQ(om::rptr::setReadRow("how are you"), -1);
-    // S527 v109 (Claude): a login reads 2a's seven + `get radio` only; the 2b rows are read on demand (`r`).
-    CHECK_EQ(om::rptr::kSetReadLoginCount, 8);
+    // S529 round L: a login reads exactly six lines (name, lat, lon, repeat, tx, radio). Everything after
+    // them - Owner, Power save and the 2b rows - is read on demand by `r`/`a`.
+    CHECK_EQ(om::rptr::kSetReadLoginCount, 6);
     CHECK_STR(om::rptr::setReadCmd(om::rptr::kSetReadLoginCount - 1), om::rptr::kCliGetRadio);
     CHECK(!om::rptr::setRowReadOnDemand((int)om::rptr::SetRow::Name));
     CHECK(!om::rptr::setRowReadOnDemand((int)om::rptr::SetRow::RadioFreq));
+    CHECK(om::rptr::setRowReadOnDemand((int)om::rptr::SetRow::Owner));
+    CHECK(om::rptr::setRowReadOnDemand((int)om::rptr::SetRow::PowerSave));
     CHECK(om::rptr::setRowReadOnDemand((int)om::rptr::SetRow::RxDelay));
     CHECK(om::rptr::setRowReadOnDemand((int)om::rptr::SetRow::Dutycycle));
 
@@ -1352,8 +1357,8 @@ void testRptr2bRows() {
 
     // --- the ladder, in order, then one null ------------------------------------------------
     const char* const want[23] = {
-        om::rptr::kCliGetName, om::rptr::kCliGetOwner, om::rptr::kCliGetLat, om::rptr::kCliGetLon,
-        om::rptr::kCliGetRepeat, om::rptr::kCliPowerSavingRead, om::rptr::kCliGetTx, om::rptr::kCliGetRadio,
+        om::rptr::kCliGetName, om::rptr::kCliGetLat, om::rptr::kCliGetLon, om::rptr::kCliGetRepeat,
+        om::rptr::kCliGetTx, om::rptr::kCliGetRadio, om::rptr::kCliGetOwner, om::rptr::kCliPowerSavingRead,
         om::rptr::kCliGetRxDelay, om::rptr::kCliGetTxDelay, om::rptr::kCliGetDirectTxDelay, om::rptr::kCliGetAf,
         om::rptr::kCliGetFloodMax, om::rptr::kCliGetLoopDetect, om::rptr::kCliGetMultiAcks,
         om::rptr::kCliGetAdvertInterval, om::rptr::kCliGetFloodAdvertInterval, om::rptr::kCliGetPathHash,
@@ -1485,6 +1490,103 @@ void testRptr2bRows() {
     CHECK(!om::rptr::settingsApplyRead(&st, om::rptr::kCliGetPathHash, "> 3"));
     CHECK_STR(om::rptr::setRowLabel((int)SetRow::Dutycycle), "Duty cycle");
     CHECK_STR(om::rptr::setRowLabel((int)SetRow::Count), "");
+}
+
+// S529 round K: Enter on an unread settings row reads THAT row first, then runs the same Enter action on its
+// answer. This is the whole decision in core/rptr_model.cpp, tested as a truth table:
+// (row kind, has value, read in flight, focus still on the row, sheet open) -> Refuse / StartRead / RunNow / Drop.
+void testSettingsEnterRule() {
+    using om::rptr::SetRow;
+    using om::rptr::SetRowKind;
+    using om::rptr::SettingsEnterAction;
+
+    // --- the family mapping, one representative row per family --------------------------------------------
+    CHECK(om::rptr::setRowKind((int)SetRow::Name) == SetRowKind::Text);
+    CHECK(om::rptr::setRowKind((int)SetRow::Dutycycle) == SetRowKind::Text);
+    CHECK(om::rptr::setRowKind((int)SetRow::Repeat) == SetRowKind::Toggle);
+    CHECK(om::rptr::setRowKind((int)SetRow::Cad) == SetRowKind::Toggle);
+    CHECK(om::rptr::setRowKind((int)SetRow::RxGain) == SetRowKind::Toggle);
+    CHECK(om::rptr::setRowKind((int)SetRow::LoopDetect) == SetRowKind::Cycle);
+    CHECK(om::rptr::setRowKind((int)SetRow::PathHash) == SetRowKind::Confirm);
+    CHECK(om::rptr::setRowKind((int)SetRow::TxPower) == SetRowKind::Stepper);
+    CHECK(om::rptr::setRowKind((int)SetRow::AdminPassword) == SetRowKind::Password);
+    CHECK(om::rptr::setRowKind((int)SetRow::Reboot) == SetRowKind::Action);
+    CHECK(om::rptr::setRowKind((int)SetRow::RadioFreq) == SetRowKind::ReadOnly);
+    CHECK(om::rptr::setRowKind((int)SetRow::RadioCr) == SetRowKind::ReadOnly);
+    CHECK(om::rptr::setRowKind((int)SetRow::RegionsHeading) == SetRowKind::Region);
+    CHECK(om::rptr::setRowKind((int)SetRow::RegionDefault) == SetRowKind::Region);
+    CHECK(om::rptr::setRowKind((int)SetRow::RegionHome) == SetRowKind::Region);
+    CHECK(om::rptr::setRowKind((int)SetRow::RegionFirst) == SetRowKind::Region);
+    CHECK(om::rptr::setRowKind((int)SetRow::AddRegion) == SetRowKind::Region);
+    CHECK(om::rptr::setRowKind((int)SetRow::SaveRegions) == SetRowKind::Region);
+    CHECK(om::rptr::setRowKind((int)SetRow::Count) == SetRowKind::None);
+    CHECK(om::rptr::setRowKind(-1) == SetRowKind::None);
+
+    // Every family that waits for a value has a read line, and every RunNow-with-no-value family does not.
+    const int waiting[] = {(int)SetRow::Name, (int)SetRow::RxDelay, (int)SetRow::Repeat,
+                           (int)SetRow::MultiAcks, (int)SetRow::LoopDetect, (int)SetRow::PathHash,
+                           (int)SetRow::TxPower};
+    for (int row : waiting) CHECK(om::rptr::setRowReadCmd(row) != nullptr);
+    CHECK(om::rptr::setRowReadCmd((int)SetRow::Reboot) == nullptr);
+    CHECK(om::rptr::setRowReadCmd((int)SetRow::AdminPassword) == nullptr);
+
+    // --- the truth table -------------------------------------------------------------------------------------
+    // Read-only refuses with or without a value (K3: the four RADIO rows never send).
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::ReadOnly, false, false, true, false) ==
+          SettingsEnterAction::Refuse);
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::ReadOnly, true, false, true, false) ==
+          SettingsEnterAction::Refuse);
+    // ARMED: v124's Enter body answered "Not read yet; press r to read the values" for these five kinds — the
+    // exact refusal this rule replaces with StartRead. Under v124 the got would be Refuse for every line below.
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::Text, false, false, true, false) ==
+          SettingsEnterAction::StartRead);
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::Toggle, false, false, true, false) ==
+          SettingsEnterAction::StartRead);
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::Cycle, false, false, true, false) ==
+          SettingsEnterAction::StartRead);
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::Confirm, false, false, true, false) ==
+          SettingsEnterAction::StartRead);
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::Stepper, false, false, true, false) ==
+          SettingsEnterAction::StartRead);
+    // A known value runs the EXISTING action, exactly as today.
+    for (SetRowKind k : {SetRowKind::Text, SetRowKind::Toggle, SetRowKind::Cycle, SetRowKind::Confirm,
+                         SetRowKind::Stepper})
+        CHECK(om::rptr::settingsEnterAction(k, true, false, true, false) == SettingsEnterAction::RunNow);
+    // No value needed: action, password and region rows act at once (no read line exists to wait for).
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::Action, false, false, true, false) ==
+          SettingsEnterAction::RunNow);
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::Password, false, false, true, false) ==
+          SettingsEnterAction::RunNow);
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::Region, false, false, true, false) ==
+          SettingsEnterAction::RunNow);
+    // Another line / read pass owns the radio: refuse (the caller says so) rather than queue a second line.
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::Toggle, false, true, true, false) ==
+          SettingsEnterAction::Refuse);
+    // A pending Enter dies when the focus moved or any sheet/edit opened.
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::Toggle, false, false, false, false) ==
+          SettingsEnterAction::Drop);
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::Text, true, false, false, false) ==
+          SettingsEnterAction::Drop);
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::Toggle, false, false, true, true) ==
+          SettingsEnterAction::Drop);
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::Region, false, false, true, true) ==
+          SettingsEnterAction::Drop);
+    // An unknown row never guesses.
+    CHECK(om::rptr::settingsEnterAction(SetRowKind::None, false, false, true, false) ==
+          SettingsEnterAction::Refuse);
+}
+
+// S529 round L: exactly ONE retry per login request, and none for a manual request. The login sends the status
+// request + six lines; each miss gets `Retry` once, then `Stop`; anything manual gets `None`.
+void testLoginRetryRule() {
+    using om::rptr::RequestRetryAction;
+    // ARMED: v124 had no such rule and never retried (got None). The login's first miss must now be Retry.
+    CHECK_EQ((int)om::rptr::requestMissAction(true, false), (int)RequestRetryAction::Retry);
+    // A second miss is final: no third try.
+    CHECK_EQ((int)om::rptr::requestMissAction(true, true), (int)RequestRetryAction::Stop);
+    // ARMED: a manual `r`/`a` miss stays manual (None); it must never inherit the login's retry.
+    CHECK_EQ((int)om::rptr::requestMissAction(false, false), (int)RequestRetryAction::None);
+    CHECK_EQ((int)om::rptr::requestMissAction(false, true), (int)RequestRetryAction::None);
 }
 
 void testRptrRegions() {
@@ -2508,6 +2610,8 @@ int main() {
     testCliTypedPosition();
     testConfirmWords();
     testRptr2bRows();
+    testSettingsEnterRule();
+    testLoginRetryRule();
     testRptrRegions();
     testCliPending();
     testLateAnswerWindow();

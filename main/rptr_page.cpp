@@ -228,15 +228,19 @@ void drawSetRow(Screen& s, const RptrView& v, int x, int rw, int row, int y0) {
 
     char value[64] = "\xe2\x80\xa6";   // U+2026: "not read yet", the ticket's own glyph
     if (v.set != nullptr) {
-        if (row == (int)om::rptr::SetRow::TxPower && focused && v.set_tx_draft >= (int)om::rptr::kTxMin) {
+        // S529 round K: Enter (or `r`) on this row queued only its own line; say so while it waits instead of
+        // leaving "r reads" on the glass.
+        if (v.set_reading_row == row) {
+            snprintf(value, sizeof(value), "reading\xe2\x80\xa6");
+        } else if (row == (int)om::rptr::SetRow::TxPower && focused && v.set_tx_draft >= (int)om::rptr::kTxMin) {
             snprintf(value, sizeof(value), "%d dBm", v.set_tx_draft);   // the +/- draft, before the confirm
         } else if (om::rptr::setRowIsAction(row)) {
             snprintf(value, sizeof(value), "%s", row == (int)om::rptr::SetRow::Reboot ? "reboot" : "send");
         } else if (!om::rptr::settingsRowValue(*v.set, row, value, sizeof(value))) {
-            // S528 v113: the REGIONS read is Enter on the heading (not `r`), so say that before the first read.
+            // S528 v113: the REGIONS read is Enter or `r` on the heading, so say that before the first read.
             if (row == (int)om::rptr::SetRow::RegionsHeading)
                 snprintf(value, sizeof(value), "Enter reads");
-            // S527 v109: a 2b row the login does not read says how to read it, unless an `r` pass is filling it.
+            // S529 round L: a row the login does not read says how to read it, unless an `a` pass is filling it.
             else if (om::rptr::setRowReadOnDemand(row) && !v.set_reading_all)
                 snprintf(value, sizeof(value), "r reads");
             else
@@ -606,13 +610,16 @@ void drawRptr(Screen& s, const RptrView& v) {
             region_ro = slot >= 0 && slot < v.set->regions.count && v.set->regions.rows[slot].wildcard;
         }
         if (v.set_focus < 0) {
-            // S529 round J: the INFO page has no row to change — Enter did nothing there, so it is not claimed.
+            // S529 round J/L: the INFO page has no row to change — Enter did nothing there, so it is not claimed.
             // Down really opens the first SETTINGS row (settingsRowStep(-1, +1); main.cpp's Down branch), and
-            // Up from that row returns here (the pane's "↑ info", S526 v105). Measured on sans_hint11 as round E
-            // did: up/dn move 96 + dn settings 96 + r re-read 94 + esc log out 91 = 377 px, from x=18 to 395,
-            // while the bar's limit is right_start - 8 = 774, so nothing is dropped.
+            // Up from that row returns here (the pane's "↑ info", S526 v105). S529 round L: `r` is the status
+            // request and `a` reads every value. Measured on the shipped sans_hint11.bin (kw = max(text+10,30),
+            // item = kw + 4 + 8 + label + 10): up/dn move 96 + dn settings 96 + r status 86 + a read all 95 +
+            // esc log out 91 = 464 px, from x=18 to 482, while the bar's limit is right_start - 8 = 774, so
+            // nothing is dropped.
             hints[n++] = {"dn", "settings"};
-            hints[n++] = {"r", "re-read"};
+            hints[n++] = {"r", "status"};
+            hints[n++] = {"a", "read all"};
         } else if (v.region_pick || v.region_parent_pick || v.region_menu) {
             hints[n++] = {"Enter", "choose"};
         } else if (v.region_name_edit) {
@@ -626,13 +633,13 @@ void drawRptr(Screen& s, const RptrView& v) {
             hints[n++] = {"Enter", "send"};
         } else if (v.set_focus == (int)om::rptr::SetRow::RegionsHeading) {
             hints[n++] = {"Enter", "read"};
-            hints[n++] = {"r", "re-read"};
+            hints[n++] = {"r", "read row"};
         } else if (region_ro || (v.set_focus >= 0 && om::rptr::setRowIsReadOnly(v.set_focus))) {
             hints[n++] = {"Enter", "read-only"};
-            hints[n++] = {"r", "re-read"};
+            hints[n++] = {"r", "read row"};
         } else {
             hints[n++] = {"Enter", "change"};
-            hints[n++] = {"r", "re-read"};
+            hints[n++] = {"r", "read row"};
         }
         hints[n++] = {"esc", (v.region_pick || v.region_parent_pick || v.region_menu || v.region_name_edit ||
                               v.set_edit)

@@ -57,7 +57,7 @@ bool scanStart();                                   // queue the zero-hop discov
 bool loginStartByKey(const uint8_t* prefix6, const char* password);
 bool loginStart(int found_index, const char* password);
 void logout();
-bool statusRequest();                               // refresh the open repeater's status
+bool statusRequest(bool login = false);              // refresh the open repeater's status; login arms ONE retry
 
 // S527 rA: the SEPARATE ping (status request without a login). One at a time. `pingStart` derives the
 // secret and the stored route from the contact itself and never touches the session.
@@ -104,8 +104,9 @@ bool forgetAllPasswords();
 // repeater never sees two commands at once and a lost answer can never be mistaken for the next one's.
 // S516 (EST-474): a line that misses its deadline keeps its slot for one more deadline (rptr::CliPending::tick),
 // so a SLOW answer still lands on its own row and the next line is held until that window closes.
-// `r` (settingsReadStart) runs the read ladder again, and a successful login runs it once by itself - every row
-// shows a value the repeater itself answered, never a placeholder (a row not read yet draws "…").
+// `a` (settingsReadStart(true)) runs the whole read ladder, `r` on a row runs only that row's line(s), and a
+// successful login runs the first six by itself - every row shows a value the repeater itself answered, never a
+// placeholder (a row not read yet draws "…").
 //
 // Accessors with "lock() must be held" are the same rule as the status ones above.
 const rptr::Settings&    settings();        // lock() must be held
@@ -116,8 +117,23 @@ const char*              lastAnswer();      // lock() must be held: "" until the
 bool                     lastAnswerBad();   // lock() must be held: the answer was an Error/ERR:/??: line
 uint32_t                 answerSerial();    // lock() must be held: bumps on every answer and every "no answer"
 
-bool settingsReadStart(bool all = true);   // S527 v109: false = the login's first kSetReadLoginCount lines only
-bool settingsReadingAll();                 // lock() must be held: an `r` pass over the whole ladder is still running                              // run the read ladder from the top
+// `all == false` reads the first kSetReadLoginCount lines only; `login == true` arms the login's one retry per
+// missed line (S529 round L). Every manual `r`/`a` passes login == false, so its misses are final.
+bool settingsReadStart(bool all = true, bool login = false);
+bool settingsReadingAll();                 // lock() must be held: an `a` pass over the whole ladder is still running
+
+// S529 round K: Enter on ONE unread settings row. Queues that row's own line (Position's two lines) through the
+// EXISTING one-row ladder (s_readStep/s_readStop), never a second line beside one in flight. False when not
+// logged in, when the row has no read line, or while another line/read pass owns the radio; the caller says so.
+bool settingsReadRow(int row);             // locks internally
+// True while a line OR a read pass (ordinary or regions) is in flight; the pure Enter rule uses this to Refuse.
+bool settingsReadBusy();                   // lock() must be held
+// The ONE row read started by settingsReadRow: Waiting until its line(s) answer or miss the late window.
+// Answered/NoAnswer stay readable until the next settingsReadRow/login/logout, so the page can replay exactly
+// once. Idle when no Enter-triggered row read has ever run in this session.
+enum class SettingsRowReadState : uint8_t { Idle = 0, Waiting, Answered, NoAnswer };
+SettingsRowReadState settingsRowReadState();   // lock() must be held
+int                  settingsRowReadRow();     // lock() must be held: the row, -1 when none
 // S528 v113: Enter on the REGIONS heading: queue `region list allowed`, `region list denied` and
 // `region default` (three reads, one line at a time, after anything already in flight). False only when
 // there is no logged-in target. `r` queues the same three at the END of its ordinary ladder.

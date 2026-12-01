@@ -83,8 +83,22 @@ uint32_t          s_settingsSerial = 0;
 rptr::CliPending  s_cli;
 int               s_readStep = 0;          // next line of the read ladder
 int               s_readStop = 0;          // where this pass stops (the whole ladder, or one row after a change)
+// S529 round K: the ONE row Enter asked for while it was unread. Waiting is the only state the page polls; an
+// answer that fills the row makes Answered (the shell replays Enter once), and a close with no answer makes
+// NoAnswer (the shell says so and does NOT retry). The next settingsReadRow/login/logout replaces it.
+SettingsRowReadState s_rowReadState = SettingsRowReadState::Idle;
+int                       s_rowReadRow = -1;
+// S529 round L: the login's own read pass. Only these first kSetReadLoginCount lines retry once when their
+// deadline and late window close with no answer; every manual pass clears the flag FIRST, so nothing outside a
+// login ever retries. `s_readRetried[i]` is that one second try for line i.
+bool s_loginReads = false;
+bool s_readRetried[rptr::kSetReadCount] = {};
+// S529 round L: the status request has the same one-retry-at-login rule. A manual `r`/`a` status request clears
+// s_statusLogin so its miss is final.
+bool s_statusLogin = false;
+bool s_statusRetried = false;
 // S528 v113/v116: the REGIONS section's own FOUR-line ladder (allowed, denied, default, tree), kept out of
-// the login ladder so a login still reads eight lines. A flood switch re-reads just the two lists; a default
+// the login ladder so a login still reads its six lines. A flood switch re-reads just the two lists; a default
 // change just the default; put/remove/home re-read all four (nesting/home changed).
 int               s_regionStep = 0;
 int               s_regionStop = 0;
@@ -456,6 +470,9 @@ bool notePingAnswered(const uint8_t key[meshcore::kPubKeyBytes], const rptr::Sta
 
 }  // namespace
 
+// S529 round L: declared here because tick() may send the login's one status retry; defined with statusRequest.
+bool statusRequestLocked(bool login);
+
 void begin() {
     lockInit();
     loadRemembered();
@@ -560,6 +577,18 @@ void tick() {
                  (unsigned long)rptr::kStatusLateMs);
     } else if (status_now == rptr::StatusWait::Closed) {
         ESP_LOGW("rptr", "status: no answer after the late window");
+        // S529 round L: the LOGIN's status request is sent once more; a second miss is final. A manual
+        // `r`/`a` request has s_statusLogin false, so its miss never retries.
+        if (s_statusLogin) {
+            const rptr::RequestRetryAction retry = rptr::requestMissAction(true, s_statusRetried);
+            if (retry == rptr::RequestRetryAction::Retry && statusRequestLocked(true)) {
+                s_statusRetried = true;
+                ESP_LOGW("rptr", "status: login retry sent once");
+            } else {
+                s_statusLogin = false;
+                ESP_LOGW("rptr", "status: login retry missed or not sent; leaving it unread");
+            }
+        }
     }
     // S527 rA: the map ping's own deadline. It touches nothing of the session's status slot.
     if (s_ping.pending && (int32_t)(nowMs() - s_ping.deadline_ms) >= 0) {
@@ -577,6 +606,11 @@ void tick() {
     // window closes with nothing - or on the next pass after a late answer clears the slot.
     const uint32_t now = nowMs();
     const uint32_t cli_est_ms = s_cli.used ? (s_cli.deadlineMs - s_cli.sentMs) : 0;
+    // S529 round L: remember the line that is about to close. Only a login READ in the first six may retry.
+    char missed_line[sizeof(s_cli.line)] = "";
+    if (s_cli.used) snprintf(missed_line, sizeof(missed_line), "%s", s_cli.line);
+    const bool missed_read = s_cli.used && s_cli.isRead;
+    const int  missed_idx  = missed_read ? readLadderIndex(missed_line) : -1;
     const rptr::CliEvent cli_event = s_cli.tick(now);
     if (cli_event == rptr::CliEvent::TimedOut) {
         // The same estimate the line was sent with is how long the next line is held (the model already moved the
@@ -590,6 +624,27 @@ void tick() {
     } else if (cli_event == rptr::CliEvent::Closed) {
         ESP_LOGW("rptr", "cli: no answer after the late window");
         noteAnswer("no answer", true);
+        // S529 round K: the ONE row Enter asked for had its line's deadline AND late window pass with nothing.
+        // Only when no further line of that row is queued (Position's `get lon` keeps it Waiting). The shell
+        // drops the pending Enter and says "No answer from the repeater; Enter tries again" - it never retries
+        // on its own.
+        if (s_rowReadState == SettingsRowReadState::Waiting && s_readStep >= s_readStop) {
+            s_rowReadState = SettingsRowReadState::NoAnswer;
+            ESP_LOGW("rptr", "settings: no answer for row %d; Enter will try again", s_rowReadRow);
+        }
+        // S529 round L: a LOGIN read line (the first six) is sent once more after its first miss. The retry
+        // goes out through the SAME ladder, so the next line still waits for this one. A manual pass clears
+        // s_loginReads, so it never retries.
+        if (s_loginReads && missed_read && missed_idx >= 0 && missed_idx < rptr::kSetReadLoginCount && missed_idx < s_readStop) {
+            const rptr::RequestRetryAction retry = rptr::requestMissAction(true, s_readRetried[missed_idx]);
+            if (retry == rptr::RequestRetryAction::Retry) {
+                s_readRetried[missed_idx] = true;
+                s_readStep = missed_idx;
+                ESP_LOGW("rptr", "settings: login retry for line %d (%s)", missed_idx, missed_line);
+            } else {
+                ESP_LOGW("rptr", "settings: login retry for line %d missed too; leaving it unread", missed_idx);
+            }
+        }
     }
     // EST-470: `clock sync` goes out once per login, BEFORE the reads (OM sends it automatically too). Skipped
     // while our own clock is not real: the repeater would only answer "ERR: clock cannot go backwards".
@@ -624,6 +679,9 @@ void tick() {
             ++s_regionStep;
         }
     }
+    // S529 round L: the login's retry window ends with its last line. Everything after it (a row read, `a`)
+    // has already cleared the flag; this clears it when the login pass itself finishes.
+    if (s_loginReads && !s_cli.used && s_readStep >= s_readStop) s_loginReads = false;
     unlock();
     static uint32_t last_merge = 0;
     const uint32_t t = nowMs();
@@ -719,6 +777,12 @@ bool loginStartByKey(const uint8_t* prefix6, const char* password) {
     s_cli.clear();
     s_readStep = 0;
     s_readStop = 0;
+    s_rowReadState = SettingsRowReadState::Idle;   // S529 round K: a fresh login has no pending row Enter
+    s_rowReadRow = -1;
+    s_loginReads = false;   // S529 round L: armed again by the login's own settingsReadStart(false, true)
+    for (int i = 0; i < rptr::kSetReadCount; ++i) s_readRetried[i] = false;
+    s_statusLogin = false;
+    s_statusRetried = false;
     s_regionStep = 0;   // S528 v113: a fresh login starts with no region read queued
     s_regionStop = 0;
     s_regionRereadAll = false;
@@ -769,6 +833,11 @@ void logout() {
     s_cli.clear();
     s_readStep = 0;
     s_readStop = 0;
+    s_rowReadState = SettingsRowReadState::Idle;   // S529 round K: leaving drops a pending row Enter
+    s_rowReadRow = -1;
+    s_loginReads = false;   // S529 round L: no login retry survives the session
+    s_statusLogin = false;
+    s_statusRetried = false;
     s_regionStep = 0;   // S528 v113: leaving the repeater drops the region read too
     s_regionStop = 0;
     s_regionRereadAll = false;
@@ -784,36 +853,36 @@ void logout() {
     ESP_LOGI("rptr", "session closed");
 }
 
-bool statusRequest() {
-    lock();
+// S529 round L: the one status request, with the lock held. `login` arms the login's ONE retry on a miss;
+// every manual `r`/`a` passes false, so its miss is final.
+bool statusRequestLocked(bool login) {
     s_statusAsked = true;   // S526 v104: asked (queued or not): the automatic lines may follow once it settles
-    if (!s_haveTarget || !s_login.loggedIn()) {
-        unlock();
-        return false;
-    }
+    if (!s_haveTarget || !s_login.loggedIn()) return false;
     meshcore::Identity self;
-    if (!mc::selfIdentity(&self)) {
-        unlock();
-        return false;
-    }
+    if (!mc::selfIdentity(&self)) return false;
     const uint32_t tag = uniqueTimestamp();   // the request's timestamp: must be newer than the last (see above)
     uint8_t frame[128];
     const size_t n = rptr::buildStatusRequest(self, s_targetKey, s_targetSecret, tag, esp_random(),
                                               s_targetPathLen == 0xFF ? nullptr : s_targetPath,
                                               s_targetPathLen, frame, sizeof(frame));
-    if (n == 0) {
-        unlock();
-        return false;
-    }
+    if (n == 0) return false;
     const bool queued = mc::queueRptrFrame(frame, n);
     if (queued) {
         // S529 round J: a fresh request REPLACES any old wait (pending or late) with its own sent/deadline/late
         // end. The late window is the CLI's rule: one more deadline of the length this request waits.
         const uint32_t deadline = rptr::requestDeadlineMs(kEstimateMs, 0, rptr::kStatusMinMs);
         s_statusWait.begin(nowMs(), deadline, rptr::kStatusLateMs);
+        s_statusLogin   = login;
+        s_statusRetried = false;
     }
+    return queued;
+}
+
+bool statusRequest(bool login) {
+    lock();
+    const bool queued = statusRequestLocked(login);
     unlock();
-    if (queued) ESP_LOGI("rptr", "status request queued");
+    if (queued) ESP_LOGI("rptr", "status request queued%s", login ? " (login)" : "");
     return queued;
 }
 
@@ -1141,7 +1210,7 @@ bool onPathReply(const meshcore::View& pkt, int signal_dbm) {
     return true;   // it was ours either way: the route alone is worth keeping
 }
 
-bool settingsReadStart(bool all) {
+bool settingsReadStart(bool all, bool login) {
     lock();
     if (!s_haveTarget || !s_login.loggedIn()) {
         unlock();
@@ -1157,7 +1226,15 @@ bool settingsReadStart(bool all) {
     // late window (16 s) — the page already says it is waiting.
     s_readStep = 0;
     s_readStop = all ? rptr::kSetReadCount : rptr::kSetReadLoginCount;
-    // S528 v113: `r` reads all means the REGIONS four lines too, at the END of this ladder. A login
+    // S529 round L: only the login passes `login == true`; every manual `r`/`a` clears the retry flag so a miss
+    // is final (Filip: "keep it manual"). The per-line retry ledger starts empty for each login pass.
+    s_loginReads = login;
+    for (int i = 0; i < rptr::kSetReadCount; ++i) s_readRetried[i] = false;
+    // S529 round K: an explicit full/login pass replaces Enter's one-row read, so a pending Enter is not
+    // replayed from a value this pass happens to fill minutes later. The shell also drops its own pending Enter.
+    s_rowReadState = SettingsRowReadState::Idle;
+    s_rowReadRow = -1;
+    // S528 v113: `a` reads all means the REGIONS four lines too, at the END of this ladder. A login
     // (all == false) never queues them, so the login stays at kSetReadLoginCount lines.
     s_regionStep = 0;
     s_regionStop = all ? rptr::kRegionReadCount : 0;
@@ -1171,6 +1248,38 @@ bool settingsReadStart(bool all) {
     return true;
 }
 
+// S529 round K: one line (Position's two) for ONE settings row, through the existing ladder. A second line is
+// never queued beside one in flight, and a running pass owns the ladder until its last line answers or closes.
+bool settingsReadBusy() {
+    return s_cli.used || s_readStep < s_readStop || s_regionStep < s_regionStop;
+}
+
+bool settingsReadRow(int row) {
+    lock();
+    const char* cmd = rptr::setRowReadCmd(row);
+    if (!s_haveTarget || !s_login.loggedIn() || cmd == nullptr || settingsReadBusy()) {
+        unlock();
+        return false;
+    }
+    const int idx = readLadderIndex(cmd);
+    if (idx < 0) {
+        unlock();
+        return false;
+    }
+    const int lines = row == (int)rptr::SetRow::Position ? 2 : 1;
+    s_readStep = idx;
+    s_readStop = idx + lines;
+    s_loginReads = false;   // S529 round L: a row read is manual, never the login's one-retry pass
+    s_rowReadState = SettingsRowReadState::Waiting;
+    s_rowReadRow = row;
+    unlock();
+    ESP_LOGI("rptr", "settings: row %d read only (%d line(s), no full pass)", row, lines);
+    return true;
+}
+
+SettingsRowReadState settingsRowReadState() { return s_rowReadState; }
+int settingsRowReadRow() { return s_rowReadRow; }
+
 // S528 v113: Enter on the REGIONS heading. The three lines go out after any line already in flight (the
 // ordinary ladder, if one is running, first); false only when there is no logged-in target.
 bool regionsReadStart() {
@@ -1182,6 +1291,7 @@ bool regionsReadStart() {
     s_regionStep = 0;
     s_regionStop = rptr::kRegionReadCount;
     s_regionRereadAll = false;
+    s_loginReads = false;   // S529 round L: a region read is manual, never the login's retry pass
     const bool held = s_cli.used;
     unlock();
     ESP_LOGI("rptr", "regions: reading allowed, denied, default and the tree%s", held ? " (after the line in flight)" : "");
@@ -1192,6 +1302,7 @@ bool settingsSend(const char* line, int row, bool is_read, const char* second) {
     lock();
     const bool sent = sendCliLocked(line, row, is_read, nowMs());
     if (sent) {
+        s_loginReads = false;   // S529 round L: a change is user-armed; its read-back never retries
         s_second[0] = '\0';
         if (second != nullptr && second[0] != '\0') snprintf(s_second, sizeof(s_second), "%s", second);
     }
@@ -1285,6 +1396,14 @@ bool onCliAnswer(const meshcore::View& pkt) {
         // A read's answer becomes the row's VALUE - and only when it parses as that line's format.
         const bool applied = rptr::settingsApplyRead(&s_settings, s_cli.line, reply.text);
         if (applied || region_read) ++s_settingsSerial;
+        // S529 round K: if this was Enter's one-row read and the row is now complete (Position waits for BOTH
+        // halves), the shell may replay the same Enter action. The check is the row VALUE, not the reply text.
+        if (applied && s_rowReadState == SettingsRowReadState::Waiting &&
+            s_rowReadRow == (int)row) {
+            char got[64];
+            if (rptr::settingsRowValue(s_settings, s_rowReadRow, got, sizeof(got)))
+                s_rowReadState = SettingsRowReadState::Answered;
+        }
         // A valid region list/default answer is a VALUE, not a red notice, even though its text is not
         // "OK" (cliAnswerKind would call it Unknown). An unusable one stays bad and shows its raw answer.
         if (region_read) bad = !applied;

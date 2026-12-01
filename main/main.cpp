@@ -1179,6 +1179,11 @@ size_t       g_rptr_region_name_len = 0;
 size_t       g_rptr_region_name_cursor = 0;
 char         g_rptr_region_add_name[40] = "";
 om::rptr::Settings g_rptr_set_copy;                  // main task only: one copy for the key decisions
+// S529 round K: Enter on an UNREAD row first reads that row, then replays the SAME Enter action when its value
+// arrives. The pending belongs to one row and to the logged-in view; moving the focus, Esc, a sheet/edit or
+// leaving the view drops it. It is never persisted and never holds a password.
+bool         g_rptr_enter_pending = false;
+int          g_rptr_enter_row = -1;
 
 ChatSub     g_chat_sub         = ChatSub::None;
 ChatField   g_chat_field       = ChatField::None;
@@ -4003,6 +4008,11 @@ extern "C" void app_main(void) {
         rv.set_pending   = om::rptrlink::cliBusy();
         rv.set_answer_bad = om::rptrlink::lastAnswerBad();
         rv.set_reading_all = om::rptrlink::settingsReadingAll();
+        // S529 round K: the ONE row a read is filling right now says "reading…" instead of "r reads" or "…".
+        rv.set_reading_row = om::rptrlink::settingsRowReadState() ==
+                                     om::rptrlink::SettingsRowReadState::Waiting
+                                 ? om::rptrlink::settingsRowReadRow()
+                                 : -1;
         om::rptrlink::unlock();
         rv.set           = &set_copy;
         rv.set_focus     = g_rptr_set_focus;
@@ -4095,6 +4105,223 @@ extern "C" void app_main(void) {
         g_confirm_danger = danger;
         g_confirm_target = ConfirmTarget::RptrSetting;
         settings_frame.beginConfirm(row);
+        dirty = true;
+    };
+
+    // ---- S529 round K: the ONE Enter body for a settings row ---------------------------------------
+    // Both the finger and the automatic replay after a one-row read call THIS lambda, so there is one action,
+    // one set of words and one confirm. The pure rule in core/rptr_model.cpp decides whether this Enter runs
+    // now, reads the row first, is refused, or is stale. An unread row with a read line queues only its own
+    // line(s); when the value arrives the caller invokes this same lambda again.
+    auto rptrEnterRow = [&](int row) {
+        if (row < 0) return;
+        char has_text[128] = "";
+        const bool has_value = rptrRowValue(row, has_text, sizeof(has_text));
+        bool read_in_flight = false;
+        om::rptrlink::lock();
+        read_in_flight = om::rptrlink::settingsReadBusy();
+        om::rptrlink::unlock();
+        const bool sheet_open = settings_frame.confirmOpen() || g_rptr_set_edit || g_rptr_region_pick ||
+                                g_rptr_region_menu || g_rptr_region_parent_pick || g_rptr_region_name_edit;
+        const om::rptr::SetRowKind kind = om::rptr::setRowKind(row);
+        const om::rptr::SettingsEnterAction act =
+            om::rptr::settingsEnterAction(kind, has_value, read_in_flight, g_rptr_set_focus == row, sheet_open);
+        if (act == om::rptr::SettingsEnterAction::Drop) return;
+        if (act == om::rptr::SettingsEnterAction::Refuse) {
+            if (kind == om::rptr::SetRowKind::ReadOnly)
+                om::ui::noticeSet("Radio is read-only here", 2500);
+            else if (kind == om::rptr::SetRowKind::None)
+                om::ui::noticeSet("Not read: this row has no read line", 3000);
+            else
+                om::ui::noticeSet("Not read: a line is still waiting for its answer", 3500);
+            dirty = true;
+            return;
+        }
+        if (act == om::rptr::SettingsEnterAction::StartRead) {
+            if (om::rptrlink::settingsReadRow(row)) {
+                g_rptr_enter_pending = true;
+                g_rptr_enter_row     = row;
+            } else {
+                om::ui::noticeSet("Not read: a line is still waiting for its answer", 3500);
+            }
+            dirty = true;
+            return;
+        }
+        // RunNow: the existing action, unchanged.
+        if (om::rptr::setRowIsRegionHeading(row)) {
+            // S528 v113: Enter on the heading is the REGIONS read (three lines).
+            if (!om::rptrlink::regionsReadStart())
+                om::ui::noticeSet("Not read: the repeater is not logged in", 3000);
+        } else if (om::rptr::setRowIsRegionDefault(row)) {
+            // The picker's choices are ONLY the names the repeater answered, plus
+            // "<null> (no default)". Nothing is typed and nothing is sent yet.
+            om::rptrlink::lock();
+            g_rptr_set_copy = om::rptrlink::settings();
+            om::rptrlink::unlock();
+            const om::rptr::Regions& regs = g_rptr_set_copy.regions;
+            if (!regs.haveAllowed || !regs.haveDenied) {
+                om::ui::noticeSet("Read the regions first: Enter on REGIONS", 3000);
+            } else {
+                const int named = om::rptr::regionSelectableCount(regs);
+                int focus = named;   // "<null> (no default)" is the last row
+                if (regs.defaultKnown && regs.hasDefault) {
+                    for (int i = 0; i < named; ++i) {
+                        const char* nm = nullptr;
+                        if (om::rptr::regionSelectableName(regs, i, &nm) && nm != nullptr &&
+                            strcmp(nm, regs.defaultName) == 0) {
+                            focus = i;
+                            break;
+                        }
+                    }
+                }
+                g_rptr_region_pick_focus = focus;
+                g_rptr_region_pick       = true;
+            }
+        } else if (om::rptr::setRowIsRegionSave(row)) {
+            // The ONE line that persists allowf/denyf (`region save`).
+            snprintf(g_rptr_set_line, sizeof(g_rptr_set_line), "%s", om::rptr::kCliRegionSave);
+            g_rptr_set_line2[0] = '\0';
+            snprintf(g_confirm_title, sizeof(g_confirm_title), "Save regions");
+            snprintf(g_confirm_text, sizeof(g_confirm_text), "%s", om::rptr::kRegionSaveQuestion);
+            snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Save");
+            g_confirm_danger = false;
+            g_confirm_target = ConfirmTarget::RptrSetting;
+            settings_frame.beginConfirm(row);   // opens on Cancel
+        } else if (om::rptr::setRowIsRegionHome(row)) {
+            // Read-only: the tree's '^'. Enter explains where it is changed.
+            om::ui::noticeSet("Home is set from a region row's menu", 3000);
+        } else if (om::rptr::setRowIsRegionAdd(row)) {
+            // Round E Add: name field, then parent picker, then the confirm.
+            om::rptrlink::lock();
+            g_rptr_set_copy = om::rptrlink::settings();
+            om::rptrlink::unlock();
+            if (!g_rptr_set_copy.regions.haveTree || g_rptr_set_copy.regions.treeBad) {
+                om::ui::noticeSet("Read the regions first: Enter on REGIONS", 3000);
+            } else {
+                g_rptr_region_name[0]     = '\0';
+                g_rptr_region_name_len    = 0;
+                g_rptr_region_name_cursor = 0;
+                g_rptr_region_name_edit   = true;
+                g_rptr_region_parent_pick = false;
+                g_rptr_region_menu        = false;
+            }
+        } else if (om::rptr::setRowIsRegionSlot(row)) {
+            // Round E: Enter on a named region opens the action sheet (flood on/off, move, home,
+            // remove). The wildcard is READ-ONLY: denying it would stop every unscoped flood, so Enter
+            // only says so.
+            om::rptrlink::lock();
+            g_rptr_set_copy = om::rptrlink::settings();
+            om::rptrlink::unlock();
+            const int slot = row - (int)om::rptr::SetRow::RegionFirst;
+            if (slot < 0 || slot >= g_rptr_set_copy.regions.count) {
+                om::ui::noticeSet("This region is not read yet", 2500);
+            } else {
+                const om::rptr::RegionRow& rr = g_rptr_set_copy.regions.rows[slot];
+                if (rr.wildcard) {
+                    om::ui::noticeSet("* is read-only: it repeats every other region's flood", 3500);
+                } else {
+                    snprintf(g_rptr_region_sel, sizeof(g_rptr_region_sel), "%s", rr.name);
+                    g_rptr_region_sel_flood   = rr.floodOn;
+                    g_rptr_region_menu_focus  = 0;
+                    g_rptr_region_menu        = true;
+                    g_rptr_region_parent_pick = false;
+                    g_rptr_region_name_edit   = false;
+                }
+            }
+        } else if (om::rptr::setRowIsPassword(row)) {
+            // S529 I1: the field opens EMPTY and is drawn in clear; the stored password is never read
+            // back into it (this is a NEW admin password, not a saved one).
+            g_rptr_set_text[0]  = '\0';
+            g_rptr_set_text_len = 0;
+            g_rptr_set_cursor   = 0;
+            g_rptr_set_edit     = true;
+        } else if (om::rptr::setRowIsText(row)) {
+            // Pre-filled with the repeater's own answer, so a change is an EDIT.
+            char v[128] = "";
+            rptrRowValue(row, v, sizeof(v));
+            snprintf(g_rptr_set_text, sizeof(g_rptr_set_text), "%s", v);
+            g_rptr_set_text_len = strlen(g_rptr_set_text);
+            g_rptr_set_cursor   = g_rptr_set_text_len;   // prefilled: caret at the end
+            g_rptr_set_edit     = true;
+        } else if (om::rptr::setRowIsReadOnly(row)) {
+            // S527 rB: the user's decision. Enter on RADIO never sends: these four values come from
+            // `get radio` and are changed only on the repeater.
+            om::ui::noticeSet("Radio is read-only here", 2500);
+        } else if (om::rptr::setRowIsCycle(row)) {
+            // loop.detect is UPSTREAM's four-word enum, not an on/off switch.
+            char cur[24] = "";
+            if (!rptrRowValue(row, cur, sizeof(cur))) {
+                om::ui::noticeSet("Not read yet; press r to read the values", 3000);
+            } else {
+                const int at = om::rptr::loopDetectFromText(cur);
+                const unsigned next = (unsigned)((at < 0 ? 0 : at + 1) & 3);
+                char line[48] = "";
+                if (om::rptr::cliLoopDetect(line, sizeof(line), next) > 0)
+                    rptrConfirm(row, line, nullptr, nullptr, false);
+            }
+        } else if (om::rptr::setRowIsConfirm(row)) {
+            // S527 rB: path.hash.mode. Enter proposes the NEXT value and opens the shared sheet; only
+            // Apply sends. The sentence is the user's own.
+            char cur[16] = "";
+            if (!rptrRowValue(row, cur, sizeof(cur))) {
+                om::ui::noticeSet("Not read yet; press r to read the values", 3000);
+            } else {
+                unsigned mode = (unsigned)atoi(cur);
+                if (mode > om::rptr::kPathHashMax) mode = 0;
+                const unsigned next = (mode + 1) % (om::rptr::kPathHashMax + 1);
+                char line[48] = "";
+                char text[192] = "";
+                if (om::rptr::cliPathHash(line, sizeof(line), next) > 0 &&
+                    om::rptr::confirmPathHashText(text, sizeof(text), next) > 0) {
+                    snprintf(g_rptr_set_line, sizeof(g_rptr_set_line), "%s", line);
+                    g_rptr_set_line2[0] = '\0';
+                    snprintf(g_confirm_title, sizeof(g_confirm_title), "Path hash mode");
+                    snprintf(g_confirm_text, sizeof(g_confirm_text), "%s", text);
+                    snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Change");
+                    g_confirm_danger = false;
+                    g_confirm_target = ConfirmTarget::RptrSetting;
+                    settings_frame.beginConfirm(row);   // opens on Cancel
+                    dirty = true;
+                }
+            }
+        } else if (om::rptr::setRowIsToggle(row)) {
+            char cur[16] = "";
+            char line[48] = "";
+            bool on = false;
+            if (!rptrRowValue(row, cur, sizeof(cur))) {
+                om::ui::noticeSet("Not read yet; press r to read the values", 3000);
+            } else {
+                on = strcmp(cur, "on") == 0;
+                int n = 0;
+                if (row == (int)om::rptr::SetRow::Repeat)
+                    n = om::rptr::cliRepeat(line, sizeof(line), !on);
+                else if (row == (int)om::rptr::SetRow::PowerSave)
+                    n = om::rptr::cliPowerSaving(line, sizeof(line), !on);
+                else if (row == (int)om::rptr::SetRow::MultiAcks)
+                    n = om::rptr::cliMultiAcks(line, sizeof(line), !on);
+                else if (row == (int)om::rptr::SetRow::Cad)
+                    n = om::rptr::cliCad(line, sizeof(line), !on);
+                else if (row == (int)om::rptr::SetRow::RxGain)
+                    n = om::rptr::cliRxGain(line, sizeof(line), !on);
+                if (n > 0) rptrConfirm(row, line, nullptr, nullptr, false);
+            }
+        } else if (om::rptr::setRowIsStepper(row)) {
+            // S529 round K: an Enter-triggered read fills the draft too, so the confirm proposes the
+            // repeater's own value; only a genuinely unread row falls back to the old 14 dBm start.
+            char cur[16] = "";
+            if (g_rptr_set_tx < (int)om::rptr::kTxMin && rptrRowValue(row, cur, sizeof(cur))) {
+                const int v = atoi(cur);
+                if (v >= (int)om::rptr::kTxMin && v <= (int)om::rptr::kTxMax) g_rptr_set_tx = v;
+            }
+            char line[32] = "";
+            if (g_rptr_set_tx < (int)om::rptr::kTxMin) g_rptr_set_tx = 14;
+            if (om::rptr::cliTx(line, sizeof(line), (unsigned)g_rptr_set_tx) > 0)
+                rptrConfirm(row, line, nullptr, nullptr, false);
+        } else {
+            const char* line = om::rptr::setRowActionCmd(row);
+            if (line != nullptr)
+                rptrConfirm(row, line, nullptr, nullptr, row == (int)om::rptr::SetRow::Reboot);
+        }
         dirty = true;
     };
 
@@ -5325,6 +5552,10 @@ extern "C" void app_main(void) {
                                     }
                                 }
                             } else if (k == tm::Key::Esc) {
+                                // S529 round K: Esc cancels a pending Enter explicitly; the logout below also
+                                // clears the link's one-row read state.
+                                g_rptr_enter_pending = false;
+                                g_rptr_enter_row     = -1;
                                 g_rptr_mode = 0;
                                 g_rptr_pw[0] = '\0';
                                 g_rptr_pw_len = 0;
@@ -5339,6 +5570,7 @@ extern "C" void app_main(void) {
                                 dirty = true;
                             } else if (k == tm::Key::Up || k == tm::Key::Down) {
                                 const int step = k == tm::Key::Down ? 1 : -1;
+                                const int before_focus = g_rptr_set_focus;
                                 om::rptrlink::lock();
                                 g_rptr_set_copy = om::rptrlink::settings();
                                 om::rptrlink::unlock();
@@ -5347,6 +5579,12 @@ extern "C" void app_main(void) {
                                 // S528 v113: the core skips the region slots the current answers do not fill.
                                 g_rptr_set_focus =
                                     om::rptr::settingsRowStep(g_rptr_set_copy, g_rptr_set_focus, step);
+                                // S529 round K: a pending Enter belongs to the row it was pressed on. A real
+                                // focus move drops it; a clamped arrow that stays on the row leaves it alone.
+                                if (g_rptr_enter_pending && g_rptr_set_focus != before_focus) {
+                                    g_rptr_enter_pending = false;
+                                    g_rptr_enter_row     = -1;
+                                }
                                 // The TX power draft starts from the repeater's OWN value; unread stays unread
                                 // (-1) until the first step, so the row cannot show a number nobody answered.
                                 if (g_rptr_set_focus == (int)om::rptr::SetRow::TxPower) {
@@ -5366,190 +5604,48 @@ extern "C" void app_main(void) {
                                 if (g_rptr_set_tx > (int)om::rptr::kTxMax) g_rptr_set_tx = (int)om::rptr::kTxMax;
                                 dirty = true;
                             } else if (is_char && ch == 'r') {
+                                // S529 round L (Filip's design): on the INFO page `r` is the status request only;
+                                // on a settings ROW it reads THAT row only (Position's two lines). A row read is
+                                // manual, so it never gets the login's one retry.
+                                g_rptr_enter_pending = false;
+                                g_rptr_enter_row     = -1;
+                                if (g_rptr_set_focus >= 0) {
+                                    const int row = g_rptr_set_focus;
+                                    // The REGIONS heading's own "read" is the four-line region pass, exactly as
+                                    // Enter on it; every other row uses its own `get` line.
+                                    const bool ok = om::rptr::setRowIsRegionHeading(row)
+                                                        ? om::rptrlink::regionsReadStart()
+                                                        : om::rptrlink::settingsReadRow(row);
+                                    if (!ok) {
+                                        if (om::rptr::setRowReadCmd(row) == nullptr)
+                                            om::ui::noticeSet("Not read: this row has no read line", 3000);
+                                        else
+                                            om::ui::noticeSet("Not read: a line is still waiting for its answer",
+                                                              3500);
+                                    }
+                                } else if (om::rptrlink::statusRequest()) {
+                                    g_rptr_status_ms = (uint32_t)(esp_timer_get_time() / 1000);
+                                } else {
+                                    om::ui::noticeSet("Status request not sent", 3000);
+                                }
+                                dirty = true;
+                            } else if (is_char && ch == 'a') {
+                                // S529 round L: `a` is the status request AND all 23 lines (plus the region
+                                // read, exactly as the old full `r`). It is free in this view; the menu's
+                                // advert `a` and the Nodes page's `a` are untouched.
+                                g_rptr_enter_pending = false;
+                                g_rptr_enter_row     = -1;
                                 if (om::rptrlink::statusRequest()) {
                                     g_rptr_status_ms = (uint32_t)(esp_timer_get_time() / 1000);
                                 } else {
                                     om::ui::noticeSet("Status request not sent", 3000);
                                 }
-                                // EST-470 item 2: `r` also reads every settings value again.
-                                om::rptrlink::settingsReadStart();
+                                if (!om::rptrlink::settingsReadStart(true))
+                                    om::ui::noticeSet("Not read: the repeater is not logged in", 3000);
                                 dirty = true;
                             } else if (k == tm::Key::Enter && g_rptr_set_focus >= 0) {
-                                const int row = g_rptr_set_focus;
-                                if (om::rptr::setRowIsRegionHeading(row)) {
-                                    // S528 v113: Enter on the heading is the REGIONS read (three lines).
-                                    if (!om::rptrlink::regionsReadStart())
-                                        om::ui::noticeSet("Not read: the repeater is not logged in", 3000);
-                                } else if (om::rptr::setRowIsRegionDefault(row)) {
-                                    // The picker's choices are ONLY the names the repeater answered, plus
-                                    // "<null> (no default)". Nothing is typed and nothing is sent yet.
-                                    om::rptrlink::lock();
-                                    g_rptr_set_copy = om::rptrlink::settings();
-                                    om::rptrlink::unlock();
-                                    const om::rptr::Regions& regs = g_rptr_set_copy.regions;
-                                    if (!regs.haveAllowed || !regs.haveDenied) {
-                                        om::ui::noticeSet("Read the regions first: Enter on REGIONS", 3000);
-                                    } else {
-                                        const int named = om::rptr::regionSelectableCount(regs);
-                                        int focus = named;   // "<null> (no default)" is the last row
-                                        if (regs.defaultKnown && regs.hasDefault) {
-                                            for (int i = 0; i < named; ++i) {
-                                                const char* nm = nullptr;
-                                                if (om::rptr::regionSelectableName(regs, i, &nm) && nm != nullptr &&
-                                                    strcmp(nm, regs.defaultName) == 0) {
-                                                    focus = i;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        g_rptr_region_pick_focus = focus;
-                                        g_rptr_region_pick       = true;
-                                    }
-                                } else if (om::rptr::setRowIsRegionSave(row)) {
-                                    // The ONE line that persists allowf/denyf (`region save`).
-                                    snprintf(g_rptr_set_line, sizeof(g_rptr_set_line), "%s",
-                                             om::rptr::kCliRegionSave);
-                                    g_rptr_set_line2[0] = '\0';
-                                    snprintf(g_confirm_title, sizeof(g_confirm_title), "Save regions");
-                                    snprintf(g_confirm_text, sizeof(g_confirm_text), "%s",
-                                             om::rptr::kRegionSaveQuestion);
-                                    snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Save");
-                                    g_confirm_danger = false;
-                                    g_confirm_target = ConfirmTarget::RptrSetting;
-                                    settings_frame.beginConfirm(row);   // opens on Cancel
-                                } else if (om::rptr::setRowIsRegionHome(row)) {
-                                    // Read-only: the tree's '^'. Enter explains where it is changed.
-                                    om::ui::noticeSet("Home is set from a region row's menu", 3000);
-                                } else if (om::rptr::setRowIsRegionAdd(row)) {
-                                    // Round E Add: name field, then parent picker, then the confirm.
-                                    om::rptrlink::lock();
-                                    g_rptr_set_copy = om::rptrlink::settings();
-                                    om::rptrlink::unlock();
-                                    if (!g_rptr_set_copy.regions.haveTree ||
-                                        g_rptr_set_copy.regions.treeBad) {
-                                        om::ui::noticeSet("Read the regions first: Enter on REGIONS", 3000);
-                                    } else {
-                                        g_rptr_region_name[0]      = '\0';
-                                        g_rptr_region_name_len     = 0;
-                                        g_rptr_region_name_cursor  = 0;
-                                        g_rptr_region_name_edit    = true;
-                                        g_rptr_region_parent_pick  = false;
-                                        g_rptr_region_menu         = false;
-                                    }
-                                } else if (om::rptr::setRowIsRegionSlot(row)) {
-                                    // Round E: Enter on a named region opens the action sheet (flood on/off,
-                                    // move, home, remove). The wildcard is READ-ONLY: denying it would stop
-                                    // every unscoped flood, so Enter only says so.
-                                    om::rptrlink::lock();
-                                    g_rptr_set_copy = om::rptrlink::settings();
-                                    om::rptrlink::unlock();
-                                    const int slot = row - (int)om::rptr::SetRow::RegionFirst;
-                                    if (slot < 0 || slot >= g_rptr_set_copy.regions.count) {
-                                        om::ui::noticeSet("This region is not read yet", 2500);
-                                    } else {
-                                        const om::rptr::RegionRow& rr = g_rptr_set_copy.regions.rows[slot];
-                                        if (rr.wildcard) {
-                                            om::ui::noticeSet(
-                                                "* is read-only: it repeats every other region's flood", 3500);
-                                        } else {
-                                            snprintf(g_rptr_region_sel, sizeof(g_rptr_region_sel), "%s",
-                                                     rr.name);
-                                            g_rptr_region_sel_flood = rr.floodOn;
-                                            g_rptr_region_menu_focus = 0;
-                                            g_rptr_region_menu       = true;
-                                            g_rptr_region_parent_pick = false;
-                                            g_rptr_region_name_edit   = false;
-                                        }
-                                    }
-                                } else if (om::rptr::setRowIsPassword(row)) {
-                                    // S529 I1: the field opens EMPTY and is drawn in clear; the stored password
-                                    // is never read back into it (this is a NEW admin password, not a saved one).
-                                    g_rptr_set_text[0]  = '\0';
-                                    g_rptr_set_text_len = 0;
-                                    g_rptr_set_cursor   = 0;
-                                    g_rptr_set_edit     = true;
-                                } else if (om::rptr::setRowIsText(row)) {
-                                    // Pre-filled with the repeater's own answer, so a change is an EDIT.
-                                    char v[128] = "";
-                                    rptrRowValue(row, v, sizeof(v));
-                                    snprintf(g_rptr_set_text, sizeof(g_rptr_set_text), "%s", v);
-                                    g_rptr_set_text_len = strlen(g_rptr_set_text);
-                                    g_rptr_set_cursor   = g_rptr_set_text_len;   // prefilled: caret at the end
-                                    g_rptr_set_edit     = true;
-                                } else if (om::rptr::setRowIsReadOnly(row)) {
-                                    // S527 rB: the user's decision. Enter on RADIO never sends: these four
-                                    // values come from `get radio` and are changed only on the repeater.
-                                    om::ui::noticeSet("Radio is read-only here", 2500);
-                                } else if (om::rptr::setRowIsCycle(row)) {
-                                    // loop.detect is UPSTREAM's four-word enum, not an on/off switch.
-                                    char cur[24] = "";
-                                    if (!rptrRowValue(row, cur, sizeof(cur))) {
-                                        om::ui::noticeSet("Not read yet; press r to read the values", 3000);
-                                    } else {
-                                        const int at = om::rptr::loopDetectFromText(cur);
-                                        const unsigned next = (unsigned)((at < 0 ? 0 : at + 1) & 3);
-                                        char line[48] = "";
-                                        if (om::rptr::cliLoopDetect(line, sizeof(line), next) > 0)
-                                            rptrConfirm(row, line, nullptr, nullptr, false);
-                                    }
-                                } else if (om::rptr::setRowIsConfirm(row)) {
-                                    // S527 rB: path.hash.mode. Enter proposes the NEXT value and opens the
-                                    // shared sheet; only Apply sends. The sentence is the user's own.
-                                    char cur[16] = "";
-                                    if (!rptrRowValue(row, cur, sizeof(cur))) {
-                                        om::ui::noticeSet("Not read yet; press r to read the values", 3000);
-                                    } else {
-                                        unsigned mode = (unsigned)atoi(cur);
-                                        if (mode > om::rptr::kPathHashMax) mode = 0;
-                                        const unsigned next = (mode + 1) % (om::rptr::kPathHashMax + 1);
-                                        char line[48] = "";
-                                        char text[192] = "";
-                                        if (om::rptr::cliPathHash(line, sizeof(line), next) > 0 &&
-                                            om::rptr::confirmPathHashText(text, sizeof(text), next) > 0) {
-                                            snprintf(g_rptr_set_line, sizeof(g_rptr_set_line), "%s", line);
-                                            g_rptr_set_line2[0] = '\0';
-                                            snprintf(g_confirm_title, sizeof(g_confirm_title), "Path hash mode");
-                                            snprintf(g_confirm_text, sizeof(g_confirm_text), "%s", text);
-                                            snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Change");
-                                            g_confirm_danger = false;
-                                            g_confirm_target = ConfirmTarget::RptrSetting;
-                                            settings_frame.beginConfirm(row);   // opens on Cancel
-                                            dirty = true;
-                                        }
-                                    }
-                                } else if (om::rptr::setRowIsToggle(row)) {
-                                    char cur[16] = "";
-                                    char line[48] = "";
-                                    bool on = false;
-                                    if (!rptrRowValue(row, cur, sizeof(cur))) {
-                                        om::ui::noticeSet("Not read yet; press r to read the values", 3000);
-                                    } else {
-                                        on = strcmp(cur, "on") == 0;
-                                        int n = 0;
-                                        if (row == (int)om::rptr::SetRow::Repeat)
-                                            n = om::rptr::cliRepeat(line, sizeof(line), !on);
-                                        else if (row == (int)om::rptr::SetRow::PowerSave)
-                                            n = om::rptr::cliPowerSaving(line, sizeof(line), !on);
-                                        else if (row == (int)om::rptr::SetRow::MultiAcks)
-                                            n = om::rptr::cliMultiAcks(line, sizeof(line), !on);
-                                        else if (row == (int)om::rptr::SetRow::Cad)
-                                            n = om::rptr::cliCad(line, sizeof(line), !on);
-                                        else if (row == (int)om::rptr::SetRow::RxGain)
-                                            n = om::rptr::cliRxGain(line, sizeof(line), !on);
-                                        if (n > 0) rptrConfirm(row, line, nullptr, nullptr, false);
-                                    }
-                                } else if (om::rptr::setRowIsStepper(row)) {
-                                    char line[32] = "";
-                                    if (g_rptr_set_tx < (int)om::rptr::kTxMin) g_rptr_set_tx = 14;
-                                    if (om::rptr::cliTx(line, sizeof(line), (unsigned)g_rptr_set_tx) > 0)
-                                        rptrConfirm(row, line, nullptr, nullptr, false);
-                                } else {
-                                    const char* line = om::rptr::setRowActionCmd(row);
-                                    if (line != nullptr)
-                                        rptrConfirm(row, line, nullptr, nullptr,
-                                                    row == (int)om::rptr::SetRow::Reboot);
-                                }
-                                dirty = true;
+                                // S529 round K: ONE body for the finger and the automatic replay.
+                                rptrEnterRow(g_rptr_set_focus);
                             }
                         }
                     }
@@ -7322,12 +7418,14 @@ extern "C" void app_main(void) {
                 // Logged in: the STATUS view opens and asks for the repeater's own counters once.
                 g_rptr_mode = 2;
                 g_rptr_note[0] = '\0';
-                om::rptrlink::statusRequest();
+                om::rptrlink::statusRequest(true);
                 g_rptr_status_ms = (uint32_t)(esp_timer_get_time() / 1000);
-                // EST-470 item 2: READ BEFORE WRITE. The seven `get` lines go out one at a time from here, so
-                // every settings row shows the repeater's REAL value instead of a placeholder.
-                // S527 v109: the login reads part 2a + radio only; `r` reads the 2b rows (see kSetReadLoginCount).
-                om::rptrlink::settingsReadStart(false);
+                // EST-470 item 2: READ BEFORE WRITE. The `get` lines go out one at a time from here, so every
+                // settings row shows the repeater's REAL value instead of a placeholder.
+                // S529 round L: the login reads ONLY the info page's basics - name, lat, lon, repeat, tx and
+                // radio (six lines). Owner info and Power save are read by `r` on their row, or by `a`. Each of
+                // the status request and these six lines gets ONE automatic retry if its own late window closes.
+                om::rptrlink::settingsReadStart(false, true);
                 g_rptr_set_focus = -1;
                 g_rptr_region_pick = false;   // S528 v113: no picker survives leaving the section
                 g_rptr_region_menu = false;
@@ -7376,6 +7474,46 @@ extern "C" void app_main(void) {
                 g_rptr_region_parent_pick = false;
                 g_rptr_region_name_edit = false;
                 g_rptr_set_edit  = false;
+            }
+            // S529 round K: Enter on an unread row queued only that row's read. When its value arrives - and
+            // the user is still on that row in the logged-in view with no sheet/edit open - replay the SAME
+            // Enter body once. A moved focus, a sheet, Esc (which logs out) or an explicit full pass drops it;
+            // a line whose deadline and late window close with no answer is dropped with one honest notice,
+            // never retried on its own.
+            if (g_rptr_enter_pending) {
+                const int  pending_row = g_rptr_enter_row;
+                const bool sheet_open = settings_frame.confirmOpen() || g_rptr_set_edit ||
+                                        g_rptr_region_pick || g_rptr_region_menu ||
+                                        g_rptr_region_parent_pick || g_rptr_region_name_edit;
+                // A page switch leaves g_rptr_mode at 2 (the session is still logged in), so the page itself
+                // must be part of "the user is still there": otherwise an answer could act on another page.
+                if (g_rptr_mode != 2 || core.router().current() != tm::Page::Rptr ||
+                    g_rptr_set_focus != pending_row || sheet_open) {
+                    g_rptr_enter_pending = false;
+                    g_rptr_enter_row     = -1;
+                } else {
+                    char got[128] = "";
+                    const bool has_value = rptrRowValue(pending_row, got, sizeof(got));
+                    om::rptrlink::SettingsRowReadState read_state = om::rptrlink::SettingsRowReadState::Idle;
+                    om::rptrlink::lock();
+                    read_state = om::rptrlink::settingsRowReadState();
+                    om::rptrlink::unlock();
+                    if (has_value) {
+                        g_rptr_enter_pending = false;
+                        g_rptr_enter_row     = -1;
+                        rptrEnterRow(pending_row);
+                        dirty = true;
+                    } else if (read_state == om::rptrlink::SettingsRowReadState::NoAnswer) {
+                        g_rptr_enter_pending = false;
+                        g_rptr_enter_row     = -1;
+                        om::ui::noticeSet("No answer from the repeater; Enter tries again", 4000);
+                        dirty = true;
+                    } else if (read_state == om::rptrlink::SettingsRowReadState::Idle) {
+                        // Replaced by a full/login pass (or a new session): the row Enter is stale.
+                        g_rptr_enter_pending = false;
+                        g_rptr_enter_row     = -1;
+                    }
+                }
             }
             static uint32_t last_scan_serial = 0;
             if (om::rptrlink::found().serial != last_scan_serial) {

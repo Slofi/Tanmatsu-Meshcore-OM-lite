@@ -460,6 +460,43 @@ const char* setRowReadCmd(int row);     // the first `get` line that fills this 
 const char* setRowReadCmd2(int row);    // Position's second line ("get lon"), nullptr otherwise
 const char* setRowActionCmd(int row);   // the line Enter sends for an action row, nullptr otherwise
 
+// S529 round K: which family Enter is in. The page's predicates above say WHAT a row accepts; this says whether
+// Enter needs the repeater's value before it can act (a toggle has nothing to flip until it is read) or acts at
+// once (an action has no read line, a password field is a NEW value, a region row owns its own sheet).
+enum class SetRowKind : uint8_t {
+  None = 0,
+  Action,     // advert local/flood, clock sync, reboot: no read, Enter raises its sheet at once
+  ReadOnly,   // the four RADIO rows: Enter never sends
+  Text,       // name, owner, position, every numeric row: Enter opens the shared field
+  Toggle,     // repeat, power save, multi.acks, cad, radio.rxgain
+  Cycle,      // loop.detect
+  Confirm,    // path.hash.mode
+  Stepper,    // tx power
+  Password,   // admin password: a new value, never read back
+  Region      // the REGIONS heading/default/home/slots/Add/Save: their own sheets/reads
+};
+SetRowKind setRowKind(int row);
+
+// S529 round K: the ONE pure rule behind Enter on a settings row, shared by the finger and by the automatic
+// replay when a one-row read answers. Given the row's family, whether its value is already known, whether a line
+// or read pass is in flight, whether the focus is still on that row, and whether a sheet/edit is open:
+//   Drop     - the focus moved or a sheet/edit opened: a pending Enter is no longer valid (nothing happens)
+//   Refuse   - the row is read-only, or its value is needed and another line/read pass owns the radio
+//   RunNow   - the existing Enter action can run (a value, or a row that needs none: action/password/region)
+//   StartRead- no value yet and the radio is free: read THIS row, then run the same Enter action on its answer
+enum class SettingsEnterAction : uint8_t { Refuse = 0, StartRead, RunNow, Drop };
+SettingsEnterAction settingsEnterAction(SetRowKind kind, bool hasValue, bool readInFlight,
+                                        bool focusStillOnRow, bool sheetOpen);
+
+// S529 round L: what a missed LOGIN request does. The login sends the status request and six reads; each one that
+// meets its own deadline AND late window with no answer is sent exactly ONCE more. A second miss is final, and a
+// manual `r`/`a` request is never retried (Filip: "keep it manual"). `alreadyRetried` is that one second try.
+//   None  - not a login request: show the normal "not read" state, send nothing
+//   Retry - the first miss of a login request: send the same line exactly once more
+//   Stop  - the retry missed too: show the normal "not read" state, never send a third time
+enum class RequestRetryAction : uint8_t { None = 0, Retry, Stop };
+RequestRetryAction requestMissAction(bool loginRequest, bool alreadyRetried);
+
 // What the repeater has ANSWERED so far. `*Ok == false` means "not read yet" and the page draws "…", never a
 // placeholder. reset() is what a fresh login (or a logout) starts from.
 struct Settings {
@@ -526,13 +563,13 @@ struct Settings {
 // Position is ONE row: "46.25000, 14.40000" only when BOTH halves have been answered.
 bool settingsRowValue(const Settings& s, int row, char* out, size_t cap);
 
-// The read-after-login script, in order: the seven `get` lines above that a repeater really answers. A row is
-// read again after every change (and the whole script on `r`), so no row ever keeps a value the finger made up.
+// The read-after-login script, in order: the `get` lines a repeater really answers. A row is read again after
+// every change (and the whole script on `a`), so no row ever keeps a value the finger made up.
 constexpr int kSetReadCount = 23;
-// S527 v109 (Claude review of rB): a LOGIN reads only the first eight lines (part 2a's seven + `get radio`), about
-// what a login cost before 2b. The other fifteen (timing/routing/tuning) are read by `r` and after a change to
-// their own row: 23 lines x 8 s was ~3 minutes and 23 packets of airtime on a shared mesh after EVERY login.
-constexpr int kSetReadLoginCount = 8;
+// S529 round L (Filip's design): a LOGIN reads only what the info page needs - name, lat, lon, repeat, tx and
+// `get radio` = six lines. Owner info and Power save are NOT read at login any more; they are read by `r` on
+// their own row (or by `a`, which still runs all 23). The first six entries of kReads are exactly these lines.
+constexpr int kSetReadLoginCount = 6;
 // True when `row` is filled only by a read past kSetReadLoginCount (so the page can say "r reads" instead of "…").
 bool setRowReadOnDemand(int row);
 const char* setReadCmd(int i);                 // i < 0 or >= kSetReadCount -> nullptr
