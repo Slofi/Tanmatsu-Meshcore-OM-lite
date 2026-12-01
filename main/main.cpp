@@ -4857,6 +4857,9 @@ extern "C" void app_main(void) {
                             if (k == tm::Key::Esc) {
                                 g_rptr_mode = 0;
                                 pw.reset();
+                                // S529 sweep 4 #3 (Claude): reset() only ends the string; clear the whole buffer so
+                                // a typed or pre-filled password does not stay in RAM after Esc.
+                                memset(g_rptr_pw, 0, sizeof(g_rptr_pw));
                                 g_rptr_pw_len = 0;
                                 g_rptr_pw_cursor = 0;
                                 om::rptrlink::logout();

@@ -1527,7 +1527,11 @@ bool forgetAllPasswords() {
             char keyed[4]  = {'k', (char)('0' + i), 0, 0};
             char legacy[4] = {'e', (char)('0' + i), 0, 0};
             esp_err_t err = nvs_erase_key(s_nvs, keyed);
-            if (err != ESP_OK) {
+            // S529 sweep 4 #1 (Claude fix): an EMPTY slot has no k key, and NOT_FOUND means "already forgotten".
+            // v120 treated it as a failure, so with fewer than four saved logins (the user's device has 2)
+            // Forget all could never succeed and left the earlier erases of this loop applied behind a
+            // "not forgotten" notice.
+            if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
                 ok = false;
                 ESP_LOGE("rptr", "not all passwords forgotten: k%d erase failed (%d)", i, (int)err);
                 break;

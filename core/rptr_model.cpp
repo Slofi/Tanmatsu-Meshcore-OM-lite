@@ -990,8 +990,11 @@ bool regionTreeParse(Regions* r) {
           // the rest of the tree decides. A plain `stripped` token anywhere already accounts for that name:
           // this token is then the full name with no home mark (probe: x^ not home, tree "x" + "x^"). With
           // no plain token, every token that could be x is another `full` token; the first in the writer's
-          // order is x with the home mark, the later one is x^ (probe: x home, tree "x^ F" + "x^").
-          // Two identical printed tokens carry no other signal, so the order is the only rule available.
+          // order is taken as x with the home mark, the later one as x^ (probe: x home, tree "x^ F" + "x^").
+          // S529 sweep 4 #2 (Claude): this is a GUESS, not a guarantee: the repeater prints regions in
+          // CREATION order (RegionMap::printChildRegions walks regions[]), so if x^ was created before x the
+          // badge lands on the wrong one of the two. Only the home badge / default name can be wrong; rows,
+          // nesting and commands are right either way. Accepted: it needs regions named x and x^, x home.
           const int plain = countTreeTokens(r->treeRaw, stripped, fullLen - 1, nullptr);
           const int caret = countTreeTokens(r->treeRaw, full, fullLen, nullptr);
           if (plain > 0) {
