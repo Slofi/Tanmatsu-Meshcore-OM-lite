@@ -60,7 +60,21 @@ class Screen {
     // O3: true when the PPA rotate is the path in use (logged at boot).
     bool hardwareRotate() const { return ppa_ != nullptr; }
 
+    // S531 (Claude): the diagnostic split of present() (wait for the panel / rotate / swap) and of clear(),
+    // summed until resetSplit(). main.cpp prints it with the 5 s frame summary; nothing here changes a pixel.
+    struct Split {
+        int64_t  wait_us   = 0;
+        int64_t  rotate_us = 0;
+        int64_t  swap_us   = 0;
+        int64_t  clear_us  = 0;
+        uint32_t presents  = 0;
+        uint32_t clears    = 0;
+    };
+    const Split& split() const { return split_; }
+    void resetSplit() { split_ = Split{}; }
+
   private:
+    Split split_;
     bool rotatePPA(uint16_t* dst);
     void rotateTiled(uint16_t* dst);
     bool presentSingle();   // fallback only when the BSP gave one frame buffer

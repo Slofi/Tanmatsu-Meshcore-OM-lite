@@ -105,6 +105,56 @@ const char* TAG = "tm/app";
 void batteryPoll();   // defined below the modules; the radio task needs it for the beacon's millivolts
 
 Screen          g_screen;
+
+// S531 (Claude): the diagnostic frame split. Summed over the same 5 s window as g_frame_stats (main task only,
+// no lock needed) and printed as a second line after it: where present() spends its time (wait for the
+// panel / rotate / swap), what the full clears cost, and compose per page. Nothing here draws.
+int64_t  g_split_compose_us[(int)tm::Page::Count] = {};
+uint32_t g_split_frames[(int)tm::Page::Count]     = {};
+
+// Tenths of a millisecond, rounded: "12.3".
+void splitTenths(int64_t sum_us, uint32_t n, char* out, size_t cap) {
+    if (n == 0) {
+        snprintf(out, cap, "-");
+        return;
+    }
+    const long t = (long)((sum_us + (int64_t)n * 50) / ((int64_t)n * 100));
+    snprintf(out, cap, "%ld.%ld", t / 10, t % 10);
+}
+
+void logFrameSplit() {
+    const Screen::Split& s = g_screen.split();
+    char w[16], r[16], sw[16], cl[16];
+    splitTenths(s.wait_us, s.presents, w, sizeof(w));
+    splitTenths(s.rotate_us, s.presents, r, sizeof(r));
+    splitTenths(s.swap_us, s.presents, sw, sizeof(sw));
+    splitTenths(s.clear_us, s.clears, cl, sizeof(cl));
+    char pages[160];
+    size_t at = 0;
+    pages[0] = '\0';
+    for (int i = 0; i < (int)tm::Page::Count && at < sizeof(pages); ++i) {
+        if (g_split_frames[i] == 0) continue;
+        char c[16];
+        splitTenths(g_split_compose_us[i], g_split_frames[i], c, sizeof(c));
+        const int n = snprintf(pages + at, sizeof(pages) - at, "%s%s %ux %s", at ? ", " : "",
+                               tm::page_name((tm::Page)i), (unsigned)g_split_frames[i], c);
+        if (n < 0 || (size_t)n >= sizeof(pages) - at) break;   // cut: keep what fitted, never step past the end
+        at += (size_t)n;
+    }
+    ESP_LOGI(TAG, "frame split: present = wait %s + rotate %s (%s) + swap %s ms over %u; clear %s ms x%u; "
+                  "compose by page: %s",
+             w, r, g_screen.hardwareRotate() ? "PPA" : "CPU", sw, (unsigned)s.presents, cl, (unsigned)s.clears,
+             pages);
+}
+
+void resetFrameSplit() {
+    g_screen.resetSplit();
+    for (int i = 0; i < (int)tm::Page::Count; ++i) {
+        g_split_compose_us[i] = 0;
+        g_split_frames[i]     = 0;
+    }
+}
+
 QueueHandle_t   g_input_queue = nullptr;
 bsp_power_battery_information_t g_batt = {};
 bool            g_sd_mounted = false;
@@ -8115,6 +8165,14 @@ extern "C" void app_main(void) {
                 // S530 O0: this frame's real cost, for the once-per-5-s summary. Present includes the swap
                 // guard when the page composed faster than one panel refresh.
                 g_frame_stats.frame(compose_us, present_us);
+                // S531 (Claude): compose per page, for the split line below (diagnostic only).
+                {
+                    const int pg = (int)core.router().current();
+                    if (pg >= 0 && pg < (int)tm::Page::Count) {
+                        g_split_compose_us[pg] += compose_us > 0 ? compose_us : 0;
+                        ++g_split_frames[pg];
+                    }
+                }
                 // On the Map page the panel blit is a big share of a frame (it transposes 384k pixels on the CPU), so
                 // it is measured, not assumed: a fill-in only looks smooth if compose + present stays short.
                 if (core.router().current() == tm::Page::Map) {
@@ -8143,9 +8201,12 @@ extern "C" void app_main(void) {
             const uint32_t stats_now_ms = (uint32_t)(esp_timer_get_time() / 1000);
             if (g_frame_stats.due(stats_now_ms)) {
                 char stats_line[256];
-                if (g_frame_stats.format(stats_now_ms, stats_line, sizeof(stats_line)) > 0)
+                if (g_frame_stats.format(stats_now_ms, stats_line, sizeof(stats_line)) > 0) {
                     ESP_LOGI(TAG, "%s", stats_line);
+                    logFrameSplit();   // S531: the second line, where the time goes
+                }
                 g_frame_stats.reset(stats_now_ms);
+                resetFrameSplit();
             }
         }
     }

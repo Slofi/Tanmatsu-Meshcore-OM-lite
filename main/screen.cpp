@@ -181,7 +181,10 @@ void Screen::px(int x, int y, uint16_t c) {
 
 void Screen::clear(uint16_t c) {
     if (!fb_) return;
+    const int64_t t0 = esp_timer_get_time();   // S531: the split
     for (size_t i = 0; i < (size_t)w_ * h_; i++) fb_[i] = c;
+    split_.clear_us += esp_timer_get_time() - t0;
+    ++split_.clears;
 }
 
 void Screen::fillRect(int x, int y, int w, int h, uint16_t c) {
@@ -444,6 +447,7 @@ bool Screen::present() {
         }
         (void)elapsed;
     }
+    const int64_t t_waited = esp_timer_get_time();   // S531: the split (wait = now_us .. here)
 
     bool ok = true;
     if (ppa_ != nullptr && !rotatePPA(fbs_[target])) {
@@ -451,11 +455,16 @@ bool Screen::present() {
     } else if (ppa_ == nullptr) {
         rotateTiled(fbs_[target]);
     }
+    const int64_t t_rotated = esp_timer_get_time();
+    split_.wait_us   += t_waited - now_us;
+    split_.rotate_us += t_rotated - t_waited;
+    ++split_.presents;
 
     // The swap. The pointer is INSIDE one of the DSI driver's own frame buffers, so draw_bitmap copies
     // nothing: it write-backs the cache and points cur_fb_index at it. The DMA takes that index only when it
     // restarts at the end of the whole frame, so the panel never shows a half-written buffer.
     const esp_err_t rc = bsp_display_blit(0, 0, kPanelW, kPanelH, fbs_[target]);
+    split_.swap_us += esp_timer_get_time() - t_rotated;
     if (rc != ESP_OK) {
         ESP_LOGE(TAG, "frame swap refused (rc=%d)", (int)rc);
         return false;
