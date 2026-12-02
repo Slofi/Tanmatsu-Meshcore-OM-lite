@@ -772,9 +772,22 @@ const char* attribution() { return "Esri, HERE, Garmin, OSM"; }
 
 }  // namespace
 
+// S531 (Claude): the diagnostic split (map_page.h).
+static MapSplit g_map_split;
+const MapSplit& mapSplit() { return g_map_split; }
+void            mapSplitReset() { g_map_split = MapSplit{}; }
+
 void drawMap(Screen& s, const MapView& v) {
+    int64_t ms_t = esp_timer_get_time();   // S531: the split's running mark
+    auto    ms_step = [&ms_t](int64_t& acc) {
+        const int64_t now = esp_timer_get_time();
+        acc += now - ms_t;
+        ms_t = now;
+    };
+    ++g_map_split.frames;
     s.clear((uint16_t)kBg);
     drawStatusBar(s, v.clock, v.battery_pct, v.charging);
+    ms_step(g_map_split.clear_us);
 
     const int drawW = mapDrawW(v.panel_open);
     s.fillRect(kMapAreaX, kMapAreaY, drawW, kMapAreaH, kMapVoid);
@@ -782,6 +795,7 @@ void drawMap(Screen& s, const MapView& v) {
         // The panel's own background before the map, so a tile that reaches the boundary can never leak into it.
         s.fillRect(kMapAreaX + drawW, kMapAreaY, kMapPanelW, kMapAreaH, (uint16_t)kMapSide);
     }
+    ms_step(g_map_split.fills_us);
 
     int    drawn = 0, placeheld = 0, queued = 0;
     int    vt_cols = 0, vt_rows = 0, vt_count = 0;
@@ -818,9 +832,11 @@ void drawMap(Screen& s, const MapView& v) {
         if (queued < 0)
             drawText(s, Face::Hint, kMapAreaX + kTmPad, kMapAreaY + 4, "view too large for the tile queue",
                      kWhite);
+        ms_step(g_map_split.tiles_us);
 
         {
             om::mc::StoreLock l;
+            ms_step(g_map_split.lock_us);
             // S525 r3: the LIVE traces. Sampled once for this frame (georeferenced, projected through THIS view),
             // route lines and tails drawn AFTER the tiles and BEFORE the node markers; the dots and rings are drawn
             // after the markers. Nothing is sampled when T is off, so the layer costs nothing.
@@ -877,6 +893,7 @@ void drawMap(Screen& s, const MapView& v) {
             }
             // S525 r3: the dots and rings ABOVE markers and labels (L2's two-pass order).
             drawTraceAbove(s);
+            ms_step(g_map_split.overlay_us);
         }
 
         const int cx = kMapAreaX + drawW / 2;
@@ -907,11 +924,13 @@ void drawMap(Screen& s, const MapView& v) {
     // S524 r6: the row count the log prints is read UNDER THE SAME LOCK as the panel it describes, not later
     // outside it (a packet arriving in between made the two numbers disagree).
     int panel_count = 0;
+    ms_step(g_map_split.rest_us);   // the crosshair / pick plate above (the no-card path lands here too)
     if (v.panel_open) {
         om::mc::StoreLock l;
         drawPanel(s, v, drawW);
         if (v.rx != nullptr) panel_count = (int)mc::rxLogViewCount(*v.rx, v.show_all);
     }
+    ms_step(g_map_split.panel_us);
 
     {
         char ztext[8];
@@ -931,6 +950,7 @@ void drawMap(Screen& s, const MapView& v) {
 
     // S524 r8: the transmission menu / hop list / Details sheet sit above the page, under the hint bar.
     drawTransmissionOverlay(s, v);
+    ms_step(g_map_split.rest_us);   // zoom chip, credits, overlay sheets
 
     if (composed_us > 0) {
         ESP_LOGI("tm/map",
@@ -939,6 +959,7 @@ void drawMap(Screen& s, const MapView& v) {
                  v.z, vt_cols, vt_rows, drawn, drawn + placeheld, vt_count, queued, traces_drawn,
                  panel_count, composed_us / 1000);
     }
+    ms_step(g_map_split.log_us);    // the per-frame "view z…" line itself
 
     // S526 rB: PICK MODE has its own four chips and nothing else (the panel is closed; the menu cannot open).
     if (v.picking) {
@@ -994,6 +1015,7 @@ void drawMap(Screen& s, const MapView& v) {
         if (v.follow) on[5].label = "follow";
         drawHintBar(s, tm::Page::Map, on, 6);
     }
+    ms_step(g_map_split.rest_us);   // the hint bar
 }
 
 }  // namespace ui

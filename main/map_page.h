@@ -96,6 +96,18 @@ struct MapView {
 
 void drawMap(Screen& s, const MapView& v);
 
+// S531 (Claude): the diagnostic split of drawMap, summed until mapSplitReset() (main task only). Steps in draw
+// order: the full clear + status bar, the map/panel background fills, the tiles, the wait for the store lock,
+// everything drawn under it (traces, the selected path, node markers, me), the panel (its lock included), the
+// per-frame "view z…" log line, and the rest (crosshair, zoom chip, credits, overlay sheets, hint bar).
+struct MapSplit {
+    int64_t  clear_us = 0, fills_us = 0, tiles_us = 0, lock_us = 0, overlay_us = 0, panel_us = 0, log_us = 0,
+             rest_us = 0;
+    uint32_t frames = 0;
+};
+const MapSplit& mapSplit();
+void            mapSplitReset();
+
 // S525 round 3: the LIVE trace engine's glue. main.cpp owns the T toggle, the clock and the page/screen state;
 // these functions resolve a row once, feed the engine and answer the loop's questions. All are main-task only.
 // `show_all` is the panel's A filter (messages + adverts, or every packet).

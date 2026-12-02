@@ -145,10 +145,27 @@ void logFrameSplit() {
                   "compose by page: %s",
              w, r, g_screen.hardwareRotate() ? "PPA" : "CPU", sw, (unsigned)s.presents, cl, (unsigned)s.clears,
              pages);
+    // S531: the Map page's own steps, only in a window that drew the Map.
+    const MapSplit& m = mapSplit();
+    if (m.frames > 0) {
+        char a[16], b[16], c[16], d[16], e[16], f[16], g[16], h[16];
+        splitTenths(m.clear_us, m.frames, a, sizeof(a));
+        splitTenths(m.fills_us, m.frames, b, sizeof(b));
+        splitTenths(m.tiles_us, m.frames, c, sizeof(c));
+        splitTenths(m.lock_us, m.frames, d, sizeof(d));
+        splitTenths(m.overlay_us, m.frames, e, sizeof(e));
+        splitTenths(m.panel_us, m.frames, f, sizeof(f));
+        splitTenths(m.log_us, m.frames, g, sizeof(g));
+        splitTenths(m.rest_us, m.frames, h, sizeof(h));
+        ESP_LOGI(TAG, "map split over %u: clear+bar %s, fills %s, tiles %s, lock %s, overlay %s, panel %s, "
+                      "log %s, rest %s ms",
+                 (unsigned)m.frames, a, b, c, d, e, f, g, h);
+    }
 }
 
 void resetFrameSplit() {
     g_screen.resetSplit();
+    mapSplitReset();
     for (int i = 0; i < (int)tm::Page::Count; ++i) {
         g_split_compose_us[i] = 0;
         g_split_frames[i]     = 0;
