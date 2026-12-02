@@ -203,9 +203,19 @@ void Screen::fillRect(int x, int y, int w, int h, uint16_t c) {
     int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
     int x1 = x + w > w_ ? w_ : x + w, y1 = y + h > h_ ? h_ : y + h;
     if (x1 <= x0 || y1 <= y0) return;
+    // S531 (Claude): 32-bit words, as in clear() (v135 measured the Map's two area fills at 11.5 ms per frame
+    // through the 16-bit loop). Every row starts 4-byte aligned (fb_ is 64-byte aligned, w_ = 800 is even), so an
+    // even x is aligned: one leading pixel for an odd x0, words, one trailing pixel for an odd end.
+    const uint32_t two = ((uint32_t)c << 16) | c;
     for (int yy = y0; yy < y1; yy++) {
         uint16_t* row = fb_ + (size_t)yy * w_;
-        for (int xx = x0; xx < x1; xx++) row[xx] = c;
+        int       xx  = x0;
+        if (xx & 1) row[xx++] = c;
+        uint32_t* p = (uint32_t*)(row + xx);
+        const int words = (x1 - xx) / 2;
+        for (int i = 0; i < words; i++) p[i] = two;
+        xx += words * 2;
+        if (xx < x1) row[xx] = c;
     }
 }
 

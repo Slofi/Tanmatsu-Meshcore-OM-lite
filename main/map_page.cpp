@@ -785,7 +785,12 @@ void drawMap(Screen& s, const MapView& v) {
         ms_t = now;
     };
     ++g_map_split.frames;
-    s.clear((uint16_t)kBg);
+    // S531 (Claude): no full clear on the Map (v135: the map area was painted three times per frame: the clear,
+    // the void fill below, then the tiles). Only the two strips outside the map area are cleared here; the
+    // void fill + the panel fill below cover the whole map area, 0..kMapAreaW (drawW + kMapPanelW = 800 when
+    // the panel is open), rows kMapAreaY..kMapAreaY+kMapAreaH. Every pixel of the frame is still written.
+    s.fillRect(0, 0, s.width(), kMapAreaY, (uint16_t)kBg);
+    s.fillRect(0, kMapAreaY + kMapAreaH, s.width(), s.height() - (kMapAreaY + kMapAreaH), (uint16_t)kBg);
     drawStatusBar(s, v.clock, v.battery_pct, v.charging);
     ms_step(g_map_split.clear_us);
 
