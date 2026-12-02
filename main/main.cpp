@@ -4056,6 +4056,19 @@ extern "C" void app_main(void) {
             return closed;           // the typed query is deliberately untouched
         }
         if (page == tm::Page::Chat) {
+            // S531 (Filip): one level per press. Scrolling the messages (the selection box, its menu or Info)
+            // -> the FIRST press goes back to the text line only (= chatCloseSelection(), inlined: this hook
+            // cannot capture); the next press closes the chat with it still selected; the next goes to the top.
+            if (chat_open && (chat_sel || chat_menu_open || chat_info_open)) {
+                chat_sel        = false;
+                chat_sel_seq    = 0;
+                chat_sel_index  = -1;
+                chat_scroll     = 0;   // the view returns to the newest message, as Esc out of the box does
+                chat_menu_open  = false;
+                chat_menu_focus = 0;
+                chat_info_open  = false;
+                return true;           // handled: stay in the chat, nothing else moves
+            }
             tm::CardListTop top;
             top.inner = chat_open;
             top.col   = chat_col;

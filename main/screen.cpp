@@ -182,7 +182,18 @@ void Screen::px(int x, int y, uint16_t c) {
 void Screen::clear(uint16_t c) {
     if (!fb_) return;
     const int64_t t0 = esp_timer_get_time();   // S531: the split
-    for (size_t i = 0; i < (size_t)w_ * h_; i++) fb_[i] = c;
+    // S531 (Claude): v133 measured this loop at 18.3 ms (384,000 16-bit stores into PSRAM, every frame, every
+    // page). fb_ is 64-byte aligned (heap_caps_aligned_alloc above) and 800*480 is even, so the frame is filled
+    // as 32-bit words; a colour whose two bytes are equal (black, white) goes through memset.
+    const size_t n = (size_t)w_ * h_;
+    if ((uint8_t)(c >> 8) == (uint8_t)(c & 0xFF)) {
+        memset(fb_, (int)(c & 0xFF), n * sizeof(uint16_t));
+    } else {
+        const uint32_t two = ((uint32_t)c << 16) | c;
+        uint32_t*      p   = (uint32_t*)fb_;
+        for (size_t i = 0; i < n / 2; i++) p[i] = two;
+        if (n & 1u) fb_[n - 1] = c;
+    }
     split_.clear_us += esp_timer_get_time() - t0;
     ++split_.clears;
 }
