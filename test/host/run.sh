@@ -15,6 +15,7 @@ STORE="$(mktemp /tmp/tm-store.XXXXXX)"
 HIST="$(mktemp /tmp/tm-history.XXXXXX)"
 LAYOUT="$(mktemp /tmp/tm-layout.XXXXXX)"
 MAP="$(mktemp /tmp/tm-map.XXXXXX)"
+MAPZOOM="$(mktemp /tmp/tm-map-zoom.XXXXXX)"
 TXQ="$(mktemp /tmp/tm-txq.XXXXXX)"
 STATUSBAR="$(mktemp /tmp/tm-status-bar.XXXXXX)"
 CARDS="$(mktemp /tmp/tm-cards.XXXXXX)"
@@ -70,7 +71,7 @@ RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -199,6 +200,17 @@ g++ -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
     -lm \
     -o "$MAP"
 "$MAP"
+
+# S531: HALF-STEP zoom on the Map. Ctrl +/- steps 0.5 (9..17 plus 9.5..16.5, never 17.5), plain +/- moves to the
+# next WHOLE level (14.5 + -> 15, 14.5 - -> 14); z14.5 is z15's projection times 1/sqrt2 within 1 px; the screen
+# centre survives a half-step zoom within 1 px; a pan of 8/64/256 SCREEN px stays exactly that; and a half-step
+# 800x430 view needs z+1 tiles, worst case 6 x 4 = 24 (which the cache and the decode queue must hold).
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_map_zoom.cpp \
+    ../../core/map_view.cpp ../../core/map_pack.cpp ../../core/map_nodes.cpp \
+    -lm \
+    -o "$MAPZOOM"
+"$MAPZOOM"
 
 # The send queue's rules (S513): four accepted, the fifth refused, FIFO, a copy not a pointer, and an advert that
 # never displaces a text. The device wraps this same ring in a mutex, so this is the code that runs there.

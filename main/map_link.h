@@ -37,6 +37,11 @@ using TileBlitScaled = void (*)(const uint16_t* px, int tw, int th, int sx, int 
 bool drawTileScaled(uint8_t z, uint32_t x, uint32_t y, int sx, int sy, int sw, int sh, int dx, int dy, int dw,
                     int dh, TileBlitScaled blit, void* ctx);
 
+// S531: a HALF-STEP tile is drawn, not a placeholder, so it must use find() and mark the tile just used. Same
+// scaled-nearest-neighbour blit as drawTileScaled, but the source is READY and the LRU sees the read.
+bool drawTileScaledAt(uint8_t z, uint32_t x, uint32_t y, int sx, int sy, int sw, int sh, int dx, int dy, int dw,
+                      int dh, TileBlitScaled blit, void* ctx);
+
 // Hand the worker the tiles this view is missing, centre-out. Cheap and idempotent, so the page calls it on every
 // compose. Returns how many tiles were queued, or -1 when the view needs more than the queue holds.
 int showView(uint8_t z, const om::map::ViewTiles& vt);

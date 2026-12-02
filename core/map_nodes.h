@@ -35,10 +35,11 @@ inline bool positionDrawable(bool has_position, int32_t lat_e6, int32_t lon_e6) 
 }
 
 // The screen pixel (VIEW-LOCAL: 0..view_w-1, 0..view_h-1; the page adds the map area's origin) of a position in the
-// view whose top-left world pixel is (wx, wy) at zoom z. False when the point is outside the view or not drawable —
-// which is the culling rule too: a marker is drawn only when its POINT is in the view, so a disc never appears
-// apparently from nowhere at the edge.
-bool projectForView(int z, int64_t wx, int64_t wy, int view_w, int view_h, int32_t lat_e6, int32_t lon_e6,
+// view whose top-left SOURCE world pixel is (wx, wy) at zoom z2 (S531: z2 = 2*zoom; a half step is odd and its
+// source level is zoomSourceZ(z2)). False when the point is outside the view or not drawable — which is the culling
+// rule too: a marker is drawn only when its POINT is in the view, so a disc never appears apparently from nowhere
+// at the edge.
+bool projectForView(int z2, int64_t wx, int64_t wy, int view_w, int view_h, int32_t lat_e6, int32_t lon_e6,
                     int* out_x, int* out_y);
 
 // ---------------------------------------------------------------------------------------------- markers
@@ -95,7 +96,7 @@ struct LabelCandidate {
 
 // The best `cap` candidates in the view, best first. Bounded on purpose: a screen shows a handful of names, and
 // 2,000 rows must not cost 2,000 slots of anything. Streams the table once, keeping the array sorted.
-int collectLabelCandidates(const mc::ContactStore& s, int z, int64_t wx, int64_t wy, int view_w, int view_h,
+int collectLabelCandidates(const mc::ContactStore& s, int z2, int64_t wx, int64_t wy, int view_w, int view_h,
                            LabelCandidate* out, int cap);
 
 // Greedy placement over those candidates: each one's plate is offered, and the first plate that overlaps one
@@ -106,11 +107,16 @@ int placeLabels(const mc::ContactStore& s, const LabelCandidate* cand, int cand_
                 LabelMeasure measure, void* ctx, MapLabel* out, int cap);
 
 // ---------------------------------------------------------------------------------------------- the menu's Map
-// The view the node menu's "Map" item opens: centred on the node at `zoom`, clamped to the zooms the map itself
-// has (core/map_view.h kMinZoom..kMaxZoom = 9..17; z15 lives in the "slo" pack, z9-15). False when the node has
-// no drawable position, so the caller shows its notice instead of a map somewhere odd.
-bool centreOnNode(int32_t lat_e6, int32_t lon_e6, int zoom, int view_w, int view_h, int* out_z, int64_t* out_wx,
-                  int64_t* out_wy);
+// The view the node menu's "Map" item opens: centred on the node at `zoom_whole`, clamped to the zooms the map
+// itself has (core/map_view.h kMinZoom..kMaxZoom = 9..17; z15 lives in the "slo" pack, z9-15). False when the
+// node has no drawable position, so the caller shows its notice instead of a map somewhere odd.
+bool centreOnNode(int32_t lat_e6, int32_t lon_e6, int zoom_whole, int view_w, int view_h, int* out_z,
+                  int64_t* out_wx, int64_t* out_wy);
+
+// S531: centre on a node at a zoom that may be a half step (the Map menu's "centre sender" keeps the current
+// zoom). wx/wy come back at zoomSourceZ(z2), exactly as every other map view now holds them.
+bool centreOnZoomNode(int32_t lat_e6, int32_t lon_e6, int z2, int view_w, int view_h, int* out_z2, int64_t* out_wx,
+                      int64_t* out_wy);
 
 }  // namespace map
 }  // namespace om

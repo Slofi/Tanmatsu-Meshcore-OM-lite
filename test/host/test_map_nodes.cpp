@@ -96,7 +96,7 @@ void testMapAreaMeetsChrome() {
   CHECK_EQ(om::ui::kMapAreaX, 0);
   CHECK_EQ(om::ui::kMapAreaW, om::ui::kTmW);
   // At most 5 columns x 3 rows: 2*256 = 512 px already covers the 430 px height, so no fourth row exists and
-  // the 20-slot tile cache still has 5 slots of headroom (see core/map_view.h::kCacheSlots).
+  // the 28-slot tile cache has 13 slots of headroom (S531 raised it for the 24-tile half-step view; see core/map_view.h::kCacheSlots).
   CHECK(om::ui::kMapAreaH <= 2 * om::map::kTilePx);
   CHECK(om::ui::kMapAreaH > om::map::kTilePx);
 }
@@ -128,7 +128,7 @@ void testProjectionCorners() {
     // A view whose top-left IS that corner: the node lands on (0,0) within the micro-degree rounding, i.e. within
     // 2 px — and, crucially, the SAME offset the pack's maths gives (one formula, not two).
     int x = -1, y = -1;
-    CHECK(om::map::projectForView(z, (int64_t)tx * 256, (int64_t)ty * 256, kW, kH, lat_e6, lon_e6, &x, &y));
+    CHECK(om::map::projectForView(2 * z, (int64_t)tx * 256, (int64_t)ty * 256, kW, kH, lat_e6, lon_e6, &x, &y));
     CHECK_EQ(x, (int)(px - (int64_t)tx * 256));
     CHECK_EQ(y, (int)(py - (int64_t)ty * 256));
     CHECK(x >= 0 && x < 3);
@@ -143,7 +143,7 @@ void testProjectionCentreAndSigns() {
   const int64_t cx = om::map::worldPxXForLon(14.506, z);
   const int64_t cy = om::map::worldPxYForLat(46.0514, z);
   int x = -1, y = -1;
-  CHECK(om::map::projectForView(z, cx - kW / 2, cy - kH / 2, kW, kH, lat, lon, &x, &y));
+  CHECK(om::map::projectForView(2 * z, cx - kW / 2, cy - kH / 2, kW, kH, lat, lon, &x, &y));
   CHECK_EQ(x, kW / 2);
   CHECK_EQ(y, kH / 2);
 
@@ -156,13 +156,13 @@ void testProjectionCentreAndSigns() {
   for (const Case& c : cases) {
     const int64_t wx = om::map::worldPxXForLon((double)c.lon / 1000000.0, z) - 100;
     const int64_t wy = om::map::worldPxYForLat((double)c.lat / 1000000.0, z) - 100;
-    CHECK(om::map::projectForView(z, wx, wy, kW, kH, c.lat, c.lon, &x, &y));
+    CHECK(om::map::projectForView(2 * z, wx, wy, kW, kH, c.lat, c.lon, &x, &y));
     CHECK_EQ(x, 100);
     CHECK_EQ(y, 100);
     // Longitude alone moves x and never y; latitude alone moves y and never x (the two formulas are independent).
     int x2 = -1, y2 = -1;
     // 0.01 deg of longitude: moves x, and stays inside the view so nothing is culled.
-    CHECK(om::map::projectForView(z, wx, wy, kW, kH, c.lat, c.lon + 10000, &x2, &y2));
+    CHECK(om::map::projectForView(2 * z, wx, wy, kW, kH, c.lat, c.lon + 10000, &x2, &y2));
     CHECK(x2 > x);
     CHECK_EQ(y2, y);
   }
@@ -176,20 +176,20 @@ void testCulling() {
   int x = 0, y = 0;
 
   // Exactly on the left/top edge: IN (pixel 0).
-  CHECK(om::map::projectForView(z, px, py, kW, kH, lat, lon, &x, &y));
+  CHECK(om::map::projectForView(2 * z, px, py, kW, kH, lat, lon, &x, &y));
   CHECK_EQ(x, 0);
   CHECK_EQ(y, 0);
   // One pixel outside on the left/top: OUT.
-  CHECK(!om::map::projectForView(z, px + 1, py + 1, kW, kH, lat, lon, &x, &y));
+  CHECK(!om::map::projectForView(2 * z, px + 1, py + 1, kW, kH, lat, lon, &x, &y));
   // Inside at the far corner, then one past the right/bottom edge: half-open, so OUT.
-  CHECK(om::map::projectForView(z, px - (kW - 1), py - (kH - 1), kW, kH, lat, lon, &x, &y));
+  CHECK(om::map::projectForView(2 * z, px - (kW - 1), py - (kH - 1), kW, kH, lat, lon, &x, &y));
   CHECK_EQ(x, kW - 1);
   CHECK_EQ(y, kH - 1);
-  CHECK(!om::map::projectForView(z, px - kW, py - (kH - 1), kW, kH, lat, lon, &x, &y));
-  CHECK(!om::map::projectForView(z, px - (kW - 1), py - kH, kW, kH, lat, lon, &x, &y));
+  CHECK(!om::map::projectForView(2 * z, px - kW, py - (kH - 1), kW, kH, lat, lon, &x, &y));
+  CHECK(!om::map::projectForView(2 * z, px - (kW - 1), py - kH, kW, kH, lat, lon, &x, &y));
   // A zoom outside the map's range is not a view at all.
-  CHECK(!om::map::projectForView(om::map::kMaxZoom + 1, px, py, kW, kH, lat, lon, &x, &y));
-  CHECK(!om::map::projectForView(om::map::kMinZoom - 1, px, py, kW, kH, lat, lon, &x, &y));
+  CHECK(!om::map::projectForView(om::map::kMaxZoom2 + 2, px, py, kW, kH, lat, lon, &x, &y));
+  CHECK(!om::map::projectForView(om::map::kMinZoom2 - 2, px, py, kW, kH, lat, lon, &x, &y));
 }
 
 void testRejectedPositions() {
@@ -216,9 +216,9 @@ void testRejectedPositions() {
   CHECK(om::map::positionDrawable(true, 0, 14506000));
   CHECK(om::map::positionDrawable(true, 46051400, 0));
 
-  CHECK(!om::map::projectForView(z, wx, wy, kW, kH, 90000001, 0, &x, &y));
-  CHECK(!om::map::projectForView(z, wx, wy, kW, kH, 0, 0, &x, &y));
-  CHECK(!om::map::projectForView(z, wx, wy, kW, kH, 0, 180000001, &x, &y));
+  CHECK(!om::map::projectForView(2 * z, wx, wy, kW, kH, 90000001, 0, &x, &y));
+  CHECK(!om::map::projectForView(2 * z, wx, wy, kW, kH, 0, 0, &x, &y));
+  CHECK(!om::map::projectForView(2 * z, wx, wy, kW, kH, 0, 180000001, &x, &y));
 }
 
 void testLabelText() {
@@ -253,10 +253,10 @@ void testLabelCollision() {
   s.count = 3;
 
   int x = 0, y = 0;
-  CHECK(om::map::projectForView(z, wx, wy, kW, kH, s.c[2].lat_e6, s.c[2].lon_e6, &x, &y));
+  CHECK(om::map::projectForView(2 * z, wx, wy, kW, kH, s.c[2].lat_e6, s.c[2].lon_e6, &x, &y));
 
   om::map::LabelCandidate cand[16];
-  const int nc = om::map::collectLabelCandidates(s, z, wx, wy, kW, kH, cand, 16);
+  const int nc = om::map::collectLabelCandidates(s, 2 * z, wx, wy, kW, kH, cand, 16);
   CHECK_EQ(nc, 3);
   // The order is the greedy's: the FAVOURITE first even though it was heard longest ago.
   CHECK_EQ(cand[0].node, 1);
@@ -282,7 +282,7 @@ void testLabelCollision() {
   // A view whose left edge is the node's pixel: the plate would start 7 px in and run off the right only if the
   // name were longer than the view — so push the node to the RIGHT edge instead.
   const int64_t wxl = om::map::worldPxXForLon(14.506, z) - (kW - 4);
-  CHECK_EQ(om::map::collectLabelCandidates(e, z, wxl, wy, kW, kH, c1, 4), 1);
+  CHECK_EQ(om::map::collectLabelCandidates(e, 2 * z, wxl, wy, kW, kH, c1, 4), 1);
   CHECK_EQ(om::map::placeLabels(e, c1, 1, kW, kH, &fakeMeasure, nullptr, labs, 16), 0);
 }
 
@@ -300,7 +300,7 @@ void testCandidateCapKeepsTheBest() {
   const int64_t wx = om::map::worldPxXForLon(14.506, z) - kW / 2;
   const int64_t wy = om::map::worldPxYForLat(46.0514, z) - kH / 2;
   om::map::LabelCandidate cand[8];
-  const int nc = om::map::collectLabelCandidates(s, z, wx, wy, kW, kH, cand, 8);
+  const int nc = om::map::collectLabelCandidates(s, 2 * z, wx, wy, kW, kH, cand, 8);
   CHECK_EQ(nc, 8);
   CHECK_EQ(cand[0].node, 1500);                 // the favourite, heard 1501 s ago, beats the later ones
   CHECK_EQ(cand[1].node, (int)s.cap - 1);        // then the most recently heard
@@ -358,7 +358,7 @@ void testCentreOnNode() {
   CHECK(om::map::centreOnNode(46051400, 14506000, 15, kW, kH, &z, &wx, &wy));
   CHECK_EQ(z, 15);
   int x = -1, y = -1;
-  CHECK(om::map::projectForView(z, wx, wy, kW, kH, 46051400, 14506000, &x, &y));
+  CHECK(om::map::projectForView(2 * z, wx, wy, kW, kH, 46051400, 14506000, &x, &y));
   CHECK_EQ(x, kW / 2);
   CHECK_EQ(y, kH / 2);
 
@@ -412,9 +412,9 @@ void testCost() {
       int        drawn = 0;
       for (int i = 0; i < n; ++i) {
         int x = 0, y = 0;
-        if (om::map::projectForView(z, wx, wy, kW, kH, s.c[i].lat_e6, s.c[i].lon_e6, &x, &y)) ++drawn;
+        if (om::map::projectForView(2 * z, wx, wy, kW, kH, s.c[i].lat_e6, s.c[i].lon_e6, &x, &y)) ++drawn;
       }
-      const int nc = om::map::collectLabelCandidates(s, z, wx, wy, kW, kH, cand, 32);
+      const int nc = om::map::collectLabelCandidates(s, 2 * z, wx, wy, kW, kH, cand, 32);
       const int nl = om::map::placeLabels(s, cand, nc, kW, kH, &fakeMeasure, nullptr, labs, 32);
       const long us = nowUs() - t0;
       s.count       = s.cap;

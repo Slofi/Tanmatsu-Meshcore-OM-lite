@@ -9,10 +9,10 @@
 namespace om {
 namespace map {
 
-bool projectForView(int z, int64_t wx, int64_t wy, int view_w, int view_h, int32_t lat_e6, int32_t lon_e6,
+bool projectForView(int z2, int64_t wx, int64_t wy, int view_w, int view_h, int32_t lat_e6, int32_t lon_e6,
                     int* out_x, int* out_y) {
     if (out_x == nullptr || out_y == nullptr) return false;
-    if (z < kMinZoom || z > kMaxZoom) return false;
+    if (!zoom2Valid(z2)) return false;
     if (view_w <= 0 || view_h <= 0) return false;
     if (!positionDrawable(true, lat_e6, lon_e6)) return false;
 
@@ -20,10 +20,12 @@ bool projectForView(int z, int64_t wx, int64_t wy, int view_w, int view_h, int32
     const double lat = (double)lat_e6 / 1000000.0;
     const double lon = (double)lon_e6 / 1000000.0;
 
-    const int64_t px = worldPxXForLon(lon, z);
-    const int64_t py = worldPxYForLat(lat, z);
-    const int64_t sx = px - wx;
-    const int64_t sy = py - wy;
+    // The SOURCE level's world pixel, then the ONE map projection rule (whole: delta; half: delta * 1/sqrt2).
+    const int     src = zoomSourceZ(z2);
+    const int64_t px  = worldPxXForLon(lon, src);
+    const int64_t py  = worldPxYForLat(lat, src);
+    const int64_t sx  = zoomWorldToScreen(z2, px - wx);
+    const int64_t sy  = zoomWorldToScreen(z2, py - wy);
 
     // The CULLING rule: the point must be in the view. Half-open, so a node exactly on the right/bottom edge is
     // out (that pixel is the next view's first) and one exactly on the left/top edge is in.
@@ -79,7 +81,7 @@ const char* mapLabelText(char* out, size_t cap, const char* name) {
     return out;
 }
 
-int collectLabelCandidates(const mc::ContactStore& s, int z, int64_t wx, int64_t wy, int view_w, int view_h,
+int collectLabelCandidates(const mc::ContactStore& s, int z2, int64_t wx, int64_t wy, int view_w, int view_h,
                            LabelCandidate* out, int cap) {
     if (out == nullptr || cap <= 0 || s.c == nullptr) return 0;
 
@@ -87,7 +89,7 @@ int collectLabelCandidates(const mc::ContactStore& s, int z, int64_t wx, int64_t
     for (int i = 0; i < (int)s.count; ++i) {
         const mc::Contact& c = s.c[i];
         int                x = 0, y = 0;
-        if (!projectForView(z, wx, wy, view_w, view_h, c.lat_e6, c.lon_e6, &x, &y)) continue;
+        if (!projectForView(z2, wx, wy, view_w, view_h, c.lat_e6, c.lon_e6, &x, &y)) continue;
         if (!positionDrawable(c.has_position, c.lat_e6, c.lon_e6)) continue;
 
         // Where does it belong in the (sorted) array? Same rules as candidateBetter.
@@ -149,23 +151,34 @@ int placeLabels(const mc::ContactStore& s, const LabelCandidate* cand, int cand_
 
 // ---------------------------------------------------------------------------------------------- the menu's Map
 
-bool centreOnNode(int32_t lat_e6, int32_t lon_e6, int zoom, int view_w, int view_h, int* out_z, int64_t* out_wx,
-                  int64_t* out_wy) {
-    if (out_z == nullptr || out_wx == nullptr || out_wy == nullptr) return false;
+bool centreOnZoomNode(int32_t lat_e6, int32_t lon_e6, int z2, int view_w, int view_h, int* out_z2, int64_t* out_wx,
+                      int64_t* out_wy) {
+    if (out_z2 == nullptr || out_wx == nullptr || out_wy == nullptr) return false;
     if (view_w <= 0 || view_h <= 0) return false;
     if (!positionDrawable(true, lat_e6, lon_e6)) return false;
+    if (!zoom2Valid(z2)) return false;
 
-    // The zooms the map itself has; 15 is inside them and lives in the "slo" pack (z9-15).
-    if (zoom < kMinZoom) zoom = kMinZoom;
-    if (zoom > kMaxZoom) zoom = kMaxZoom;
-
+    const int    src = zoomSourceZ(z2);
     const double lat = (double)lat_e6 / 1000000.0;
     const double lon = (double)lon_e6 / 1000000.0;
 
-    *out_z  = zoom;
-    *out_wx = worldPxXForLon(lon, zoom) - view_w / 2;
-    *out_wy = worldPxYForLat(lat, zoom) - view_h / 2;
-    clampWorldPixel(zoom, out_wx, out_wy, view_w, view_h);
+    // The screen centre in source-world pixels, through the SAME scale the projection uses.
+    *out_z2 = z2;
+    *out_wx = worldPxXForLon(lon, src) - zoomScreenToWorld(z2, view_w / 2);
+    *out_wy = worldPxYForLat(lat, src) - zoomScreenToWorld(z2, view_h / 2);
+    clampWorldPixelZoom(z2, out_wx, out_wy, view_w, view_h);
+    return true;
+}
+
+bool centreOnNode(int32_t lat_e6, int32_t lon_e6, int zoom_whole, int view_w, int view_h, int* out_z,
+                  int64_t* out_wx, int64_t* out_wy) {
+    if (out_z == nullptr) return false;
+    // The zooms the map itself has; 15 is inside them and lives in the "slo" pack (z9-15).
+    if (zoom_whole < kMinZoom) zoom_whole = kMinZoom;
+    if (zoom_whole > kMaxZoom) zoom_whole = kMaxZoom;
+    int z2 = 0;
+    if (!centreOnZoomNode(lat_e6, lon_e6, 2 * zoom_whole, view_w, view_h, &z2, out_wx, out_wy)) return false;
+    *out_z = zoomWholeFloor(z2);
     return true;
 }
 

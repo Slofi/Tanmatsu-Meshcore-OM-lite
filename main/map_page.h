@@ -16,9 +16,11 @@ namespace om {
 namespace ui {
 
 struct MapView {
-    int64_t wx = 0;   // world pixel at the view's top-left
+    int64_t wx = 0;   // SOURCE-level world pixel at the view's top-left (zoomSourceZ(z2))
     int64_t wy = 0;
-    int     z = 16;
+    // S531: z2 = 2 * zoom (whole levels are even, half steps odd). Renamed from `z` on purpose: every caller that
+    // used to read a whole level must now say what it does with a half step, and the compiler finds them all.
+    int     z2 = 32;   // z16
 
     // Chrome
     const char* clock = "--:--";

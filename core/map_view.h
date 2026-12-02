@@ -18,6 +18,45 @@ constexpr int kTilePx = 256;
 constexpr int kMinZoom = 9;
 constexpr int kMaxZoom = 17;
 
+// ----------------------------------------------------------------------------------------------- S531: half steps
+// The pack only has whole levels z9..z17. A HALF step (Ctrl +/-) is drawn from the tiles of the next whole level
+// up, scaled by 1/sqrt(2); there is no 17.5 because no z18 records exist.
+//
+// ONE representation everywhere: `z2 = 2 * zoom`. Whole levels are even (18 = z9, 34 = z17); half steps are odd
+// (19 = z9.5 .. 33 = z16.5, but never 35 = z17.5). A function that takes an `int z` still means a WHOLE level and
+// its name says so; every map function that can see a half step takes `z2` and is named ...Zoom. That is what
+// keeps an old caller from silently reading 14.5 as 14.
+constexpr int kMinZoom2 = 2 * kMinZoom;   // 18 = z9
+constexpr int kMaxZoom2 = 2 * kMaxZoom;   // 34 = z17 (35 = z17.5 does not exist)
+// 1/sqrt(2) as integer thousandths: 7071/10000. The error is 1e-5, under 0.01 px across a 1131 px half-step view.
+constexpr int kHalfScaleNum = 7071;
+constexpr int kHalfScaleDen = 10000;
+
+constexpr bool zoom2Valid(int z2) { return z2 >= kMinZoom2 && z2 <= kMaxZoom2; }
+constexpr bool zoom2Half(int z2) { return (z2 & 1) != 0; }
+// The whole level at or below a zoom: 29 -> 14 (where a half step is saved for older builds).
+constexpr int zoomWholeFloor(int z2) { return z2 / 2; }
+// The level whose tiles are drawn: whole z -> z, half z+0.5 -> z+1.
+constexpr int zoomSourceZ(int z2) { return (z2 + 1) / 2; }
+
+// Ctrl +/-: the next HALF step (z2 +- 1), clamped at z9 and z17 (17.5 never exists).
+constexpr int zoomHalfStep(int z2, int dir) {
+    int n = z2 + (dir > 0 ? 1 : (dir < 0 ? -1 : 0));
+    if (n < kMinZoom2) n = kMinZoom2;
+    if (n > kMaxZoom2) n = kMaxZoom2;
+    return n;
+}
+
+// Plain +/-: the next WHOLE level in that direction. From a half step it moves to the adjacent whole level
+// (14.5 + -> 15, 14.5 - -> 14); from a whole level it moves a full level (14 + -> 16 in z2 terms).
+constexpr int zoomPlainStep(int z2, int dir) {
+    if (dir == 0) return z2;
+    int n = (dir > 0) ? (zoom2Half(z2) ? z2 + 1 : z2 + 2) : (zoom2Half(z2) ? z2 - 1 : z2 - 2);
+    if (n < kMinZoom2) n = kMinZoom2;
+    if (n > kMaxZoom2) n = kMaxZoom2;
+    return n;
+}
+
 struct ViewTiles {
     uint32_t x0 = 0;   // first tile column (absolute)
     uint32_t y0 = 0;   // first tile row (absolute)
@@ -30,16 +69,43 @@ struct ViewTiles {
 
 // Tiles needed to fill w x h from world pixel (wx, wy) at zoom z. The caller clamps wx/wy first
 // (clampWorldPixel below), because a view past the edge of the map is a normal state while panning.
+// WHOLE LEVELS ONLY: kept for the z9..z17 arithmetic the pack itself uses. Map drawing uses viewTilesForZoom.
 ViewTiles viewTilesFor(int z, int64_t wx, int64_t wy, int w, int h);
+
+// S531: the same question for a zoom that may be a half step. wx/wy are at the SOURCE level (zoomSourceZ(z2)).
+// A half step needs ceil(w / (1/sqrt2)) world pixels, so a 800 x 430 screen is 1132 x 609 source pixels and can
+// need 6 x 4 = 24 source tiles when the view starts mid-tile.
+ViewTiles viewTilesForZoom(int z2, int64_t wx, int64_t wy, int w, int h);
 
 // One pan step: move the view by (dx, dy) pixels at zoom z, staying inside the world.
 void panBy(int z, int64_t* wx, int64_t* wy, int dx, int dy, int w, int h);
 
+// S531: (dx, dy) are SCREEN pixels, exactly as the key handler produces them; at a half step the source-world
+// delta is ceil(dx * 10000 / 7071), whose projection back is dx (a pan still moves 8/64/256 screen px).
+void panByZoom(int z2, int64_t* wx, int64_t* wy, int dx, int dy, int w, int h);
+
 // Zoom while keeping the centre of the screen on the same place. Returns the new zoom; wx/wy are rewritten for it.
 int zoomTo(int from_z, int to_z, int64_t* wx, int64_t* wy, int w, int h);
 
+// S531: the same for z2, including a half step. The centre is converted through the source level and the display
+// scale, so a lat/lon at the screen centre stays within a pixel (host-tested).
+int zoomToZoom(int from_z2, int to_z2, int64_t* wx, int64_t* wy, int w, int h);
+
 // Keep a world pixel inside the map at zoom z.
 void clampWorldPixel(int z, int64_t* wx, int64_t* wy, int w, int h);
+// S531: the same for z2; the visible width/height in SOURCE pixels is what the screen covers at this scale.
+void clampWorldPixelZoom(int z2, int64_t* wx, int64_t* wy, int w, int h);
+
+// S531: ONE projection rule for every pixel on the map. A source-world delta -> screen pixels (floor, so a point
+// left of the view maps to a negative screen x); and a SCREEN delta -> source-world pixels (ceil, so panning by
+// 8 screen px moves exactly 8 screen px after the projection). Both are exact for whole levels (factor 1).
+int64_t zoomWorldToScreen(int z2, int64_t delta);
+int64_t zoomScreenToWorld(int z2, int64_t delta);
+// The source-world span a `screen_px` long screen edge covers (ceil; 800 -> 1132 at a half step).
+int64_t zoomWorldSpanForScreen(int z2, int screen_px);
+
+// "z14" / "z14.5", for the zoom chip and the per-frame view log. `out` must hold 8 bytes ("z16.5" is 5 + NUL).
+const char* zoomText(int z2, char* out, size_t cap);
 
 // S525: the canvas WIDTH changes when the HEARD panel opens (800 -> 600) or closes. The view is a top-left, so
 // keeping the visible CENTRE still is one shift of half the width difference: open +100, close -100. The caller
@@ -49,13 +115,22 @@ inline void reanchorViewForWidth(int64_t* wx, int old_w, int new_w) {
     *wx += (int64_t)(old_w - new_w) / 2;
 }
 
+// S531: the panel's 800 <-> 600 width change at a zoom that may be a half step. The screen centre is what stays,
+// so at a half step the source-world shift is 100 * sqrt2 = 142 px, not 100.
+inline void reanchorViewForZoomWidth(int z2, int64_t* wx, int old_w, int new_w) {
+    if (wx == nullptr || old_w <= 0 || new_w <= 0) return;
+    *wx += zoomScreenToWorld(z2, (old_w - new_w) / 2);
+}
+
 // ----------------------------------------------------------------------------------------------- tile cache
-// A fixed number of decoded 256x256 RGB565 tiles (128 KiB each: 2.5 MB of PSRAM at 20 slots), least-recently-used
+// A fixed number of decoded 256x256 RGB565 tiles (128 KiB each: 3.5 MiB of PSRAM at 28 slots), least-recently-used
 // evicted. The pixels live with the caller; this only decides WHICH slot holds what.
-// A view is up to 5 x 3 = 15 tiles (800x386 starting mid-tile), so a cache smaller than that thrashes: every
-// redraw evicts tiles it is about to ask for again and the screen is decoded from scratch on every key press.
-// 20 slots, which buys headroom for the column a pan is about to reveal.
-constexpr int kCacheSlots = 20;
+// A whole-level view is up to 5 x 3 = 15 tiles (800x386 starting mid-tile). S531: a HALF-step view is 1132 x 609
+// source pixels for 800 x 430 screen, which is up to 6 x 4 = 24 tiles (starting mid-tile on both axes). 20 slots
+// would therefore thrash on every half-step redraw, so this is 28: the 24 visible tiles plus one 4-tile column
+// reveal during a pan. Cost: 28 x 256 x 256 x 2 B = 3.5 MiB of PSRAM (each slot 128 KiB), +1.0 MiB over the old
+// 20 slots / 2.5 MiB. Buffers are still allocated lazily by map_link, so an old path pays only for what it uses.
+constexpr int kCacheSlots = 28;
 
 // A slot is one of three things (S506). Decoding moved off the drawing task, so a slot can be *being written*:
 //   Empty   — free; whatever its pixels hold is stale and must not be drawn.

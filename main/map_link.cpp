@@ -692,6 +692,24 @@ bool drawTileScaled(uint8_t z, uint32_t x, uint32_t y, int sx, int sy, int sw, i
     return true;
 }
 
+bool drawTileScaledAt(uint8_t z, uint32_t x, uint32_t y, int sx, int sy, int sw, int sh, int dx, int dy, int dw,
+                      int dh, TileBlitScaled blit, void* ctx) {
+    if (!g_ready || g_lock == nullptr || blit == nullptr) return false;
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return false;
+    if (sx < 0 || sy < 0 || sx + sw > kTileSide || sy + sh > kTileSide) return false;
+    if (xSemaphoreTake(g_lock, pdMS_TO_TICKS(50)) != pdTRUE) return false;
+    // find(), NOT peek(): this tile is being DRAWN, so the LRU must see the read (a half-step view keeps the
+    // same z+1 tiles for a pan, and the ones just drawn must not become the next eviction victims).
+    const int slot = g_cache.find(z, x, y);
+    if (slot < 0 || g_pixels[slot] == nullptr) {
+        xSemaphoreGive(g_lock);
+        return false;
+    }
+    blit(g_pixels[slot], kTileSide, kTileSide, sx, sy, sw, sh, dx, dy, dw, dh, ctx);
+    xSemaphoreGive(g_lock);
+    return true;
+}
+
 int showView(uint8_t z, const om::map::ViewTiles& vt) {
     if (!g_ready || g_lock == nullptr) return 0;
     xSemaphoreTake(g_lock, portMAX_DELAY);

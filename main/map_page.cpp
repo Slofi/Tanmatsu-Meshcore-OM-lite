@@ -89,6 +89,56 @@ void blitTileScaled(const uint16_t* px, int tw, int th, int sx, int sy, int sw, 
     }
 }
 
+// S531: a half-step tile is a whole z+1 tile drawn at 1/sqrt(2). Each destination pixel reads ONE source pixel
+// (nearest neighbour), and the write is clipped to the map area AND to drawW (the HEARD panel), so a scaled tile
+// can never leak into the panel.
+struct HalfBlitCtx {
+    Screen* s = nullptr;
+    int     drawW = 0;
+};
+
+void blitHalfTile(const uint16_t* px, int tw, int th, int sx, int sy, int sw, int sh, int dx, int dy, int dw, int dh,
+                  void* ctx) {
+    HalfBlitCtx* c = static_cast<HalfBlitCtx*>(ctx);
+    if (c == nullptr || c->s == nullptr || px == nullptr || tw <= 0 || th <= 0 || sw <= 0 || sh <= 0 || dw <= 0 ||
+        dh <= 0)
+        return;
+    if (sx < 0 || sy < 0 || sx + sw > tw || sy + sh > th) return;
+    if (dw > om::map::kTilePx || dh > om::map::kTilePx) return;
+
+    Screen&       s  = *c->s;
+    uint16_t*     fb = static_cast<uint16_t*>(s.fb());
+    if (fb == nullptr) return;
+    const int map_x1 = kMapAreaX + (c->drawW > 0 ? c->drawW : kMapAreaW);
+    const int y0     = dy < kMapAreaY ? kMapAreaY : dy;
+    const int y1     = dy + dh > kMapAreaY + kMapAreaH ? kMapAreaY + kMapAreaH : dy + dh;
+    const int x0     = dx < kMapAreaX ? kMapAreaX : dx;
+    const int x1     = dx + dw > map_x1 ? map_x1 : dx + dw;
+    if (x1 <= x0 || y1 <= y0) return;
+
+    const int stride = s.width();
+    // S531 (Claude's review): the source column of each destination column, once per tile (dw <= 256, checked
+    // above), so the inner loop is a table read and a store; the old form divided for every pixel. Same rule,
+    // same pixels: sxx = sx + ((x - dx) * sw) / dw.
+    int16_t src_x[om::map::kTilePx];
+    for (int x = x0; x < x1; ++x) {
+        const int sxx  = sx + ((x - dx) * sw) / dw;
+        src_x[x - x0]  = (int16_t)((sxx >= 0 && sxx < tw) ? sxx : -1);
+    }
+    for (int y = y0; y < y1; ++y) {
+        const int row = y - dy;
+        const int syy = sy + (row * sh) / dh;
+        if (syy < 0 || syy >= th) continue;
+        const uint16_t* src = px + (size_t)syy * (size_t)tw;
+        uint16_t*       dst = fb + (size_t)y * (size_t)stride;
+        for (int x = x0; x < x1; ++x) {
+            const int sxx = src_x[x - x0];
+            if (sxx < 0) continue;
+            dst[x] = src[sxx];
+        }
+    }
+}
+
 bool drawPlaceholders(Screen& s, uint8_t z, uint32_t tx, uint32_t ty, int dx, int dy, om::map::ZoomDir dir) {
     om::map::Placeholder ph[om::map::kPlaceholderMax];
     const int n = (dir == om::map::ZoomDir::Out)
@@ -143,7 +193,7 @@ void drawMapNodes(Screen& s, const MapView& v, int drawW, bool names) {
         const mc::Contact& c = v.store->c[i];
         if (!om::map::positionDrawable(c.has_position, c.lat_e6, c.lon_e6)) continue;
         int x = 0, y = 0;
-        if (!om::map::projectForView(v.z, v.wx, v.wy, drawW, kMapAreaH, c.lat_e6, c.lon_e6, &x, &y)) continue;
+        if (!om::map::projectForView(v.z2, v.wx, v.wy, drawW, kMapAreaH, c.lat_e6, c.lon_e6, &x, &y)) continue;
 
         ++markers;
         const int px = kMapAreaX + x;
@@ -155,8 +205,8 @@ void drawMapNodes(Screen& s, const MapView& v, int drawW, bool names) {
             s.ring(px, py, kHighlightRingR, kHighlightRingW, kAcc);
     }
 
-    if (names && v.z >= om::map::kLabelMinZoom) {
-        const int nc = om::map::collectLabelCandidates(*v.store, v.z, v.wx, v.wy, drawW, kMapAreaH, g_label_cand,
+    if (names && v.z2 >= 2 * om::map::kLabelMinZoom) {
+        const int nc = om::map::collectLabelCandidates(*v.store, v.z2, v.wx, v.wy, drawW, kMapAreaH, g_label_cand,
                                                        kLabelCap);
         labels = om::map::placeLabels(*v.store, g_label_cand, nc, drawW, kMapAreaH, &measureLabel,
                                       const_cast<Font*>(lf), g_labels, kLabelCap);
@@ -189,12 +239,13 @@ void drawMapNodes(Screen& s, const MapView& v, int drawW, bool names) {
 // map edge, not dropped when one end is off-screen.
 bool projectRaw(const MapView& v, int32_t lat_e6, int32_t lon_e6, int* x, int* y) {
     if (x == nullptr || y == nullptr) return false;
-    if (v.z < om::map::kMinZoom || v.z > om::map::kMaxZoom) return false;
+    if (!om::map::zoom2Valid(v.z2)) return false;
     if (!om::map::positionDrawable(true, lat_e6, lon_e6)) return false;
-    const int64_t px = om::map::worldPxXForLon((double)lon_e6 / 1000000.0, v.z);
-    const int64_t py = om::map::worldPxYForLat((double)lat_e6 / 1000000.0, v.z);
-    const int64_t sx = px - v.wx;
-    const int64_t sy = py - v.wy;
+    const int     src = om::map::zoomSourceZ(v.z2);
+    const int64_t px  = om::map::worldPxXForLon((double)lon_e6 / 1000000.0, src);
+    const int64_t py  = om::map::worldPxYForLat((double)lat_e6 / 1000000.0, src);
+    const int64_t sx  = om::map::zoomWorldToScreen(v.z2, px - v.wx);
+    const int64_t sy  = om::map::zoomWorldToScreen(v.z2, py - v.wy);
     if (sx < INT_MIN || sx > INT_MAX || sy < INT_MIN || sy > INT_MAX) return false;
     *x = (int)sx;
     *y = (int)sy;
@@ -811,25 +862,46 @@ void drawMap(Screen& s, const MapView& v) {
         drawText(s, Face::Body, kTmPad + 4, kMapAreaY + 28, v.problem, kDim);
     } else {
         const int64_t            t0 = esp_timer_get_time();
-        const om::map::ViewTiles vt = om::map::viewTilesFor(v.z, v.wx, v.wy, drawW, kMapAreaH);
+        const om::map::ViewTiles vt = om::map::viewTilesForZoom(v.z2, v.wx, v.wy, drawW, kMapAreaH);
         vt_cols  = vt.cols;
         vt_rows  = vt.rows;
         vt_count = vt.count;
-        const om::map::ZoomDir dir = (g_prev_z < 0 || v.z == g_prev_z)
+        const om::map::ZoomDir dir = (g_prev_z < 0 || v.z2 == g_prev_z)
                                          ? om::map::ZoomDir::Same
-                                         : (v.z > g_prev_z ? om::map::ZoomDir::In : om::map::ZoomDir::Out);
-        g_prev_z = v.z;
+                                         : (v.z2 > g_prev_z ? om::map::ZoomDir::In : om::map::ZoomDir::Out);
+        g_prev_z = v.z2;
 
-        queued = om::maplink::showView((uint8_t)v.z, vt);
+        // The SOURCE level's tiles: a whole step draws them 1:1, a half step scales them by 1/sqrt(2). The blit
+        // bounds come from the SAME projection as every marker and line (zoomWorldToScreen), and a tile's width is
+        // the difference between its two edges, so there is never a one-pixel seam.
+        const int      src_z = om::map::zoomSourceZ(v.z2);
+        const uint8_t  tile_z = (uint8_t)src_z;
+        const bool     half   = om::map::zoom2Half(v.z2);
+        HalfBlitCtx    half_ctx{&s, drawW};
+        queued = om::maplink::showView(tile_z, vt);
         for (int row = 0; row < vt.rows; row++) {
             for (int col = 0; col < vt.cols; col++) {
                 const uint32_t tx = vt.x0 + (uint32_t)col;
                 const uint32_t ty = vt.y0 + (uint32_t)row;
-                const int      dx = kMapAreaX + col * om::map::kTilePx - vt.shift_x;
-                const int      dy = kMapAreaY + row * om::map::kTilePx - vt.shift_y;
-                if (om::maplink::drawTile((uint8_t)v.z, tx, ty, dx, dy, &blitCallback, &s)) {
+                const int64_t  twx = (int64_t)tx * om::map::kTilePx;
+                const int64_t  twy = (int64_t)ty * om::map::kTilePx;
+                const int      dx = kMapAreaX + (int)om::map::zoomWorldToScreen(v.z2, twx - v.wx);
+                const int      dy = kMapAreaY + (int)om::map::zoomWorldToScreen(v.z2, twy - v.wy);
+                const int      dw = (int)(om::map::zoomWorldToScreen(v.z2, twx + om::map::kTilePx - v.wx) -
+                                          om::map::zoomWorldToScreen(v.z2, twx - v.wx));
+                const int      dh = (int)(om::map::zoomWorldToScreen(v.z2, twy + om::map::kTilePx - v.wy) -
+                                          om::map::zoomWorldToScreen(v.z2, twy - v.wy));
+                if (half) {
+                    // A half step skips the placeholder rule (the ticket allows it): an undecoded z+1 tile
+                    // leaves the void colour, and the worker brings it. Placeholders would need a second scale
+                    // rule on top of the parent/child geometry, which is exactly what this round does not add.
+                    if (om::maplink::drawTileScaledAt(tile_z, tx, ty, 0, 0, om::map::kTilePx, om::map::kTilePx, dx,
+                                                      dy, dw, dh, &blitHalfTile, &half_ctx)) {
+                        ++drawn;
+                    }
+                } else if (om::maplink::drawTile(tile_z, tx, ty, dx, dy, &blitCallback, &s)) {
                     ++drawn;
-                } else if (drawPlaceholders(s, (uint8_t)v.z, tx, ty, dx, dy, dir)) {
+                } else if (drawPlaceholders(s, tile_z, tx, ty, dx, dy, dir)) {
                     ++placeheld;
                 }
             }
@@ -889,7 +961,7 @@ void drawMap(Screen& s, const MapView& v) {
             // ring with a small centre dot, so it is never mistaken for a node's own disc.
             if (v.my_set) {
                 int mx = 0, my = 0;
-                if (om::map::projectForView(v.z, v.wx, v.wy, drawW, kMapAreaH, v.my_lat_e6, v.my_lon_e6, &mx,
+                if (om::map::projectForView(v.z2, v.wx, v.wy, drawW, kMapAreaH, v.my_lat_e6, v.my_lon_e6, &mx,
                                             &my)) {
                     s.disc(kMapAreaX + mx, kMapAreaY + my, 3, (uint16_t)kBg);
                     s.ring(kMapAreaX + mx, kMapAreaY + my, 7, 2, (uint16_t)kAcc);
@@ -939,7 +1011,7 @@ void drawMap(Screen& s, const MapView& v) {
 
     {
         char ztext[8];
-        snprintf(ztext, sizeof(ztext), "z%d", v.z);
+        om::map::zoomText(v.z2, ztext, sizeof(ztext));
         const Font* zf  = fontFor(Face::Hint);
         const int   ztw = (zf != nullptr && zf->ready()) ? zf->textWidth(ztext) : 18;
         const int   zpw = ztw + 16;
@@ -958,10 +1030,12 @@ void drawMap(Screen& s, const MapView& v) {
     ms_step(g_map_split.rest_us);   // zoom chip, credits, overlay sheets
 
     if (composed_us > 0) {
+        char ztext[8];
+        om::map::zoomText(v.z2, ztext, sizeof(ztext));
         ESP_LOGI("tm/map",
-                 "view z%d %dx%d tiles: %d drawn, %d of %d visible, %d queued, traces %d, panel %d, composed in "
+                 "view %s %dx%d tiles: %d drawn, %d of %d visible, %d queued, traces %d, panel %d, composed in "
                  "%ld ms",
-                 v.z, vt_cols, vt_rows, drawn, drawn + placeheld, vt_count, queued, traces_drawn,
+                 ztext, vt_cols, vt_rows, drawn, drawn + placeheld, vt_count, queued, traces_drawn,
                  panel_count, composed_us / 1000);
     }
     ms_step(g_map_split.log_us);    // the per-frame "view z…" line itself

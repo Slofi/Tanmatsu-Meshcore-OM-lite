@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "map_view.h"
 
+#include <math.h>
+#include <stdio.h>
+
 namespace om {
 namespace map {
 
@@ -19,27 +22,68 @@ int floorMod(int64_t a, int64_t b) {
     if (r != 0 && ((r < 0) != (b < 0))) r += b;
     return (int)r;
 }
+// Mathematical ceil division (the screen -> source conversion needs it in both signs).
+int64_t ceilDiv(int64_t a, int64_t b) {
+    return -floorDiv(-a, b);
+}
+
+double scaleForZoom(int z2) {
+    return zoom2Half(z2) ? (double)kHalfScaleNum / (double)kHalfScaleDen : 1.0;
+}
 
 }  // namespace
 
-ViewTiles viewTilesFor(int z, int64_t wx, int64_t wy, int w, int h) {
+int64_t zoomWorldToScreen(int z2, int64_t delta) {
+    if (z2 < kMinZoom2) z2 = kMinZoom2;
+    if (z2 > kMaxZoom2) z2 = kMaxZoom2;
+    if (zoom2Half(z2)) return floorDiv(delta * (int64_t)kHalfScaleNum, (int64_t)kHalfScaleDen);
+    return delta;
+}
+
+int64_t zoomScreenToWorld(int z2, int64_t delta) {
+    if (z2 < kMinZoom2) z2 = kMinZoom2;
+    if (z2 > kMaxZoom2) z2 = kMaxZoom2;
+    if (zoom2Half(z2)) return ceilDiv(delta * (int64_t)kHalfScaleDen, (int64_t)kHalfScaleNum);
+    return delta;
+}
+
+int64_t zoomWorldSpanForScreen(int z2, int screen_px) {
+    if (screen_px <= 0) return 0;
+    return zoomScreenToWorld(z2, (int64_t)screen_px);
+}
+
+const char* zoomText(int z2, char* out, size_t cap) {
+    if (out == nullptr || cap == 0) return "";
+    if (z2 < kMinZoom2) z2 = kMinZoom2;
+    if (z2 > kMaxZoom2) z2 = kMaxZoom2;
+    if (zoom2Half(z2)) snprintf(out, cap, "z%d.5", zoomWholeFloor(z2));
+    else snprintf(out, cap, "z%d", zoomWholeFloor(z2));
+    return out;
+}
+
+ViewTiles viewTilesForZoom(int z2, int64_t wx, int64_t wy, int w, int h) {
     ViewTiles v;
-    if (z < 0) z = 0;
+    if (z2 < kMinZoom2) z2 = kMinZoom2;
+    if (z2 > kMaxZoom2) z2 = kMaxZoom2;
+    if (w < 0) w = 0;
+    if (h < 0) h = 0;
+
+    // The SOURCE level's tiles. A half step covers more source pixels than screen pixels.
+    const int     z      = zoomSourceZ(z2);
+    const int64_t span_w = zoomWorldSpanForScreen(z2, w);
+    const int64_t span_h = zoomWorldSpanForScreen(z2, h);
     const int64_t maxTile = ((int64_t)1 << z) - 1;
 
-    const int64_t tx0   = floorDiv(wx, kTilePx);
-    const int64_t ty0   = floorDiv(wy, kTilePx);
-    const int     sx    = floorMod(wx, kTilePx);
-    const int     sy    = floorMod(wy, kTilePx);
+    const int64_t tx0 = floorDiv(wx, kTilePx);
+    const int64_t ty0 = floorDiv(wy, kTilePx);
+    const int     sx  = floorMod(wx, kTilePx);
+    const int     sy  = floorMod(wy, kTilePx);
 
-    // From the shift, the screen needs (shift + w) pixels of tiles, rounded up. A view that starts exactly on a
-    // tile boundary needs w/256 tiles, not w/256 + 1.
-    v.cols = (sx + w + kTilePx - 1) / kTilePx;
-    v.rows = (sy + h + kTilePx - 1) / kTilePx;
+    v.cols = (int)((sx + span_w + kTilePx - 1) / kTilePx);
+    v.rows = (int)((sy + span_h + kTilePx - 1) / kTilePx);
     v.shift_x = sx;
     v.shift_y = sy;
 
-    // Negative tile numbers cannot exist; the caller clamps the world pixel, this is the belt and braces.
     if (tx0 < 0) {
         v.x0 = 0;
     } else if (tx0 > maxTile) {
@@ -55,7 +99,6 @@ ViewTiles viewTilesFor(int z, int64_t wx, int64_t wy, int w, int h) {
         v.y0 = (uint32_t)ty0;
     }
 
-    // Do not ask for tiles past the last column/row of the map: the view is clipped, not padded with garbage.
     if ((int64_t)v.x0 + v.cols - 1 > maxTile) v.cols = (int)(maxTile - (int64_t)v.x0 + 1);
     if ((int64_t)v.y0 + v.rows - 1 > maxTile) v.rows = (int)(maxTile - (int64_t)v.y0 + 1);
     if (v.cols < 1) v.cols = 1;
@@ -64,10 +107,18 @@ ViewTiles viewTilesFor(int z, int64_t wx, int64_t wy, int w, int h) {
     return v;
 }
 
-void clampWorldPixel(int z, int64_t* wx, int64_t* wy, int w, int h) {
-    const int64_t size = worldSize(z);
-    int64_t       maxx = size - w;
-    int64_t       maxy = size - h;
+ViewTiles viewTilesFor(int z, int64_t wx, int64_t wy, int w, int h) {
+    return viewTilesForZoom(2 * z, wx, wy, w, h);
+}
+
+void clampWorldPixelZoom(int z2, int64_t* wx, int64_t* wy, int w, int h) {
+    if (wx == nullptr || wy == nullptr) return;
+    if (z2 < kMinZoom2) z2 = kMinZoom2;
+    if (z2 > kMaxZoom2) z2 = kMaxZoom2;
+    const int64_t size = worldSize(zoomSourceZ(z2));
+    // The view covers this many SOURCE pixels. For a whole level it is exactly w/h, so the old behaviour holds.
+    int64_t maxx = size - zoomWorldSpanForScreen(z2, w);
+    int64_t maxy = size - zoomWorldSpanForScreen(z2, h);
     if (maxx < 0) maxx = 0;   // a view wider than the map: pin to the top left rather than oscillate
     if (maxy < 0) maxy = 0;
     if (*wx < 0) *wx = 0;
@@ -76,33 +127,48 @@ void clampWorldPixel(int z, int64_t* wx, int64_t* wy, int w, int h) {
     if (*wy > maxy) *wy = maxy;
 }
 
+void clampWorldPixel(int z, int64_t* wx, int64_t* wy, int w, int h) {
+    clampWorldPixelZoom(2 * z, wx, wy, w, h);
+}
+
+void panByZoom(int z2, int64_t* wx, int64_t* wy, int dx, int dy, int w, int h) {
+    if (wx == nullptr || wy == nullptr) return;
+    *wx += zoomScreenToWorld(z2, dx);
+    *wy += zoomScreenToWorld(z2, dy);
+    clampWorldPixelZoom(z2, wx, wy, w, h);
+}
+
 void panBy(int z, int64_t* wx, int64_t* wy, int dx, int dy, int w, int h) {
-    *wx += dx;
-    *wy += dy;
-    clampWorldPixel(z, wx, wy, w, h);
+    panByZoom(2 * z, wx, wy, dx, dy, w, h);
+}
+
+int zoomToZoom(int from_z2, int to_z2, int64_t* wx, int64_t* wy, int w, int h) {
+    if (wx == nullptr || wy == nullptr) return from_z2;
+    if (from_z2 < kMinZoom2) from_z2 = kMinZoom2;
+    if (from_z2 > kMaxZoom2) from_z2 = kMaxZoom2;
+    if (to_z2 < kMinZoom2) to_z2 = kMinZoom2;
+    if (to_z2 > kMaxZoom2) to_z2 = kMaxZoom2;
+    if (to_z2 == from_z2) return from_z2;
+
+    // Keep the CENTRE of the screen on the same place. Convert the centre to the source level of the OLD view,
+    // then scale it by the level difference (world pixels double per whole level), then go back through the NEW
+    // display scale. Whole -> whole is exactly the old integer shift.
+    const double kf = scaleForZoom(from_z2);
+    const double kt = scaleForZoom(to_z2);
+    const int    sf = zoomSourceZ(from_z2);
+    const int    st = zoomSourceZ(to_z2);
+    double       cx = (double)*wx + ((double)w / 2.0) / kf;
+    double       cy = (double)*wy + ((double)h / 2.0) / kf;
+    cx = ldexp(cx, st - sf);
+    cy = ldexp(cy, st - sf);
+    *wx = (int64_t)llround(cx - ((double)w / 2.0) / kt);
+    *wy = (int64_t)llround(cy - ((double)h / 2.0) / kt);
+    clampWorldPixelZoom(to_z2, wx, wy, w, h);
+    return to_z2;
 }
 
 int zoomTo(int from_z, int to_z, int64_t* wx, int64_t* wy, int w, int h) {
-    if (to_z < kMinZoom) to_z = kMinZoom;
-    if (to_z > kMaxZoom) to_z = kMaxZoom;
-    if (to_z == from_z) return from_z;
-    // Keep the CENTRE of the screen on the same place: centre_world(from) / 2^from == centre_world(to) / 2^to.
-    const int64_t cx = *wx + w / 2;
-    const int64_t cy = *wy + h / 2;
-    const int     dz = to_z - from_z;
-    int64_t       ncx = cx;
-    int64_t       ncy = cy;
-    if (dz > 0) {
-        ncx = cx << dz;
-        ncy = cy << dz;
-    } else {
-        ncx = cx >> (-dz);
-        ncy = cy >> (-dz);
-    }
-    *wx = ncx - w / 2;
-    *wy = ncy - h / 2;
-    clampWorldPixel(to_z, wx, wy, w, h);
-    return to_z;
+    return zoomToZoom(2 * from_z, 2 * to_z, wx, wy, w, h) / 2;
 }
 
 // ----------------------------------------------------------------------------------------------- placeholders

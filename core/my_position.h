@@ -81,5 +81,18 @@ inline bool myPositionCentre(int z, int64_t wx, int64_t wy, int w, int h, MyPosi
     return myPositionFromStored(true, (int32_t)llround(lat * 1000000.0), (int32_t)llround(lon * 1000000.0), out);
 }
 
+// S531: the same at a zoom that may be a half step. (wx, wy) are at zoomSourceZ(z2); the screen centre is
+// converted through the ONE map projection (zoomScreenToWorld), so pick mode's saved point is the crosshair.
+inline bool myPositionCentreZoom(int z2, int64_t wx, int64_t wy, int w, int h, MyPosition* out) {
+    if (out == nullptr || w <= 0 || h <= 0) return false;
+    if (!zoom2Valid(z2)) return false;
+    const int     src = zoomSourceZ(z2);
+    const int64_t cx  = wx + zoomScreenToWorld(z2, w / 2);
+    const int64_t cy  = wy + zoomScreenToWorld(z2, h / 2);
+    const double  lat = latForWorldPx(cy, src);
+    const double  lon = lonForWorldPx(cx, src);
+    return myPositionFromStored(true, (int32_t)llround(lat * 1000000.0), (int32_t)llround(lon * 1000000.0), out);
+}
+
 }  // namespace map
 }  // namespace om

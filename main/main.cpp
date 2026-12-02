@@ -2130,8 +2130,9 @@ extern "C" void app_main(void) {
     // Step 6: the Map page's view. wx/wy are the world pixel at the top-left of the map area; -1 means
     // "not placed yet", which the first draw places from the MAP settings at the chosen Start zoom
     // (S514/EST-447; S529 N1: the choices are My position — the new default — Last position or Ljubljana).
-    int64_t map_wx = -1, map_wy = -1;
-    int     map_z  = om::map::startZoomFromStored((uint32_t)om::maplink::mapStartZoom(), true);
+    int64_t map_wx = -1, map_wy = -1;   // SOURCE-level at zoomSourceZ(map_z2)
+    // S531: zoom in HALF STEPS (z2 = 2 * zoom). The stored Start zoom is a whole level, so this starts even.
+    int     map_z2  = 2 * om::map::startZoomFromStored((uint32_t)om::maplink::mapStartZoom(), true);
     // S529 N2: FOLLOW ('c'). RAM only — never an NVS byte — and the transitions are core/map_focus.h
     // (mapFollowCentre/Pan/Zoom/Position, host-tested). `seen_*` is the My position the follow logic last saw,
     // so a change from ANY source (the manual pick today, GPS later) is one comparison, not a callback.
@@ -3350,19 +3351,19 @@ extern "C" void app_main(void) {
     auto centreMapOnStoreNode = [&](int store_index) -> bool {
         if (store_index < 0) return false;
         uint8_t pub[32] = {0};
-        int     nz      = 15;
+        int     nz2     = 30;   // z15, a WHOLE level (the node menu's Map item)
         int64_t nwx     = 0, nwy = 0;
         {
             om::mc::StoreLock     l;
             om::mc::ContactStore& cs = om::mc::contacts();
             if ((size_t)store_index >= cs.count) return false;
             memcpy(pub, cs.c[store_index].pub, sizeof(pub));
-            if (!om::map::centreOnNode(cs.c[store_index].lat_e6, cs.c[store_index].lon_e6, 15,
-                                       om::ui::mapDrawW(map_panel_open), om::ui::kMapAreaH, &nz, &nwx,
-                                       &nwy))
+            if (!om::map::centreOnZoomNode(cs.c[store_index].lat_e6, cs.c[store_index].lon_e6, 30,
+                                           om::ui::mapDrawW(map_panel_open), om::ui::kMapAreaH, &nz2, &nwx,
+                                           &nwy))
                 return false;
         }
-        map_z            = nz;
+        map_z2            = nz2;
         map_wx           = nwx;
         map_wy           = nwy;
         memcpy(map_highlight_pub, pub, sizeof(map_highlight_pub));
@@ -3758,19 +3759,20 @@ extern "C" void app_main(void) {
     };
 
     // ---- S529 N1/N2: WHERE the map is, in one place ------------------------------------------------------
-    // mapPlaceAt: centre the view ON a coordinate at zoom z, clamped exactly like a pan. The pixels are
-    // map_pack's own slippy maths (worldPxXForLon/YForLat), never a second copy of the formula.
-    auto mapPlaceAt = [&](double lat, double lon, int z, int w, int h, int64_t* wx, int64_t* wy) {
-        *wx = om::map::worldPxXForLon(lon, z) - w / 2;
-        *wy = om::map::worldPxYForLat(lat, z) - h / 2;
-        om::map::clampWorldPixel(z, wx, wy, w, h);
+    // mapPlaceAt: centre the view ON a coordinate at zoom z2, clamped exactly like a pan. The pixels are
+    // map_pack's own slippy maths (worldPxXForLon/YForLat) at the SOURCE level, then the ONE projection scale.
+    auto mapPlaceAt = [&](double lat, double lon, int z2, int w, int h, int64_t* wx, int64_t* wy) {
+        const int src = om::map::zoomSourceZ(z2);
+        *wx = om::map::worldPxXForLon(lon, src) - om::map::zoomScreenToWorld(z2, w / 2);
+        *wy = om::map::worldPxYForLat(lat, src) - om::map::zoomScreenToWorld(z2, h / 2);
+        om::map::clampWorldPixelZoom(z2, wx, wy, w, h);
     };
     // Presernov trg, Ljubljana — Filip's S513 ask (the map used to open on the tile near Litija).
     static constexpr double kMapLjLat = 46.0514, kMapLjLon = 14.5060;
-    // Centre on My position at zoom z (false when there is none: the caller says so, it never guesses).
-    auto mapCentreMy = [&](const om::map::MyPosition& my, int z, int w) -> bool {
+    // Centre on My position at z2 (false when there is none: the caller says so, it never guesses).
+    auto mapCentreMy = [&](const om::map::MyPosition& my, int z2, int w) -> bool {
         if (!my.set) return false;
-        mapPlaceAt((double)my.lat_e6 / 1000000.0, (double)my.lon_e6 / 1000000.0, z, w, om::ui::kMapAreaH,
+        mapPlaceAt((double)my.lat_e6 / 1000000.0, (double)my.lon_e6 / 1000000.0, z2, w, om::ui::kMapAreaH,
                    &map_wx, &map_wy);
         map_highlight    = false;
         map_view_changed = true;
@@ -3779,26 +3781,30 @@ extern "C" void app_main(void) {
     // THE START VIEW (S529 N1): the decision is core/map_settings.h::startCentreFor, host-tested; this only
     // performs it. My position (the new default) / Last position / Ljubljana, and My position-not-set falls
     // back to Ljubljana. Used by the first draw and by the 'p' pick's implied view, so they cannot disagree.
-    auto mapStartView = [&](int z, int w, int64_t* wx, int64_t* wy) {
+    auto mapStartView = [&](int z2, int w, int64_t* wx, int64_t* wy) {
         om::map::SavedView   saved;
         om::map::MyPosition  my;
         int64_t              sx = 0, sy = 0;
+        // The saved record is always a WHOLE level (a half step is stored as the level below it), so the saved
+        // conversion runs at that whole level and is then zoomed to z2 if z2 is a half step.
+        const int  saved_whole = om::map::zoomWholeFloor(z2);
         const bool saved_ok = om::maplink::loadLastView(&saved) &&
-                              om::map::startViewFromSaved(saved, z, w, om::ui::kMapAreaH, &sx, &sy);
+                              om::map::startViewFromSaved(saved, saved_whole, w, om::ui::kMapAreaH, &sx, &sy);
         om::maplink::loadMyPosition(&my);
         const om::map::StartCentre sc = om::map::startCentreFor(om::maplink::mapStartPosition(), my.set, saved_ok);
         if (sc == om::map::StartCentre::SavedView) {
+            if (om::map::zoom2Half(z2)) om::map::zoomToZoom(2 * saved_whole, z2, &sx, &sy, w, om::ui::kMapAreaH);
             *wx = sx;
             *wy = sy;
-            om::map::clampWorldPixel(z, wx, wy, w, om::ui::kMapAreaH);
+            om::map::clampWorldPixelZoom(z2, wx, wy, w, om::ui::kMapAreaH);
             return;
         }
         if (sc == om::map::StartCentre::MyPosition) {
-            mapPlaceAt((double)my.lat_e6 / 1000000.0, (double)my.lon_e6 / 1000000.0, z, w, om::ui::kMapAreaH, wx,
+            mapPlaceAt((double)my.lat_e6 / 1000000.0, (double)my.lon_e6 / 1000000.0, z2, w, om::ui::kMapAreaH, wx,
                        wy);
             return;
         }
-        mapPlaceAt(kMapLjLat, kMapLjLon, z, w, om::ui::kMapAreaH, wx, wy);
+        mapPlaceAt(kMapLjLat, kMapLjLon, z2, w, om::ui::kMapAreaH, wx, wy);
     };
     // S529 N2: FOLLOW's once-a-pass sync. A My-position change from ANY source (the manual pick today, GPS
     // later) re-centres the view at the CURRENT zoom while FOLLOW is on; a cleared position turns it off and
@@ -3821,8 +3827,10 @@ extern "C" void app_main(void) {
             ESP_LOGI(TAG, "map: follow off, My position cleared");
             repaint = true;
         }
-        if (st.centre && mapCentreMy(my, map_z, om::ui::mapDrawW(map_panel_open))) {
-            ESP_LOGI(TAG, "map: follow re-centred at z%d", map_z);   // no coordinates: local only
+        if (st.centre && mapCentreMy(my, map_z2, om::ui::mapDrawW(map_panel_open))) {
+            char ztext[8];
+            om::map::zoomText(map_z2, ztext, sizeof(ztext));
+            ESP_LOGI(TAG, "map: follow re-centred at %s", ztext);   // no coordinates: local only
             repaint = true;
         }
         return repaint;
@@ -3836,7 +3844,7 @@ extern "C" void app_main(void) {
         mv.clock       = clockText();
         mv.battery_pct = view.battery_pct;
         mv.charging    = view.charging;
-        mv.z           = map_z;
+        mv.z2          = map_z2;
         const int map_w = om::ui::mapDrawW(map_panel_open);
         if (!om::maplink::ready() || !g_sd_mounted) {
             mv.problem = "No card: the map packs live on the SD card.";
@@ -3847,7 +3855,7 @@ extern "C" void app_main(void) {
                 // Start zoom) and Ljubljana. With My position not set the default falls back to Ljubljana, so a
                 // device that never set a position opens exactly where it did before. The rule is
                 // core/map_settings.h::startCentreFor (host-tested); this only performs it and clamps.
-                mapStartView(map_z, map_w, &map_wx, &map_wy);
+                mapStartView(map_z2, map_w, &map_wx, &map_wy);
             }
             mv.wx = map_wx;
             mv.wy = map_wy;
@@ -3936,12 +3944,20 @@ extern "C" void app_main(void) {
         if (om::map::startPositionFromStored(om::maplink::mapStartPosition(), true) != om::map::kStartLast) return;
         const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
         if (!om::map::lastPositionWriteDue(leaving, map_view_changed, now_ms, map_last_write_ms)) return;
+        // S531: a HALF step is saved as the WHOLE level below it (14.5 -> 14), with the top-left converted to that
+        // level's world pixels through the same centre-preserving zoom. An older build therefore never reads a
+        // zoom byte it cannot handle; it sees the same place at z14 (slightly further out).
+        const int     saved_z2 = 2 * om::map::zoomWholeFloor(map_z2);
+        const int     save_w   = om::ui::mapDrawW(map_panel_open);
+        int64_t       saved_wx = map_wx, saved_wy = map_wy;
+        if (om::map::zoom2Half(map_z2)) om::map::zoomToZoom(map_z2, saved_z2, &saved_wx, &saved_wy, save_w,
+                                                             om::ui::kMapAreaH);
         om::map::SavedView saved;
         saved.valid = true;
-        saved.wx    = (int32_t)map_wx;
-        saved.wy    = (int32_t)map_wy;
-        saved.z     = (uint8_t)map_z;
-        saved.w     = (uint16_t)om::ui::mapDrawW(map_panel_open);   // S525: the width this top-left belongs to
+        saved.wx    = (int32_t)saved_wx;
+        saved.wy    = (int32_t)saved_wy;
+        saved.z     = (uint8_t)om::map::zoomWholeFloor(saved_z2);
+        saved.w     = (uint16_t)save_w;   // S525: the width this top-left belongs to
         if (om::maplink::saveLastView(saved)) {
             map_last_write_ms = now_ms;
             map_view_changed  = false;
@@ -3955,15 +3971,15 @@ extern "C" void app_main(void) {
     auto mapCentreLatLon = [&](int32_t* out_lat, int32_t* out_lon) -> bool {
         if (out_lat == nullptr || out_lon == nullptr) return false;
         int64_t wx = map_wx, wy = map_wy;
-        int     z  = map_z;
+        int     z2 = map_z2;
         int     w  = om::ui::mapDrawW(map_panel_open);
         if (wx < 0 || wy < 0) {
-            z = (int)om::maplink::mapStartZoom();
-            w = om::ui::kMapAreaW;
-            mapStartView(z, w, &wx, &wy);
+            z2 = 2 * (int)om::maplink::mapStartZoom();
+            w  = om::ui::kMapAreaW;
+            mapStartView(z2, w, &wx, &wy);
         }
         om::map::MyPosition mp;
-        if (!om::map::myPositionCentre(z, wx, wy, w, om::ui::kMapAreaH, &mp)) return false;
+        if (!om::map::myPositionCentreZoom(z2, wx, wy, w, om::ui::kMapAreaH, &mp)) return false;
         *out_lat = mp.lat_e6;
         *out_lon = mp.lon_e6;
         return true;
@@ -4010,8 +4026,8 @@ extern "C" void app_main(void) {
     // width re-anchor, so the crosshair has the full 800 px.
     auto enterMapPick = [&](bool from_settings) {
         if (map_panel_open) {
-            om::map::reanchorViewForWidth(&map_wx, om::ui::mapDrawW(true), om::ui::mapDrawW(false));
-            om::map::clampWorldPixel(map_z, &map_wx, &map_wy, om::ui::mapDrawW(false), om::ui::kMapAreaH);
+            om::map::reanchorViewForZoomWidth(map_z2, &map_wx, om::ui::mapDrawW(true), om::ui::mapDrawW(false));
+            om::map::clampWorldPixelZoom(map_z2, &map_wx, &map_wy, om::ui::mapDrawW(false), om::ui::kMapAreaH);
             map_panel_open = false;
             map_panel_list = false;
             map_panel_fp   = 0;
@@ -4022,19 +4038,19 @@ extern "C" void app_main(void) {
         map_pick_return_settings = from_settings;
         map_highlight = false;
         if (from_settings) {
-            map_z = (int)om::maplink::mapStartZoom();
+            // Settings › MAP › Start zoom is a WHOLE level, so z2 is even here.
+            map_z2 = 2 * (int)om::maplink::mapStartZoom();
             om::map::MyPosition mp;
             om::maplink::loadMyPosition(&mp);
             if (mp.set) {
-                map_wx = om::map::worldPxXForLon((double)mp.lon_e6 / 1000000.0, map_z) - om::ui::kMapAreaW / 2;
-                map_wy = om::map::worldPxYForLat((double)mp.lat_e6 / 1000000.0, map_z) - om::ui::kMapAreaH / 2;
-                om::map::clampWorldPixel(map_z, &map_wx, &map_wy, om::ui::kMapAreaW, om::ui::kMapAreaH);
+                mapPlaceAt((double)mp.lat_e6 / 1000000.0, (double)mp.lon_e6 / 1000000.0, map_z2,
+                           om::ui::kMapAreaW, om::ui::kMapAreaH, &map_wx, &map_wy);
             } else {
                 map_wx = -1;   // the Map's normal start view (Last position or Ljubljana), placed on first draw
                 map_wy = -1;
             }
         } else if (map_wx < 0 || map_wy < 0) {
-            map_z = (int)om::maplink::mapStartZoom();
+            map_z2 = 2 * (int)om::maplink::mapStartZoom();
         }
         core.goPage(tm::Page::Map);
         ESP_LOGI(TAG, "map: pick mode (%s)", from_settings ? "Settings > My position" : "'p'");
@@ -6528,7 +6544,7 @@ extern "C" void app_main(void) {
                                             row->on_enter(core, *row);
                                         if (row != nullptr &&
                                             (row->id == kMapRowStartPos || row->id == kMapRowStartZoom)) {
-                                            map_z            = (int)om::maplink::mapStartZoom();
+                                            map_z2            = 2 * (int)om::maplink::mapStartZoom();
                                             map_wx           = -1;
                                             map_wy           = -1;
                                             map_view_changed = false;
@@ -6581,11 +6597,23 @@ extern "C" void app_main(void) {
                     const bool mod_ctrl  = (mods & BSP_INPUT_MODIFIER_CTRL) != 0;
                     // Once per boot, at info, on the FIRST modified PAN (set in the Pan case below): proof for
                     // the console that the modifier really arrived with an arrow, and no line per key press.
-                    static bool s_shift_logged = false, s_ctrl_logged = false;
-                    auto mapZoom = [&](int want) {
-                        map_z = om::map::zoomTo(map_z, want, &map_wx, &map_wy, map_w, om::ui::kMapAreaH);
+                    static bool s_shift_logged = false, s_ctrl_logged = false, s_zoom_half_logged = false;
+                    auto mapZoom = [&](int want_z2) {
+                        map_z2 = om::map::zoomToZoom(map_z2, want_z2, &map_wx, &map_wy, map_w, om::ui::kMapAreaH);
                         map_highlight    = false;
                         map_view_changed = true;
+                    };
+                    // S531: Ctrl +/- is a HALF step, plain +/- is a WHOLE one. The rule is map_view.h
+                    // (zoomHalfStep / zoomPlainStep, host-tested), so from 14.5 plain + is 15 and plain - is 14.
+                    auto mapZoomStep = [&](int dir, bool half) {
+                        if (half && !s_zoom_half_logged) {
+                            s_zoom_half_logged = true;
+                            // One line per new key path, exactly like the pan's first modified arrow. The BSP keeps
+                            // ascii '-' / '=' while Ctrl is held (it only substitutes Shift), so 'ch' above is
+                            // still the real character; this line proves the pair arrived.
+                            ESP_LOGI(TAG, "map zoom: ctrl half step seen");
+                        }
+                        mapZoom(half ? om::map::zoomHalfStep(map_z2, dir) : om::map::zoomPlainStep(map_z2, dir));
                     };
 
                     // S524 r8: helpers for the transmission menu and its two sheets. Everything is read under
@@ -6633,11 +6661,12 @@ extern "C" void app_main(void) {
                             lat_e6 = c.lat_e6;
                             lon_e6 = c.lon_e6;
                         }
-                        int     nz = 15;
+                        int     nz2 = 30;   // z15, whole
                         int64_t nwx = 0, nwy = 0;
-                        if (!om::map::centreOnNode(lat_e6, lon_e6, 15, map_w, om::ui::kMapAreaH, &nz, &nwx, &nwy))
+                        if (!om::map::centreOnZoomNode(lat_e6, lon_e6, 30, map_w, om::ui::kMapAreaH, &nz2, &nwx,
+                                                       &nwy))
                             return false;
-                        map_z            = nz;
+                        map_z2            = nz2;
                         map_wx           = nwx;
                         map_wy           = nwy;
                         memcpy(map_highlight_pub, pub, 32);
@@ -6793,11 +6822,11 @@ extern "C" void app_main(void) {
                                         if (map_menu_sender >= 0) {
                                             const om::mc::Contact& c =
                                                 om::mc::contacts().c[map_menu_sender];
-                                            int     nz  = map_z;
+                                            int     nz2 = map_z2;
                                             int64_t nwx = map_wx, nwy = map_wy;
-                                            if (om::map::centreOnNode(c.lat_e6, c.lon_e6, map_z, map_w,
-                                                                      om::ui::kMapAreaH, &nz, &nwx, &nwy)) {
-                                                map_z            = nz;
+                                            if (om::map::centreOnZoomNode(c.lat_e6, c.lon_e6, map_z2, map_w,
+                                                                          om::ui::kMapAreaH, &nz2, &nwx, &nwy)) {
+                                                map_z2            = nz2;
                                                 map_wx           = nwx;
                                                 map_wy           = nwy;
                                                 map_highlight    = false;
@@ -6915,10 +6944,11 @@ extern "C" void app_main(void) {
                             case MapAction::OpenPanel:
                                 // S525: the canvas narrows 800 -> 600; shift the top-left so the visible CENTRE
                                 // stays put (the real widths, never the 100 px literal).
-                                om::map::reanchorViewForWidth(&map_wx, om::ui::mapDrawW(map_panel_open),
-                                                              om::ui::mapDrawW(true));
-                                om::map::clampWorldPixel(map_z, &map_wx, &map_wy, om::ui::mapDrawW(true),
-                                                         om::ui::kMapAreaH);
+                                om::map::reanchorViewForZoomWidth(map_z2, &map_wx,
+                                                                  om::ui::mapDrawW(map_panel_open),
+                                                                  om::ui::mapDrawW(true));
+                                om::map::clampWorldPixelZoom(map_z2, &map_wx, &map_wy, om::ui::mapDrawW(true),
+                                                             om::ui::kMapAreaH);
                                 map_panel_open   = true;
                                 map_panel_list   = false;   // D opens it ON THE MAP
                                 map_panel_sel    = 0;
@@ -6935,10 +6965,10 @@ extern "C" void app_main(void) {
                                 break;
                             case MapAction::ClosePanel:
                                 // S525: 600 -> 800; the same re-anchor in reverse.
-                                om::map::reanchorViewForWidth(&map_wx, om::ui::mapDrawW(true),
-                                                              om::ui::mapDrawW(false));
-                                om::map::clampWorldPixel(map_z, &map_wx, &map_wy, om::ui::mapDrawW(false),
-                                                         om::ui::kMapAreaH);
+                                om::map::reanchorViewForZoomWidth(map_z2, &map_wx, om::ui::mapDrawW(true),
+                                                                  om::ui::mapDrawW(false));
+                                om::map::clampWorldPixelZoom(map_z2, &map_wx, &map_wy, om::ui::mapDrawW(false),
+                                                             om::ui::kMapAreaH);
                                 map_panel_open = false;
                                 map_panel_list = false;
                                 map_panel_fp   = 0;   // closing removes the drawn path
@@ -7035,11 +7065,11 @@ extern "C" void app_main(void) {
                                         }
                                         memcpy(map_nodes_sel_pub, pub, sizeof(map_nodes_sel_pub));
                                         if (positioned) {
-                                            int     nz  = 15;
+                                            int     nz2 = 30;   // z15, whole
                                             int64_t nwx = 0, nwy = 0;
-                                            if (om::map::centreOnNode(lat_e6, lon_e6, 15, map_w,
-                                                                      om::ui::kMapAreaH, &nz, &nwx, &nwy)) {
-                                                map_z            = nz;
+                                            if (om::map::centreOnZoomNode(lat_e6, lon_e6, 30, map_w,
+                                                                          om::ui::kMapAreaH, &nz2, &nwx, &nwy)) {
+                                                map_z2            = nz2;
                                                 map_wx           = nwx;
                                                 map_wy           = nwy;
                                                 memcpy(map_highlight_pub, pub, 32);
@@ -7103,7 +7133,7 @@ extern "C" void app_main(void) {
                                                : (act == MapAction::PanRight) ? pstep : 0;
                                 const int dy = (act == MapAction::PanUp) ? -pstep
                                                : (act == MapAction::PanDown) ? pstep : 0;
-                                om::map::panBy(map_z, &map_wx, &map_wy, dx, dy, map_w, om::ui::kMapAreaH);
+                                om::map::panByZoom(map_z2, &map_wx, &map_wy, dx, dy, map_w, om::ui::kMapAreaH);
                                 map_highlight    = false;
                                 map_view_changed = true;
                                 // S529 N2: a pan asks to look SOMEWHERE ELSE, so FOLLOW goes off (the 'c' chip
@@ -7116,7 +7146,7 @@ extern "C" void app_main(void) {
                             }
                             case MapAction::ZoomIn:
                             case MapAction::ZoomOut: {
-                                mapZoom(map_z + (act == MapAction::ZoomIn ? 1 : -1));
+                                mapZoomStep(act == MapAction::ZoomIn ? 1 : -1, mod_ctrl);
                                 // S529 N2: zooming KEEPS follow and zooms ABOUT My position: the new zoom's
                                 // centre is My position again (clamped like every other move).
                                 om::map::MyPosition my;
@@ -7124,7 +7154,7 @@ extern "C" void app_main(void) {
                                 const om::ui::MapFollow st = om::ui::mapFollowZoom(map_follow, my.set);
                                 map_follow = st.follow;
                                 if (st.centre) {
-                                    mapCentreMy(my, map_z, om::ui::mapDrawW(map_panel_open));
+                                    mapCentreMy(my, map_z2, om::ui::mapDrawW(map_panel_open));
                                     map_follow_seen_set = my.set;
                                     map_follow_lat_e6   = my.lat_e6;
                                     map_follow_lon_e6   = my.lon_e6;
@@ -7167,14 +7197,16 @@ extern "C" void app_main(void) {
                                     om::ui::noticeSet(kMapNoMyPos, 2500);
                                     ESP_LOGI(TAG, "map: 'c' with My position unset; follow stays off");
                                 } else if (st.centre) {
-                                    mapCentreMy(my, map_z, om::ui::mapDrawW(map_panel_open));
+                                    mapCentreMy(my, map_z2, om::ui::mapDrawW(map_panel_open));
                                     map_follow_seen_set = my.set;
                                     map_follow_lat_e6   = my.lat_e6;
                                     map_follow_lon_e6   = my.lon_e6;
                                     map_my_centre_until_ms =
                                         (uint32_t)(esp_timer_get_time() / 1000) + 2000u;
                                     om::ui::noticeSet("Following my position", 1500);
-                                    ESP_LOGI(TAG, "map: follow on (centred at z%d)", map_z);   // no coordinates
+                                    char ztext[8];
+                                    om::map::zoomText(map_z2, ztext, sizeof(ztext));
+                                    ESP_LOGI(TAG, "map: follow on (centred at %s)", ztext);   // no coordinates
                                 }
                                 handled = true;
                                 dirty   = true;
@@ -7391,13 +7423,13 @@ extern "C" void app_main(void) {
                                                 have_position = true;
                                             }
                                         }
-                                        int     nz = 15;
+                                        int     nz2 = 30;   // z15, whole
                                         int64_t nwx = 0, nwy = 0;
                                         if (have_position &&
-                                            om::map::centreOnNode(lat_e6, lon_e6, 15,
-                                                                  om::ui::mapDrawW(map_panel_open),
-                                                                  om::ui::kMapAreaH, &nz, &nwx, &nwy)) {
-                                            map_z = nz;
+                                            om::map::centreOnZoomNode(lat_e6, lon_e6, 30,
+                                                                      om::ui::mapDrawW(map_panel_open),
+                                                                      om::ui::kMapAreaH, &nz2, &nwx, &nwy)) {
+                                            map_z2 = nz2;
                                             map_wx = nwx;
                                             map_wy = nwy;
                                             memcpy(map_highlight_pub, pub, 32);
