@@ -121,6 +121,8 @@ inline MapAction mapKeyAction(bool panel_open, MapFocus focus, bool has_selectio
                 // (nothing else on the list uses them).
                 if (ch == 't' || ch == 'T') return MapAction::ToggleTraces;
                 if (ch == 'l' || ch == 'L') return MapAction::ToggleNames;
+                // S531 (Claude, Filip): 'a' (all packets) works from the LIST too; it changes what the list shows.
+                if (ch == 'a' || ch == 'A') return MapAction::ToggleAll;
                 return MapAction::None;
             default: return MapAction::None;
         }

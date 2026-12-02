@@ -5304,6 +5304,10 @@ extern "C" void app_main(void) {
                                     const om::rptr::FoundList& fl = om::rptrlink::found();
                                     n  = fl.count;
                                     at = om::rptr::rptrFocusRow(fl, g_rptr_focus_key_valid, g_rptr_focus_key);
+                                    // S531 (Claude): v130's P4 rewrite dropped this unlock. The lock is a plain
+                                    // (non-recursive) mutex, so every list key left it held and the NEXT lock()
+                                    // on this task waited forever: 's' froze the screen task on 2026-12-02.
+                                    om::rptrlink::unlock();
                                 }
                                 if (k == tm::Key::Up || k == tm::Key::Down) {
                                     if (at >= 0) {

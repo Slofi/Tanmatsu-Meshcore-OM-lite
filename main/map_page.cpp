@@ -953,13 +953,14 @@ void drawMap(Screen& s, const MapView& v) {
         // t/l are ON chips. Enter only exists while something is selected; the chip stays so the bar keeps its
         // width and the row a user has just selected shows the same keys as before.
         static const HintItem hints[] = {{"up/dn", "pick"}, {"Enter", "menu"}, {"tab", "map"}, {"esc", "close"},
-                                         {"t", "traces", false}, {"l", "names", false}};
-        HintItem bar[6];
-        for (int i = 0; i < 6; ++i) bar[i] = hints[i];
+                                         {"t", "traces", false}, {"a", "all", false}, {"l", "names", false}};
+        HintItem bar[7];   // S531: + `a all` (7 chips; the MAP-focus row fits 9)
+        for (int i = 0; i < 7; ++i) bar[i] = hints[i];
         if (v.sel_fp != 0) bar[3].label = "clear";
         bar[4].on = v.traces;
-        bar[5].on = v.show_names;
-        drawHintBar(s, tm::Page::Map, bar, 6);
+        bar[5].on = v.show_all;
+        bar[6].on = v.show_names;
+        drawHintBar(s, tm::Page::Map, bar, 7);
     } else if (v.panel_open) {
         // S529 N2: 9 chips now — the 8 above plus `c centre` (which reads "follow" in gold while FOLLOW is on).
         // Measured on the shipped sans_hint11 advances with chrome.cpp's own rule (kw = max(textWidth(key)+10,

@@ -94,6 +94,9 @@ void testNothingSelected() {
     // S526 review (Claude), ARMED: the LIST bar's t / l chips are live keys (v96 rA drew them but returned None).
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Char, 't'), MapAction::ToggleTraces);
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Char, 'l'), MapAction::ToggleNames);
+    // S531 (Filip): 'a' (all packets) works from the LIST too (v131 returned None there).
+    CHECK_EQ(act(true, MapFocus::List, tm::Key::Char, 'a'), MapAction::ToggleAll);
+    CHECK_EQ(act(true, MapFocus::List, tm::Key::Char, 'A'), MapAction::ToggleAll);
     // ARMED: Esc with NO selection closes the panel (it does not silently do nothing).
     CHECK_EQ(act(true, MapFocus::Map, tm::Key::Esc), MapAction::ClosePanel);
     CHECK_EQ(act(true, MapFocus::List, tm::Key::Esc), MapAction::ClosePanel);
