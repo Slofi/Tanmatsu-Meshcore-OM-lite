@@ -33,6 +33,10 @@ namespace {
 // Slovenia's bounds) and where a tile has not been decoded yet.
 constexpr uint16_t kMapVoid = rgb565(0x1A1A18);
 
+// S531 (Claude): the map's right edge for this frame (kMapAreaX + drawW), set by drawMap before its tile loop.
+// With the HEARD panel open, a whole-level tile used to be copied under the panel and then painted over.
+int g_tile_x1 = kMapAreaX + kMapAreaW;
+
 // Place one decoded tile into the framebuffer, clipped to the map area. Direct writes: the panel is blitted once
 // after the whole page is composed, so there is no flicker to hide.
 void blitTile(Screen& s, const uint16_t* px, int tw, int th, int dx, int dy) {
@@ -45,7 +49,7 @@ void blitTile(Screen& s, const uint16_t* px, int tw, int th, int dx, int dy) {
         if (y < kMapAreaY || y >= kMapAreaY + kMapAreaH) continue;
         const int x0 = dx < kMapAreaX ? kMapAreaX : dx;
         const int x1 = dx + tw;
-        const int xe = x1 > kMapAreaX + kMapAreaW ? kMapAreaX + kMapAreaW : x1;
+        const int xe = x1 > g_tile_x1 ? g_tile_x1 : x1;
         if (xe <= x0) continue;
         uint16_t*       dst = fb + (size_t)y * (size_t)stride + (size_t)x0;
         const uint16_t* src = px + (size_t)ty * (size_t)tw + (size_t)(x0 - dx);
@@ -846,11 +850,19 @@ void drawMap(Screen& s, const MapView& v) {
     ms_step(g_map_split.clear_us);
 
     const int drawW = mapDrawW(v.panel_open);
-    s.fillRect(kMapAreaX, kMapAreaY, drawW, kMapAreaH, kMapVoid);
-    if (v.panel_open) {
-        // The panel's own background before the map, so a tile that reaches the boundary can never leak into it.
-        s.fillRect(kMapAreaX + drawW, kMapAreaY, kMapPanelW, kMapAreaH, (uint16_t)kMapSide);
-    }
+    g_tile_x1       = kMapAreaX + drawW;
+    // S531 (Claude, v138): the void colour goes only where no tile lands (a tile not decoded yet, and any strip
+    // outside the tile grid at the world's edge), filled inside the tile loop below; v136 filled the whole map
+    // area first and then covered it with tiles (9.4 ms per frame). The panel paints its own background
+    // (drawPanel's first fillRect), so the fill that used to sit here for it was a second paint too.
+    // Without a card there are no tiles at all: the whole map area is the void.
+    auto voidRect = [&](int x, int y, int w, int h) {   // clipped to the MAP part of the area
+        int x0 = x < kMapAreaX ? kMapAreaX : x, y0 = y < kMapAreaY ? kMapAreaY : y;
+        int x1 = x + w > g_tile_x1 ? g_tile_x1 : x + w;
+        int y1 = y + h > kMapAreaY + kMapAreaH ? kMapAreaY + kMapAreaH : y + h;
+        if (x1 > x0 && y1 > y0) s.fillRect(x0, y0, x1 - x0, y1 - y0, kMapVoid);
+    };
+    if (v.problem != nullptr && v.problem[0] != '\0') voidRect(kMapAreaX, kMapAreaY, drawW, kMapAreaH);
     ms_step(g_map_split.fills_us);
 
     int    drawn = 0, placeheld = 0, queued = 0;
@@ -879,6 +891,21 @@ void drawMap(Screen& s, const MapView& v) {
         const bool     half   = om::map::zoom2Half(v.z2);
         HalfBlitCtx    half_ctx{&s, drawW};
         queued = om::maplink::showView(tile_z, vt);
+        {
+            // The tile grid's screen extent (the same projection as every tile edge below). Inside it every pixel
+            // belongs to exactly one tile; outside it (the world's edge) there is no tile, so it is void.
+            const int64_t gwx0 = (int64_t)vt.x0 * om::map::kTilePx, gwy0 = (int64_t)vt.y0 * om::map::kTilePx;
+            const int     gx0  = kMapAreaX + (int)om::map::zoomWorldToScreen(v.z2, gwx0 - v.wx);
+            const int     gy0  = kMapAreaY + (int)om::map::zoomWorldToScreen(v.z2, gwy0 - v.wy);
+            const int gx1 = kMapAreaX + (int)om::map::zoomWorldToScreen(
+                                            v.z2, gwx0 + (int64_t)vt.cols * om::map::kTilePx - v.wx);
+            const int gy1 = kMapAreaY + (int)om::map::zoomWorldToScreen(
+                                            v.z2, gwy0 + (int64_t)vt.rows * om::map::kTilePx - v.wy);
+            voidRect(kMapAreaX, kMapAreaY, gx0 - kMapAreaX, kMapAreaH);           // left of the grid
+            voidRect(gx1, kMapAreaY, kMapAreaX + drawW - gx1, kMapAreaH);          // right of it
+            voidRect(gx0, kMapAreaY, gx1 - gx0, gy0 - kMapAreaY);                  // above it
+            voidRect(gx0, gy1, gx1 - gx0, kMapAreaY + kMapAreaH - gy1);            // below it
+        }
         for (int row = 0; row < vt.rows; row++) {
             for (int col = 0; col < vt.cols; col++) {
                 const uint32_t tx = vt.x0 + (uint32_t)col;
@@ -898,11 +925,16 @@ void drawMap(Screen& s, const MapView& v) {
                     if (om::maplink::drawTileScaledAt(tile_z, tx, ty, 0, 0, om::map::kTilePx, om::map::kTilePx, dx,
                                                       dy, dw, dh, &blitHalfTile, &half_ctx)) {
                         ++drawn;
+                    } else {
+                        voidRect(dx, dy, dw, dh);   // S531 v138: not decoded yet
                     }
                 } else if (om::maplink::drawTile(tile_z, tx, ty, dx, dy, &blitCallback, &s)) {
                     ++drawn;
-                } else if (drawPlaceholders(s, tile_z, tx, ty, dx, dy, dir)) {
-                    ++placeheld;
+                } else {
+                    // S531 v138: not decoded yet. The void first, so a stand-in that covers only part of the tile
+                    // (or none) never leaves the previous frame's pixels behind.
+                    voidRect(dx, dy, dw, dh);
+                    if (drawPlaceholders(s, tile_z, tx, ty, dx, dy, dir)) ++placeheld;
                 }
             }
         }
