@@ -375,6 +375,22 @@ void drawChat(Screen& s, const ChatView& v) {
                 composer_focus ? (uint16_t)kAcc : (uint16_t)kLine);
         const int  bl    = textBaseline(s, Face::Body, cy0, kTmChatComposerH);
         const bool empty = (v.composer == nullptr || v.composer[0] == '\0');
+        // S533 rR (R6): the counter sits between the text and the Enter cap. Its width is measured in the SHIPPED
+        // hint font (never assumed), and the text field is narrowed by exactly that much + an 8 px gutter, so the
+        // counter can never overlap the draft or the button. Only the open chat/DM composer draws one.
+        const int   bw = 76, bh = 26;
+        const int   bx = W - kTmPad - bw - 8, by = cy0 + (kTmChatComposerH - bh) / 2;
+        const Font* hf = fontFor(Face::Hint);
+        const int   counter_w = (v.byte_counter != nullptr && v.byte_counter[0] != '\0' && hf != nullptr &&
+                                 hf->ready())
+                                    ? hf->textWidth(v.byte_counter)
+                                    : 0;
+        int field_w = W - 2 * kTmPad - 130;
+        if (counter_w > 0) {
+            const int counter_left = bx - 8 - counter_w;
+            const int room         = counter_left - 8 - (kTmPad + 12);
+            if (room > 80 && room < field_w) field_w = room;
+        }
         // S516 (Claude, review of EST-481): in mention mode the draft ends in the auto ']' and the caret sits
         // just before it. Drawn as three parts (text before the caret, the caret, then the ']' moved 4 px right)
         // because a caret drawn over the text covered the bracket's thin stroke: "@[Al" read as if the ']'
@@ -382,7 +398,8 @@ void drawChat(Screen& s, const ChatView& v) {
         const Font*  f       = fontFor(Face::Body);
         const size_t clen    = empty ? 0 : strlen(v.composer);
         const bool   split   = !empty && v.mention_active && clen > 0 && v.composer[clen - 1] == ']';
-        static char  before[256];
+        // S533 rR (R3): the composer is 1024 bytes now, so this mention copy must hold all 1023 of them.
+        static char  before[1024];
         if (split) {
             const size_t k = (clen - 1 < sizeof(before) - 1) ? clen - 1 : sizeof(before) - 1;
             memcpy(before, v.composer, k);
@@ -393,27 +410,36 @@ void drawChat(Screen& s, const ChatView& v) {
                      v.dm_open ? "message this contact, Enter sends" : "message the channel, Enter sends",
                      kDimmer);
             // S526 rG (2d): even an empty field shows where typing will land.
-            drawTextField(s, Face::Body, kTmPad + 12, cy0, kTmChatComposerH, W - 2 * kTmPad - 130, "", 0,
-                          kAcc, false);
+            drawTextField(s, Face::Body, kTmPad + 12, cy0, kTmChatComposerH, field_w, "", 0, kAcc, false);
         } else if (split) {
             // Mention mode keeps its own caret rule (before the auto ']'), because Right there means "leave
-            // the mention"; the shared caret painter is used everywhere else.
-            drawText(s, Face::Body, kTmPad + 12, bl, before, kInk);
+            // the mention"; the shared caret painter is used everywhere else. S533 rR: a long draft in mention
+            // mode is CLIPPED to the same field width the counter reserved, and the caret stops at its edge, so
+            // the bracket and caret can never run under the counter.
+            const int text_x = kTmPad + 12;
+            drawTextClipped(s, Face::Body, text_x, bl, field_w, before, kInk);
             const int tw = (f && f->ready()) ? f->textWidth(before) : 0;
-            const int cx = kTmPad + 12 + tw + 2;
+            int       cx = text_x + tw + 2;
+            const int caret_max = text_x + field_w - 2;
+            if (cx > caret_max) cx = caret_max;
             s.fillRect(cx, cy0 + 12, 2, kTmChatComposerH - 24, kAcc);
             drawText(s, Face::Body, cx + 4, bl, "]", kInk);
         } else {
-            drawTextField(s, Face::Body, kTmPad + 12, cy0, kTmChatComposerH, W - 2 * kTmPad - 130,
-                          v.composer, v.composer_cursor, kInk, false);
+            drawTextField(s, Face::Body, kTmPad + 12, cy0, kTmChatComposerH, field_w, v.composer,
+                          v.composer_cursor, kInk, false);
+        }
+        if (counter_w > 0) {
+            const uint16_t cc = v.counter_danger ? (uint16_t)kBad
+                                : v.counter_warn ? (uint16_t)kWarn
+                                                 : (uint16_t)kDimmer;
+            drawText(s, Face::Hint, bx - 8 - counter_w,
+                     textBaseline(s, Face::Hint, cy0, kTmChatComposerH), v.byte_counter, cc);
         }
         // S516/EST-481: the suggestion pop-up sits just above the composer, so the pick and the draft are read
         // together. Drawn before the key caps so the caps stay on top of nothing important.
         drawMentionPicker(s, v, cy0);
         // S514/EST-444 (Filip): no filled "Send" button — the physical key is named in the hint bar's own cap
         // style, "↵ Enter". Empty draft = dim, text = normal ink; Enter sends exactly as before.
-        const int bw = 76, bh = 26;
-        const int bx = W - kTmPad - bw - 8, by = cy0 + (kTmChatComposerH - bh) / 2;
         drawEnterKeyCap(s, bx, by, bw, bh, empty ? (uint16_t)kDimmer : (uint16_t)kInk);
 
         // ---- S515/EST-469: the message menu and the Info sheet, in the node menu's house style, above the page

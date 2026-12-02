@@ -28,6 +28,10 @@ idf_component_register(
          # finder under Filip's position rule, "mentions you", the drawn form the chat colours, and the composer's
          # keystroke rules + the picker's ranking. Pure, so every one of those is a host test.
          "chat_mentions.cpp"
+         # S533 round R: full OverMesh's multi-part message rule — the byte splitter (golden vectors from OM's
+         # Python), the channel/DM part limits, the composer counter and the one-at-a-time send outbox. Pure:
+         # fake time and a fake queue in the host tests.
+         "msg_split.cpp" "msg_counter.cpp" "msg_outbox.cpp"
          # S513/EST-430: the Chat list's two-column card grid — the rects, the focus moves and the scroll that keeps
          # the focused card visible. Pure arithmetic on the page's box, so the host tests pin the panel's numbers.
          "chat_cards.cpp"

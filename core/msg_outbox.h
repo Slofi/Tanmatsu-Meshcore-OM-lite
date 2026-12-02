@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT
+// S533 round R (R4): the split-send outbox — a pure state machine, fed fake time by its host test.
+//
+// Why it exists: core/tx_queue.* holds FOUR requests. Six parts pushed at once would flood it (and the two
+// overflow parts would be lost). This outbox owns ONE split message at a time and hands over one part at a time:
+//   · part 1 is pushed now; if the queue refuses it, NOTHING was accepted (all-or-none);
+//   · each later part waits kSplitSendGapMs (OM's 1800 ms) after the previous one was handed to the radio;
+//   · a refusal is NEVER a drop: the same part is retried on the next poll;
+//   · if it still cannot go 30 s after the first refusal, the outbox stops and reports that part as not sent;
+//   · while `active`, a second message must be refused ("Still sending part i/N").
+//
+// It knows nothing about the radio, the store or the UI. The device glue (main/mc_link.cpp) supplies the push
+// callback; the host test supplies a fake one and a fake clock.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "msg_split.h"
+
+namespace om {
+namespace mc {
+
+constexpr int      kOutboxMaxParts   = kMaxAutoSplitParts;   // 6
+constexpr uint32_t kOutboxGapMs      = kSplitSendGapMs;      // 1800, OM's MC_SPLIT_SEND_DELAY_MS
+constexpr uint32_t kOutboxGiveUpMs   = 30000;                // 30 s of refusal, then part i/N is not sent
+// S533 (Claude, review of rR): a refused part is retried every 500 ms, not on every loop pass (50 ms while
+// draining). queueDm logs every refusal, so 50 ms meant ~20 log lines a second for up to 30 s.
+constexpr uint32_t kOutboxRetryMs    = 500;
+
+struct Outbox {
+    bool     active        = false;
+    bool     dm            = false;
+    uint8_t  channel       = 0;
+    uint8_t  peer[32]      = {0};
+    int      count         = 0;
+    int      next          = 0;       // 0-based part to hand over
+    uint32_t due_ms        = 0;
+    bool     waiting       = false;   // a refusal is being retried
+    uint32_t wait_since_ms = 0;
+    char     part[kOutboxMaxParts][kMaxSplitPartBytes + 1];
+};
+
+// The queue's answer for one part. `ctx` is the glue's own state.
+using OutboxPushFn = bool (*)(void* ctx, bool dm, uint8_t channel, const uint8_t peer[32], const char* text);
+
+enum class OutboxStart : unsigned char { Started = 0, Busy, Invalid };
+enum class OutboxPoll : unsigned char { None = 0, Send, GaveUp };
+
+// Begin a split message. Copies every part and its target first, then pushes PART 1 through `push`. A refused
+// first part is Busy and leaves the outbox empty: the caller keeps the composer. A second message while one
+// drains is Busy (the caller says "Still sending part i/N"). Count 1 is allowed: it is pushed and finishes.
+OutboxStart outboxStart(Outbox& o, bool dm, uint8_t channel, const uint8_t* peer_pub,
+                        const char* const* parts, int count, uint32_t now_ms, OutboxPushFn push, void* ctx);
+
+// Is a part DUE to be handed to the radio now? The caller then pushes `o.part[o.next]` and reports the result.
+OutboxPoll outboxPoll(const Outbox& o, uint32_t now_ms);
+
+// The push was accepted: schedule the next part kOutboxGapMs from NOW (the hand-over instant). Returns true
+// while more parts remain, false when the message is complete (and the outbox is inactive).
+bool outboxSent(Outbox& o, uint32_t now_ms);
+
+// The push was refused: retry the SAME part on the next poll. Returns true when 30 s of refusal have passed;
+// the outbox then stops (inactive) and the caller must report the part that is still `o.next + 1` as not sent.
+// Capture part/count BEFORE calling if the message must name them.
+bool outboxRefused(Outbox& o, uint32_t now_ms);
+
+inline bool outboxDraining(const Outbox& o) { return o.active; }
+inline int  outboxSendingPart(const Outbox& o) { return o.active ? o.next + 1 : 0; }
+inline int  outboxPartCount(const Outbox& o) { return o.count; }
+inline void outboxCancel(Outbox& o) { o = Outbox{}; }
+
+}  // namespace mc
+}  // namespace om

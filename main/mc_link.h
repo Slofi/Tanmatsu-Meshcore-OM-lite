@@ -271,6 +271,20 @@ bool dmPeerReady(const uint8_t pub[32], char* name, size_t cap);
 // not fit: nothing is stored or sent, so the caller still owns its text ("radio busy, not sent").
 bool queueDm(const uint8_t pub[32], const char* text);
 
+// ---- S533 rR (R4): the split-send outbox ----------------------------------------------------------------
+// ONE split message at a time, max 6 parts, RAM only. `parts` are the finished "[i/N] " strings from
+// core/msg_split.h. Part 1 is pushed NOW through queueText/queueDm; if that is refused NOTHING is accepted
+// (false, all-or-none) and the caller keeps the composer. Later parts are handed over 1.8 s after the previous
+// one, retried on every tick while the queue refuses, and the message stops with "Part i/N not sent" (Error
+// sound) 30 s after the first refusal. The outbox lives outside the open chat, so leaving a page never stops it.
+bool outboxBeginChannel(size_t channel, const char* const* parts, int count);
+bool outboxBeginDm(const uint8_t pub[32], const char* const* parts, int count);
+// Called by the MAIN task every loop, whatever page is showing. True when a part went out or the outbox gave up.
+bool outboxTick();
+bool outboxDraining();
+int  outboxSendingPart();   // 1-based next part, 0 when idle
+int  outboxPartCount();     // N of the draining message, 0 when idle
+
 // S513/EST-439: called by the MAIN task in its loop. Polls the pending table: a retry composes the next attempt
 // (1, 2; the LAST is a flood, and a failed DIRECT attempt clears the stored route) and queues it; when every
 // attempt is spent the message becomes "no confirmation". Returns true when a state changed, so the page repaints.

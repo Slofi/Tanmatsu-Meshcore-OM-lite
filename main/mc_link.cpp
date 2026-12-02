@@ -39,6 +39,7 @@
 #include "mc_dm.h"      // S513/EST-433/434: TXT_MSG open + the two reply frames
 #include "chat_meta.h"  // S525: authorLabel, the signed-plain author's name-or-hex rule
 #include "dm_send.h"    // S513/EST-436/439: compose, the PATH parser, the pending/ACK table and the retry rule
+#include "msg_outbox.h"  // S533 rR: the split-send outbox (pure state machine, host-tested)
 #include "radio_link.h"
 #include "audio_out.h"     // S514/EST-450: the notification sounds (queue-only, never blocks this task)
 #include "settings.h"     // EST-445: the name rule and the advert-interval mapping (pure, host-tested)
@@ -2679,6 +2680,75 @@ bool queueDm(const uint8_t pub[32], const char* text) {
              c.flood ? "flood" : "direct");
     return true;
 }
+
+// ---- S533 rR (R4): the split-send outbox, one message at a time --------------------------------------------
+// The RULE is core/msg_outbox.* (fake clock, fake queue, host-tested). This is only the device's instance and
+// its push callback: every part goes through the SAME queueText/queueDm a single message uses, so a DM part gets
+// its own ACK/retry and a channel part its own history row, exactly as one message does today.
+static om::mc::Outbox g_outbox;
+
+static bool outboxPush(void* ctx, bool dm, uint8_t channel, const uint8_t peer[32], const char* text) {
+    (void)ctx;
+    return dm ? queueDm(peer, text) : queueText((size_t)channel, text);
+}
+
+bool outboxBeginChannel(size_t channel, const char* const* parts, int count) {
+    if (channel >= g_set.count || channel > 0xFF) return false;
+    const om::mc::OutboxStart r = om::mc::outboxStart(g_outbox, false, (uint8_t)channel, nullptr, parts, count,
+                                                      monotonicMs(), outboxPush, nullptr);
+    if (r != om::mc::OutboxStart::Started) {
+        ESP_LOGW(TAG, "outbox: ch%u split NOT accepted (part 1 %s)", (unsigned)channel,
+                 r == om::mc::OutboxStart::Busy ? "refused by the radio queue" : "invalid");
+        return false;
+    }
+    ESP_LOGI(TAG, "outbox: ch%u accepted %d part(s)", (unsigned)channel, count);
+    return true;
+}
+
+bool outboxBeginDm(const uint8_t pub[32], const char* const* parts, int count) {
+    if (pub == nullptr) return false;
+    const om::mc::OutboxStart r = om::mc::outboxStart(g_outbox, true, 0, pub, parts, count, monotonicMs(),
+                                                      outboxPush, nullptr);
+    if (r != om::mc::OutboxStart::Started) {
+        ESP_LOGW(TAG, "outbox: DM split NOT accepted (part 1 %s)",
+                 r == om::mc::OutboxStart::Busy ? "refused by the radio queue" : "invalid");
+        return false;
+    }
+    ESP_LOGI(TAG, "outbox: DM accepted %d part(s)", count);
+    return true;
+}
+
+bool outboxTick() {
+    if (!g_outbox.active) return false;
+    const uint32_t now = monotonicMs();
+    if (om::mc::outboxPoll(g_outbox, now) != om::mc::OutboxPoll::Send) return false;
+
+    const int part  = om::mc::outboxSendingPart(g_outbox);
+    const int total = om::mc::outboxPartCount(g_outbox);
+    const bool dm   = g_outbox.dm;
+    const bool ok   = outboxPush(nullptr, dm, g_outbox.channel, g_outbox.peer, g_outbox.part[g_outbox.next]);
+    if (ok) {
+        const bool more = om::mc::outboxSent(g_outbox, now);
+        ESP_LOGI(TAG, "outbox: part %d/%d handed to the radio%s", part, total, more ? "" : " (complete)");
+        return true;
+    }
+
+    const bool gave_up = om::mc::outboxRefused(g_outbox, now);
+    if (gave_up) {
+        char text[40];
+        snprintf(text, sizeof(text), "Part %d/%d not sent", part, total);
+        om::ui::noticeSet(text, 3000);
+        om::audioout::playEvent(tm::soundcfg::Event::Error);
+        ESP_LOGW(TAG, "outbox: part %d/%d NOT sent after 30 s; stopped", part, total);
+    } else {
+        ESP_LOGW(TAG, "outbox: part %d/%d refused; will retry", part, total);
+    }
+    return gave_up;
+}
+
+bool outboxDraining() { return om::mc::outboxDraining(g_outbox); }
+int  outboxSendingPart() { return om::mc::outboxSendingPart(g_outbox); }
+int  outboxPartCount() { return om::mc::outboxPartCount(g_outbox); }
 
 bool dmSendingTo(const uint8_t pub[32]) {
     if (pub == nullptr || g_dm_lock == nullptr) return false;

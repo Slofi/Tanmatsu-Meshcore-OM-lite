@@ -124,6 +124,11 @@ struct ChatView {
     int hidden_below = 0;
     const char* composer = "";
     size_t      composer_cursor = 0;   // S526 rG: caret byte index (mention mode puts it before the auto ']')
+    // S533 rR (R6): the composer's byte counter, decided by core/msg_counter.* and coloured by the page. Only
+    // the open chat/DM composer has one.
+    const char* byte_counter  = "";
+    bool        counter_warn  = false;
+    bool        counter_danger = false;
     // S529 M3: the Super key's picker, when it is open. The page draws the sheet and the picker's own hint
     // bar; main.cpp owns the state and feeds it keys.
     const emoji::Picker* picker = nullptr;

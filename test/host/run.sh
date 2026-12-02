@@ -67,11 +67,15 @@ RXPATH="$(mktemp /tmp/tm-rx-path.XXXXXX)"
 SCREENPOWER="$(mktemp /tmp/tm-screen-power.XXXXXX)"
 TRACEANIM="$(mktemp /tmp/tm-trace-anim.XXXXXX)"
 TEXTED="$(mktemp /tmp/tm-text-edit.XXXXXX)"
+SPLIT="$(mktemp /tmp/tm-msg-split.XXXXXX)"
+LIMITS="$(mktemp /tmp/tm-msg-limits.XXXXXX)"
+COUNTER="$(mktemp /tmp/tm-msg-counter.XXXXXX)"
+OUTBOX="$(mktemp /tmp/tm-msg-outbox.XXXXXX)"
 RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -87,6 +91,28 @@ trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPZOOM" "$
     test_text_edit.cpp \
     -o "$TEXTED"
 "$TEXTED"
+
+# S533 round R (R1/R6/R4): full OverMesh's multi-part messages, three pure decisions.
+#  · the splitter against every golden vector OM's own Python produced (parts and refusals, byte for byte);
+#  · the composer counter's sentence and colour class, including the exact 6/too-long boundary;
+#  · the split-send outbox with fake time: all-or-none start, 1800 ms spacing, a refused part retried, 30 s give-up.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_msg_split.cpp \
+    ../../core/msg_split.cpp \
+    -o "$SPLIT"
+"$SPLIT" msg_split_vectors.jsonl
+
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_msg_counter.cpp \
+    ../../core/msg_counter.cpp ../../core/msg_split.cpp \
+    -o "$COUNTER"
+"$COUNTER"
+
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_msg_outbox.cpp \
+    ../../core/msg_outbox.cpp \
+    -o "$OUTBOX"
+"$OUTBOX"
 
 # The clock's rules (S502): boundaries only, because a wrong decision there fails silently on the mesh.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -120,7 +146,17 @@ for f in ../../core/ed25519/*.c; do
     "$CC" -O2 -c "$f" -o "$ED/$(basename "$f" .c).o"
 done
 
-# The MeshCore wire codec + channels + identity: checked against independent (Python) implementations.
+# S533 round R (R2): the channel (160 - name - 2 - 10) and DM (158) part limits, checked against the REAL
+# builders — buildPlain, buildScopedChannelText and dmCompose — with a 31-byte node name and the longest valid
+# direct path. ARMED: a 160-byte DM text keeps attempt 3 but loses attempt 4 (the kMaxText-2 rule).
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core -I ../../core/ed25519 \
+    test_msg_limits.cpp \
+    ../../core/dm_send.cpp ../../core/mc_wire.cpp ../../core/channel_scope.cpp \
+    ../../core/mc_crypto_psa.cpp ../../core/mc_identity.cpp \
+    "$ED"/*.o \
+    -lmbedcrypto \
+    -o "$LIMITS"
+"$LIMITS"
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core -I ../../core/ed25519 \
     test_mc.cpp \
     ../../core/mc_wire.cpp ../../core/mc_channels.cpp ../../core/mc_crypto_psa.cpp \

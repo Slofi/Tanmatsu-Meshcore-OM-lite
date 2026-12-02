@@ -645,12 +645,16 @@ void drawEnterKeyCap(Screen& s, int x, int y, int w, int h, uint16_t ink) {
 // S526 rG (2d): the ONE caret-aware painter (declared in chrome.h). The field's own font measures the prefix
 // up to the cursor, so the 2 px bar lands exactly between glyphs; when the text is wider than the box the window
 // starts far enough left that the caret stays inside, instead of the old drawTextClipped cutting the end.
+// S533 rR (R3): the chat composer can hold 1023 bytes, so the working copy is 1024 and the cursor is no longer
+// clamped to the first 255 bytes. The same window arithmetic then keeps the caret visible anywhere in the text;
+// every shorter caller (Nodes search, Settings, RPTR, passwords) sees exactly the bytes it saw before. `static`
+// because only the main task draws, and 2 KB does not belong on its 8 KB stack.
 void drawTextField(Screen& s, Face face, int x, int y0, int h, int max_w, const char* text, size_t cursor,
                    uint16_t colour, bool dots) {
     const Font* f = fontFor(face);
     if (f == nullptr || !f->ready() || max_w <= 0) return;
     const char* src = (text != nullptr) ? text : "";
-    char        disp[256];
+    static char disp[1024];
     size_t      n = 0;
     while (src[n] != '\0' && n + 1 < sizeof(disp)) {
         disp[n] = dots ? '.' : src[n];
@@ -659,15 +663,22 @@ void drawTextField(Screen& s, Face face, int x, int y0, int h, int max_w, const 
     disp[n] = '\0';
     if (cursor > n) cursor = n;
     const int room = max_w - 8 > 0 ? max_w - 8 : 0;
-    size_t    start = 0;
-    while (start < cursor && f->textWidthRange(disp + start, (int)(cursor - start)) > room)
-        start = om::text::nextCodepoint(disp, start, n);
+    // S533 (Claude, review of rR): the window start is found walking BACK from the caret until the next code
+    // point would not fit. Same window as the old forward walk from byte 0 (width only grows with length), but
+    // the old walk re-measured from the start of the text at every step: harmless at 119 bytes, about a million
+    // glyph lookups per frame with the caret at the end of a 1023-byte draft.
+    size_t    start = cursor;
+    while (start > 0) {
+        const size_t prev = om::text::prevCodepoint(disp, start);
+        if (f->textWidthRange(disp + prev, (int)(cursor - prev)) > room) break;
+        start = prev;
+    }
     size_t end = cursor;
     while (end < n &&
            f->textWidthRange(disp + start, (int)(om::text::nextCodepoint(disp, end, n) - start)) <= max_w)
         end = om::text::nextCodepoint(disp, end, n);
 
-    char         shown[256];
+    static char  shown[1024];
     const size_t shown_n = end - start;
     memcpy(shown, disp + start, shown_n);
     shown[shown_n] = '\0';

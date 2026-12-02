@@ -46,6 +46,9 @@ extern "C" {
 #include "chat_page.h"           // step 4: the Chat page
 #include "emoji_sheet.h"         // S529 M3: the picker's grid size is the sheet's own arithmetic
 #include "chat_mentions.h"       // S516/EST-481: the drawn "@Name" form (the page, the composer)
+#include "msg_counter.h"          // S533 rR: the composer byte counter
+#include "msg_limits.h"           // S533 rR: channel/DM part limits
+#include "msg_split.h"            // S533 rR: OverMesh's splitter, host-tested against its golden vectors
 #include "chat_wrap_cache.h"     // S530 P2: wrap a message once, not on every frame
 #include "unread_cache.h"        // S530 P5: recompute the two unread totals only when the store moved
 #include "chrome.h"               // status bar, page head, hint bar: one home
@@ -2210,7 +2213,9 @@ extern "C" void app_main(void) {
     static bool     chat_menu_open  = false;
     static int      chat_menu_focus = 0;
     static bool     chat_info_open  = false;
-    char   composer[120] = {0};
+    // S533 rR: a whole 6-part message must fit (6 x 158 body + prefixes), so 1024 bytes, not 120. Static keeps
+    // that kilobyte off the main task's 8 KB stack (the same reason ChatView is a static storage slot).
+    static char composer[1024] = {0};
     size_t composer_len  = 0;
     size_t composer_cursor = 0;   // S526 rG: byte index into composer (UTF-8 safe)
     // S516/EST-481: the composer's mention mode and its name picker. `static` for the same reason as the rest of
@@ -3393,6 +3398,16 @@ extern "C" void app_main(void) {
         cv.scroll[1]     = chat_card_scroll[1];
         cv.composer      = composer;
         cv.composer_cursor = composer_cursor;
+        // S533 rR (R6): the open chat's own part limit feeds the counter, so its "N msgs" and Enter's split are
+        // decided from the same number. The buffer is static because the view only carries a pointer.
+        static char counter_text[16];
+        const om::mc::MessageCounter counter =
+            om::mc::messageCounter(composer, chat_dm_open ? om::mc::dmPartLimit()
+                                                          : om::mc::channelPartLimit(strlen(om::mc::nodeName())));
+        snprintf(counter_text, sizeof(counter_text), "%s", counter.text);
+        cv.byte_counter   = counter_text;
+        cv.counter_warn   = (counter.tone == om::mc::CounterTone::Warn);
+        cv.counter_danger = (counter.tone == om::mc::CounterTone::Danger);
         // S529 M3: the picker's cells are the sheet's cells; the pure state is fed the same numbers.
         g_emoji_picker.setGrid(om::ui::kPickCols, om::ui::kPickRows);
         cv.picker        = &g_emoji_picker;
@@ -4794,10 +4809,13 @@ extern "C" void app_main(void) {
         // the power button is down it is at most 20 ms, so the hold clock above is checked in time.
         const bool trace_frame = map_traces && core.router().current() == tm::Page::Map &&
                                  !g_screen_power.off && om::ui::mapTraceAnimating();
-        const TickType_t wait = g_screen_power.heldDown()
-                                    ? pdMS_TO_TICKS(20)
-                                    : (trace_frame ? pdMS_TO_TICKS(50)
-                                                   : (om::maplink::busy() ? pdMS_TO_TICKS(30) : pdMS_TO_TICKS(250)));
+        TickType_t wait = g_screen_power.heldDown()
+                              ? pdMS_TO_TICKS(20)
+                              : (trace_frame ? pdMS_TO_TICKS(50)
+                                             : (om::maplink::busy() ? pdMS_TO_TICKS(30) : pdMS_TO_TICKS(250)));
+        // S533 rR (R4): a split message's next part is due 1.8 s after the previous hand-over. Wake often enough
+        // that the gap is 1.8 s on the wire, not 1.8 s + a 250 ms poll.
+        if (om::mc::outboxDraining() && wait > pdMS_TO_TICKS(50)) wait = pdMS_TO_TICKS(50);
         if (!input_idle) {
             // S530 O1: the next event of the batch drained on the pass that woke us. No wait: the backlog is
             // handled first, in queue order, and the frame is drawn once afterwards.
@@ -5111,47 +5129,93 @@ extern "C" void app_main(void) {
                         handled = true;
                     } else if (k == tm::Key::Enter) {
                         if (composer_len > 0) {
-                            // S513/EST-439: a DM goes through queueDm (compose + pending + the radio queue), a
-                            // channel through queueText. Both refuse rather than replace when the queue is full,
-                            // so a refusal leaves the text in the composer and says why for three seconds.
-                            // S513/EST-441: a DM to a thread restored from the card has no KEY yet. That is a
-                            // different refusal from "radio busy", so it is asked first and named.
-                            bool ready = true;
-                            if (chat_dm_open) {
-                                char peer_name[24] = {0};
-                                ready = om::mc::dmPeerReady(chat_dm_pub, peer_name, sizeof(peer_name));
-                                if (!ready) {
-                                    snprintf(chat_notice_buf, sizeof(chat_notice_buf),
-                                             "No key for %s yet: waiting for its advert",
-                                             peer_name[0] != '\0' ? peer_name : "this contact");
-                                }
-                            }
-                            const bool queued =
-                                !ready ? false
-                                       : (chat_dm_open ? om::mc::queueDm(chat_dm_pub, composer)
-                                                       : om::mc::queueText((size_t)chat_focus, composer));
-                            if (queued) {
-                                ESP_LOGI(TAG, "chat: queued %s (%u chars)", chat_dm_open ? "a DM" : "a channel text",
-                                         (unsigned)composer_len);
-                                // S514/EST-450: the L2 plays Sent when the send path ACCEPTS the message.
-                                // Here that acceptance is the radio queue taking it (a real send failure
-                                // is reported by the radio task, which plays Error instead).
-                                om::audioout::playEvent(tm::soundcfg::Event::Sent);
-                                composer[0]           = '\0';
-                                composer_len          = 0;
-                                composer_cursor       = 0;
-                                chat_notice           = nullptr;   // a send that worked clears the last refusal
-                                chat_notice_until_us  = 0;
-                            } else {
-                                // S513: the queue is FULL (four requests waiting), or the DM peer has no key yet
-                                // (EST-441). Nothing is replaced, so the text stays in the composer and the page
-                                // says why for three seconds.
-                                // S514/EST-450: a send that failed is the error sound's first case.
-                                om::audioout::playEvent(tm::soundcfg::Event::Error);
-                                chat_notice          = ready ? "radio busy, not sent" : chat_notice_buf;
+                            // S533 rR (R4): ONE split message drains at a time. A second Enter in ANY chat is
+                            // refused with the part still on its way, and the draft is kept. This check is first
+                            // so it cannot be mistaken for "radio busy".
+                            if (om::mc::outboxDraining()) {
+                                snprintf(chat_notice_buf, sizeof(chat_notice_buf), "Still sending part %d/%d",
+                                         om::mc::outboxSendingPart(), om::mc::outboxPartCount());
+                                chat_notice          = chat_notice_buf;
                                 chat_notice_until_us = esp_timer_get_time() + 3 * 1000 * 1000;
-                                ESP_LOGW(TAG, "chat: not sent (%s); the text is kept in the composer",
-                                         ready ? "queue full" : "no key for the peer yet");
+                                om::audioout::playEvent(tm::soundcfg::Event::Error);
+                                ESP_LOGW(TAG, "chat: not sent (split outbox still draining part %d/%d)",
+                                         om::mc::outboxSendingPart(), om::mc::outboxPartCount());
+                            } else {
+                                // S533 rR (R1/R2/R4/R6): split with the OPEN chat's own limit. One part takes
+                                // exactly today's queueDm/queueText path; several parts go to the outbox, whose
+                                // first part must be accepted now (all-or-none). Only then is the whole message
+                                // accepted: the composer clears and Sent plays once.
+                                const size_t limit = chat_dm_open
+                                                         ? om::mc::dmPartLimit()
+                                                         : om::mc::channelPartLimit(strlen(om::mc::nodeName()));
+                                static om::mc::SplitResult split;   // ~1 KB: not on the 8 KB main stack
+                                split = om::mc::splitText(composer, limit);
+                                if (split.error != om::mc::SplitError::None) {
+                                    // Over 6 parts (or any other refusal) keeps the text and says so. The counter
+                                    // already shows "too long" in danger; Enter's words are the ticket's.
+                                    chat_notice = split.error == om::mc::SplitError::TooManyParts
+                                                      ? "Too long: 6 messages at most"
+                                                      : "Message too long to split";
+                                    chat_notice_until_us = esp_timer_get_time() + 3 * 1000 * 1000;
+                                    om::audioout::playEvent(tm::soundcfg::Event::Error);
+                                    ESP_LOGW(TAG, "chat: not sent (%s); the text is kept in the composer",
+                                             om::mc::splitErrorText(split.error));
+                                } else if (split.count <= 0 || split.part[0][0] == '\0') {
+                                    // S533 (Claude, review of rR): a draft of only spaces trims to nothing (zero
+                                    // parts over the limit, ONE EMPTY part under it); the radio refuses an empty
+                                    // text, which used to read as "radio busy".
+                                    chat_notice          = "Nothing to send";
+                                    chat_notice_until_us = esp_timer_get_time() + 3 * 1000 * 1000;
+                                    om::audioout::playEvent(tm::soundcfg::Event::Error);
+                                } else {
+                                    // S513/EST-441: a DM to a thread restored from the card has no KEY yet. That
+                                    // is a different refusal from "radio busy", so it is asked first and named.
+                                    // S533 rR: asked ONCE, before the outbox accepts any part.
+                                    bool ready = true;
+                                    if (chat_dm_open) {
+                                        char peer_name[24] = {0};
+                                        ready = om::mc::dmPeerReady(chat_dm_pub, peer_name, sizeof(peer_name));
+                                        if (!ready) {
+                                            snprintf(chat_notice_buf, sizeof(chat_notice_buf),
+                                                     "No key for %s yet: waiting for its advert",
+                                                     peer_name[0] != '\0' ? peer_name : "this contact");
+                                        }
+                                    }
+                                    bool queued = false;
+                                    if (ready && split.count == 1) {
+                                        // Exactly today's path: one part, no prefix, one queue call.
+                                        queued = chat_dm_open ? om::mc::queueDm(chat_dm_pub, split.part[0])
+                                                              : om::mc::queueText((size_t)chat_focus, split.part[0]);
+                                    } else if (ready) {
+                                        const char* parts[om::mc::kMaxAutoSplitParts];
+                                        for (int i = 0; i < split.count; ++i) parts[i] = split.part[i];
+                                        queued = chat_dm_open
+                                                     ? om::mc::outboxBeginDm(chat_dm_pub, parts, split.count)
+                                                     : om::mc::outboxBeginChannel((size_t)chat_focus, parts,
+                                                                                  split.count);
+                                    }
+                                    if (queued) {
+                                        ESP_LOGI(TAG, "chat: queued %s in %d part(s) (%u chars)",
+                                                 chat_dm_open ? "a DM" : "a channel text", split.count,
+                                                 (unsigned)composer_len);
+                                        // S514/EST-450: Sent is played when the send path ACCEPTS the message —
+                                        // once for the whole split message, not once per part.
+                                        om::audioout::playEvent(tm::soundcfg::Event::Sent);
+                                        composer[0]          = '\0';
+                                        composer_len         = 0;
+                                        composer_cursor      = 0;
+                                        chat_notice          = nullptr;   // a send that worked clears the last refusal
+                                        chat_notice_until_us = 0;
+                                    } else {
+                                        // S513: the queue is FULL, or the DM peer has no key yet (EST-441). The
+                                        // first part was refused, so nothing was accepted and the text stays.
+                                        om::audioout::playEvent(tm::soundcfg::Event::Error);
+                                        chat_notice          = ready ? "radio busy, not sent" : chat_notice_buf;
+                                        chat_notice_until_us = esp_timer_get_time() + 3 * 1000 * 1000;
+                                        ESP_LOGW(TAG, "chat: not sent (%s); the text is kept in the composer",
+                                                 ready ? "queue full" : "no key for the peer yet");
+                                    }
+                                }
                             }
                         }
                         handled = true;
@@ -7946,6 +8010,9 @@ extern "C" void app_main(void) {
         // S513/EST-439: the DM retry rule, on the MAIN task — it composes the next attempt and QUEUES it, and
         // marks "no confirmation" when the attempts are spent. True = a message's state moved, so repaint.
         if (om::mc::dmTick()) dirty = true;
+        // S533 rR (R4): the split-send outbox's own clock, whatever page is showing (leaving the chat must not
+        // stop a draining message). True = a part went out or the 30 s give-up notice was raised.
+        if (om::mc::outboxTick()) dirty = true;
         // S514/EST-456: a ping's reply/timeout and a trace's result arrive from the radio task. The trace result
         // closes the menu (its own sheet takes over); a ping only raises its notice.
         if (om::mc::nodeOpsPoll()) {
