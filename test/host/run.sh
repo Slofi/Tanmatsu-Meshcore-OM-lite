@@ -34,6 +34,7 @@ CONTACT="$(mktemp /tmp/tm-contact-blob.XXXXXX)"
 SCOPE="$(mktemp /tmp/tm-channel-scope.XXXXXX)"
 GUARD="$(mktemp /tmp/tm-dm-guard.XXXXXX)"
 SET="$(mktemp /tmp/tm-settings.XXXXXX)"
+RADIO="$(mktemp /tmp/tm-radio.XXXXXX)"
 CHANADMIN="$(mktemp /tmp/tm-channel-admin.XXXXXX)"
 NODESMAP="$(mktemp /tmp/tm-nodes-map.XXXXXX)"
 NODESSEARCH="$(mktemp /tmp/tm-nodes-search.XXXXXX)"
@@ -75,7 +76,7 @@ RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -212,6 +213,7 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$DMASAN"
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core -I ../../core/ed25519 \
     test_dm_send.cpp \
     ../../core/dm_send.cpp ../../core/mc_dm.cpp ../../core/mc_wire.cpp ../../core/mc_crypto_psa.cpp \
+    ../../core/radio_presets.cpp ../../core/radio_plan.cpp \
     ../../core/mc_identity.cpp \
     "$ED"/*.o \
     -lmbedcrypto \
@@ -223,6 +225,7 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$DMASAN"
     -I ../../core -I ../../core/ed25519 \
     test_dm_send.cpp \
     ../../core/dm_send.cpp ../../core/mc_dm.cpp ../../core/mc_wire.cpp ../../core/mc_crypto_psa.cpp \
+    ../../core/radio_presets.cpp ../../core/radio_plan.cpp \
     ../../core/mc_identity.cpp \
     "$EDASAN"/*.o \
     -lmbedcrypto \
@@ -332,6 +335,16 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$MENTIONSASAN"
     ../../core/advert_rule.cpp ../../core/menu_cards.cpp ../../core/registry.cpp ../../core/alloc.cpp \
     -o "$SET"
 "$SET"
+
+# S534 round S: the radio presets (all 27 rows, plan builder, first-match, Custom), the boot migration rule
+# (existing identity + no radio keys -> today's exact plan / 2 B / CET), the path-hash apply rule, validation
+# for 62.5 / 125 / 250 kHz, and every POSIX time zone converted at two known UTC instants. A mutated row and a
+# wrong TZ string both print got/want and fail.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_radio.cpp time_zone_probe.cpp \
+    ../../core/radio_presets.cpp ../../core/radio_plan.cpp \
+    -o "$RADIO"
+"$RADIO"
 
 # Channel administration (S514/EST-446): the L2's hashtag normalisation, the key sha256(tag)[0..15] checked
 # against Python's hashlib (the oracle is GENERATED here, so the expected keys are an independent

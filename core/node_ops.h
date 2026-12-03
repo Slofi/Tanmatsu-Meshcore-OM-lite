@@ -124,8 +124,8 @@ void traceStarted(TraceJob& j, const char* node, uint32_t now_ms);
 void traceTick(TraceJob& j, uint32_t now_ms);    // pending + past the deadline -> not pending
 void traceCancel(TraceJob& j);
 
-// 2 bytes is this mesh's path hash mode (Settings > Radio, kFloodPathHashSize); the L2 passes the contact's own
-// spec. Kept as one helper so the frame and the parser cannot disagree.
+// 2 bytes is the DEFAULT path hash mode (Settings > Radio, stored in mcrad/phash; kFloodPathHashSize is only
+// the seed). The L2 passes the contact's own spec. Kept as one helper so the frame and the parser cannot disagree.
 inline uint8_t traceFlagsFor(uint8_t hash_size) { return (uint8_t)((hash_size - 1) & 0x03); }
 
 }  // namespace ops

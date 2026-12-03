@@ -15,13 +15,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "radio_plan.h"
+
 namespace om {
 namespace radio {
 
-// Bring the link up with `tm::kSloPlan`, push the config and listen. Safe to call again after end().
-bool begin();
+// Bring the link up with `plan`, push the config and listen. Safe to call again after end().
+// S534: the plan is the user's current setting (om::radiosettings::plan()), not a fixed constant.
+bool begin(const tm::RadioPlan& plan = tm::kSloPlan);
 void end();
 bool started();
+
+// S534: push a new plan WITHOUT restarting the app, then return the chip to RX. The radio task calls this, so
+// the SX1262 RPCs stay on one task. False leaves the failure in the status text ("FAIL (config)" / "FAIL (rx)").
+bool apply(const tm::RadioPlan& plan);
 
 // "SX1262" / "SX1268" as the C6 reported it, or "?" if it never said.
 const char* chipName();
@@ -39,7 +46,7 @@ uint32_t rxCount();
 int lastRssiDbm();
 int lastSnrDb();
 
-// The status bar's short radio text, e.g. "radio 869.618 · RX" or "radio FAIL".
+// The status bar's short radio text, e.g. "radio 869.618 · RX" (the CURRENT plan) or "radio FAIL".
 const char* statusText();
 
 }  // namespace radio

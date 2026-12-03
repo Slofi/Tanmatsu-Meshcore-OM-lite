@@ -32,14 +32,16 @@ struct RadioPlan {
   uint8_t  cr;          // 5..8 (5 = 4/5 ... 8 = 4/8); the SLO mesh runs 4/8
   uint8_t  sync_word;   // MeshCore's 0x12
   uint16_t preamble;    // symbols; 32 for SF<=8 per MeshCore
-  uint8_t  power_dbm;   // 22 for the SX1262
+  int8_t   power_dbm;   // -9..22 dBm (S534: its own setting; a radio preset never changes it)
   uint16_t ramp_us;     // PA ramp, mapped to the chip's nearest step
   bool     crc;
   bool     ldro;        // low data rate optimisation
   bool     rx_boost;    // +3 dB receive gain, ~2 mA
 };
 
-// The mesh we are joining: 869.618 MHz / BW 62.5 / SF8 / CR8 / sync 0x12 / preamble 32 / 22 dBm.
+// The seed/default plan (S534: preset 8, EU/UK Narrow): 869.618 MHz / BW 62.5 / SF8 / CR8 / sync 0x12 /
+// preamble 32 / 22 dBm. An old install with no mcrad keys comes up on exactly this; a fresh device chose it or
+// another preset before the radio started.
 constexpr RadioPlan kSloPlan = {869618000u, 62u, 8u, 8u, 0x12u, 32u, 22u, 200u, true, false, true};
 
 // Limits from the SX1262 range and the components' own header comments.
@@ -47,7 +49,8 @@ constexpr bool radio_plan_valid(const RadioPlan& p) {
   if (p.freq_hz < 150000000u || p.freq_hz > 960000000u) return false;
   if (p.sf < 5 || p.sf > 12) return false;
   if (p.cr < 5 || p.cr > 8) return false;
-  if (p.power_dbm > 22) return false;           // sx126x.c:432 rejects >22 in high-power mode
+  // S534: power is a signed setting now, -9..22 in the high-power mode (sx126x.c:432 rejects both ends).
+  if (p.power_dbm < -9 || p.power_dbm > 22) return false;
   if (p.preamble == 0) return false;
   switch (p.bw_khz) {
     case 7: case 10: case 15: case 20: case 31:
@@ -58,12 +61,34 @@ constexpr bool radio_plan_valid(const RadioPlan& p) {
   }
 }
 
-// LDRO is asked for when one symbol is longer than 16 ms (SX1262 datasheet rule of thumb).
-// At SF8 / 62.5 kHz a symbol is 4.096 ms, so it stays off — asserted by a host test.
+// MeshCore's own preamble rule: RadioLibWrappers.h:56 `preambleLengthForSF(sf) { return sf <= 8 ? 32 : 16; }`.
+// A preset (or a stored plan) must use it or every SF9/10/11 node hears a different preamble from us.
+constexpr uint16_t radio_preamble_for_sf(uint8_t sf) { return sf <= 8 ? 32u : 16u; }
+
+// The driver's bandwidth spelling as real Hz: 62 means the chip's 62.5 kHz step, never 62.0.
+constexpr uint64_t radio_bw_hz(uint16_t bw_khz) {
+  return (bw_khz == 62u) ? 62500u : (uint64_t)bw_khz * 1000u;
+}
+
+// One LoRa symbol: Tsym = 2^SF / BW, in integer microseconds.
+constexpr uint64_t radio_symbol_time_us(const RadioPlan& p) {
+  return ((uint64_t)(1u << p.sf) * 1000000u) / radio_bw_hz(p.bw_khz);
+}
+
+// LDRO is asked for when one symbol is longer than 16 ms (SX1262 datasheet rule of thumb; RadioLib turns it
+// on automatically at that point). At SF8 / 62.5 kHz a symbol is 4.096 ms, so it stays off — asserted by a
+// host test. BW 62 is the driver's spelling of 62.5 kHz, so radio_bw_hz() uses 62500, not 62000.
 constexpr bool radio_ldro_recommended(const RadioPlan& p) {
   // 64-bit on purpose: SF12 at 7 kHz is 4.096e9 us, inside uint32 only by luck of rounding.
-  const uint64_t symbol_us = ((uint64_t)(1u << p.sf) * 1000000u) / ((uint64_t)p.bw_khz * 1000u);
-  return symbol_us > 16000u;
+  return radio_symbol_time_us(p) > 16000u;
+}
+
+// Every plan (a preset's or one read back from NVS) is normalised by MeshCore's two rules above. This is the
+// ONE place they are applied, so a stored SF11 plan cannot keep preamble 32 or an old LDRO flag.
+constexpr RadioPlan radio_plan_normalised(RadioPlan p) {
+  p.preamble = radio_preamble_for_sf(p.sf);
+  p.ldro     = radio_ldro_recommended(p);
+  return p;
 }
 
 // ---- the step-3a beacon ----------------------------------------------------------------------------

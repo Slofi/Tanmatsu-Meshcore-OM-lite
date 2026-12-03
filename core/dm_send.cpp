@@ -279,18 +279,22 @@ uint32_t dmDirectTimeoutMillis(uint32_t airtime_ms, uint8_t out_path_len) {
     return 500u + (airtime_ms * 6u + 250u) * (uint32_t)(path_hash_count + 1);
 }
 
-uint32_t dmAirtimeMillis(size_t frame_bytes) {
-    // Semtech's time-on-air, at kSloPlan's numbers: Tsym = 2^SF / BW = 256 / 62500 s = 4.096 ms.
-    const int64_t tsym_us  = 4096;
-    const int64_t sf       = 8;
-    const int64_t cr       = 8;    // the plan's cr field means 4/8 here, so the symbol multiplier is 8
-    const int64_t preamble = 32;   // MeshCore's preambleLengthForSF(8) (RadioLibWrappers.h:56)
-    // payloadSymbNb = 8 + ceil((8*PL - 4*SF + 28 + 16*CRC - 20*IH) / (4*(SF - 2*DE))) * (CR + 4)
-    int64_t num    = 8 * (int64_t)frame_bytes - 4 * sf + 28 + 16;   // CRC on, no explicit header (IH = 0)
-    int64_t blocks = (num + (4 * sf) - 1) / (4 * sf);
+uint32_t dmAirtimeMillis(size_t frame_bytes, const tm::RadioPlan& p) {
+    // Semtech SX126x time-on-air at the CURRENT plan. Tsym = 2^SF / BW, where the driver's 62 MEANS 62.5 kHz.
+    const int64_t bw_hz    = (p.bw_khz == 62u) ? 62500 : (int64_t)p.bw_khz * 1000;
+    const int64_t tsym_us  = ((int64_t)1 << p.sf) * 1000000 / bw_hz;
+    const int64_t sf       = p.sf;
+    const int64_t de       = p.ldro ? 1 : 0;     // low-data-rate optimisation halves the block size
+    const int64_t crc      = p.crc ? 16 : 0;
+    // payloadSymbNb = 8 + ceil((8*PL - 4*SF + 28 + 16*CRC - 20*IH) / (4*(SF - 2*DE))) * (CR + 4).
+    // IH = 0 = EXPLICIT header (MeshCore's mode; IH = 1 would be implicit). Review fix S534: this line said "implicit".
+    const int64_t num   = 8 * (int64_t)frame_bytes - 4 * sf + 28 + crc;
+    const int64_t denom = 4 * (sf - 2 * de);
+    int64_t blocks      = denom > 0 ? (num + denom - 1) / denom : 0;
     if (blocks < 0) blocks = 0;
-    const int64_t total_us = (preamble + 4) * tsym_us + 1024 /* the 4.25 symbol preamble tail */ +
-                             (8 + blocks * cr) * tsym_us;
+    // Tpreamble = (preamble + 4.25) * Tsym; integer form keeps the old 4.096 ms arithmetic byte-for-byte.
+    const int64_t preamble_us = ((int64_t)p.preamble * 4 + 17) * tsym_us / 4;
+    const int64_t total_us    = preamble_us + (8 + blocks * (int64_t)p.cr) * tsym_us;
     return (uint32_t)((total_us + 999) / 1000);
 }
 

@@ -5,7 +5,7 @@
 # through the PSA Crypto API that both provide — one implementation, not two that can agree with each other
 # and disagree with the mesh.
 idf_component_register(
-    SRCS "alloc.cpp" "registry.cpp" "router.cpp" "core.cpp" "radio_plan.cpp"
+    SRCS "alloc.cpp" "registry.cpp" "router.cpp" "core.cpp" "radio_plan.cpp" "radio_presets.cpp"
          "mc_wire.cpp" "mc_channels.cpp" "mc_crypto_psa.cpp" "mc_identity.cpp"
          # The clock's RULES (S502): what time to believe at boot, when a peer's authenticated timestamp wins,
          # and how the advert timestamp is floored. Host-tested, because a wrong decision here fails silently.

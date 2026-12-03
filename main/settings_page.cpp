@@ -133,6 +133,22 @@ void drawSettings(Screen& s, const SettingsView& v) {
     const int W = kTmW;
     const int pad = kTmPad;
 
+    // ---- S534: the FIRST-START preset picker. No tabs, no Esc: the title, the ticket's one line, and the
+    // same scrolling row renderer every list uses. The shell raises the confirm sheet, which this draws last.
+    if (v.full_picker) {
+        const int head_bot = drawPageHead(s, v.picker_title != nullptr ? v.picker_title : "Choose your radio preset", "");
+        const int line_top = head_bot + 18;
+        drawText(s, Face::Body, pad + 6, textBaseline(s, Face::Body, line_top, 24),
+                 v.picker_line != nullptr ? v.picker_line : "", kDim);
+        const int list_top = head_bot + 52;
+        const int list_h   = kTmH - kTmHintH - list_top;
+        drawSettingsRows(s, v.sections, v.section_count, v.focus, v.scroll, list_top, list_h, v.core);
+        static const HintItem hints[] = {{"up/dn", "choose"}, {"Enter", "pick"}};
+        drawHintBar(s, tm::Page::Settings, hints, 2);
+        if (v.confirm) drawConfirmSheet(s, v);
+        return;
+    }
+
     // ---- page head: the frame's name, and the tab/sub-page it is on (the L2's right-hand slot).
     char right[40];
     if (v.sub_page) {

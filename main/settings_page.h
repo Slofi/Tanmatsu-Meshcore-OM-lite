@@ -56,6 +56,12 @@ struct SettingsView {
   // this from the focused row's id; the panel only chooses the hints.
   bool volume_row = false;
 
+  // S534 round S: the FIRST-START preset picker. It is a whole screen of its own (no tabs), with this title
+  // and this one line above the 27-row list. Esc is not offered as a way out; the shell owns that rule.
+  bool        full_picker = false;
+  const char* picker_title = "Choose your radio preset";
+  const char* picker_line = nullptr;
+
   int focus = -1;    // flat element index (section header or row), as core/settings.h numbers them
   int scroll = 0;    // px
 

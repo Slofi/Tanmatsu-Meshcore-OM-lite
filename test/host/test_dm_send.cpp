@@ -17,6 +17,7 @@
 
 #include "dm_send.h"
 #include "mc_crypto.h"
+#include "radio_presets.h"
 #include "mc_dm.h"
 #include "mc_identity.h"
 
@@ -322,15 +323,58 @@ void testRetry() {
 }
 
 // 6. The companion's timeout arithmetic (MyMesh.cpp:888-895, constants :108-111), and the airtime those rules
-//    are fed. The Tanmatsu's lora component exposes no getEstAirtimeFor, so dmAirtimeMillis() is the SX1262
-//    formula at kSloPlan's numbers (SF8, BW 62.5 kHz, CR 4/8, preamble 32): 4.096 ms a symbol.
+//    are fed. The Tanmatsu's lora component exposes no getEstAirtimeFor, so dmAirtimeMillis() is the SX126x
+//    time-on-air formula at the CURRENT plan. The six golden values below were captured from the OLD
+//    kSloPlan-hardcoded function before it was generalised (2026-12-03), so kSloPlan stays byte-for-byte.
 void testTimeoutMath() {
+    const tm::RadioPlan slo = tm::kSloPlan;   // SF8 / 62.5 kHz / CR8 / preamble 32 / LDRO off / CRC on
+
     // 0 B: 36.25 preamble symbols + 16 payload symbols = 214.016 ms -> 215; 20 B: +6 blocks -> 378;
     // 45 B (a DM frame with a 24-character text): +12 blocks -> 575.
-    CHECK(meshcore::dmAirtimeMillis(0) == 215);
-    CHECK(meshcore::dmAirtimeMillis(20) == 378);
-    CHECK(meshcore::dmAirtimeMillis(45) == 575);
-    CHECK(meshcore::dmAirtimeMillis(46) >= meshcore::dmAirtimeMillis(45));
+    struct Golden { size_t bytes; uint32_t want_ms; };
+    const Golden golden[] = {
+        {0, 215}, {1, 215}, {50, 608}, {100, 1034}, {184, 1722}, {255, 2312},
+    };
+    for (const Golden& g : golden) {
+        const uint32_t got = meshcore::dmAirtimeMillis(g.bytes, slo);
+        ++g_checks;
+        if (got != g.want_ms) {
+            ++g_failures;
+            printf("FAIL %s:%d  kSloPlan airtime(%zu) got %u ms, want %u ms\n", __FILE__, __LINE__,
+                   g.bytes, got, g.want_ms);
+        }
+    }
+    CHECK(meshcore::dmAirtimeMillis(20, slo) == 378);
+    CHECK(meshcore::dmAirtimeMillis(45, slo) == 575);
+    CHECK(meshcore::dmAirtimeMillis(46, slo) >= meshcore::dmAirtimeMillis(45, slo));
+
+    // The plan MOVES the number. Costa Rica (7) is SF11 / 125 kHz: 16.384 ms a symbol, preamble 16, LDRO ON.
+    // EU/UK (Deprecated) (9) is SF11 / 250 kHz: 8.192 ms, preamble 16. USA (23) is SF7 / 62.5 kHz: 2.048 ms,
+    // preamble 32. At an empty frame the preamble dominates, so CR is LONGER, EU is LONGER, USA is SHORTER.
+    const tm::RadioPlan cr  = tm::radioPlanFromPreset(7);
+    const tm::RadioPlan eu  = tm::radioPlanFromPreset(9);
+    const tm::RadioPlan usa = tm::radioPlanFromPreset(23);
+    auto checkAir = [](const char* name, size_t bytes, const tm::RadioPlan& plan, uint32_t want) {
+        const uint32_t got = meshcore::dmAirtimeMillis(bytes, plan);
+        ++g_checks;
+        if (got != want) {
+            ++g_failures;
+            printf("FAIL %s:%d  %s airtime(%zu) got %u ms, want %u ms\n", __FILE__, __LINE__, name, bytes,
+                   got, want);
+        }
+    };
+    checkAir("Costa Rica", 0, cr, 463);
+    checkAir("EU/UK (Deprecated)", 0, eu, 232);
+    checkAir("USA", 0, usa, 101);
+    CHECK(meshcore::dmAirtimeMillis(0, cr) > meshcore::dmAirtimeMillis(0, slo));
+    CHECK(meshcore::dmAirtimeMillis(0, eu) > meshcore::dmAirtimeMillis(0, slo));
+    CHECK(meshcore::dmAirtimeMillis(0, usa) < meshcore::dmAirtimeMillis(0, slo));
+    // …and a realistic 100-byte frame keeps Costa Rica longer and USA shorter. EU/Deprecated is a WIDER band
+    // with CR 4/5, so at long payloads it is legitimately shorter than kSloPlan; at 50 bytes it is still longer.
+    CHECK(meshcore::dmAirtimeMillis(100, cr) > meshcore::dmAirtimeMillis(100, slo));
+    CHECK(meshcore::dmAirtimeMillis(100, usa) < meshcore::dmAirtimeMillis(100, slo));
+    CHECK(meshcore::dmAirtimeMillis(50, eu) > meshcore::dmAirtimeMillis(50, slo));
+
     CHECK(meshcore::dmFloodTimeoutMillis(0) == 500);
     CHECK(meshcore::dmFloodTimeoutMillis(100) == 2100);   // 500 + 16*100
     CHECK(meshcore::dmDirectTimeoutMillis(0, 0x41) == 1000);   // 500 + 250*(1+1)

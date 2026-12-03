@@ -25,6 +25,7 @@ const char* TAG = "tm/radio";
 lora_handle_t s_handle = {};
 bool          s_inited = false;   // lora_init_remote() is a singleton in the component
 bool          s_started = false;
+tm::RadioPlan s_plan = tm::kSloPlan;   // S534: the current plan (settings), not a fixed constant
 
 char          s_state[24] = "off";   // "RX" / "off" / "FAIL (...)" — the WHY, not the where
 uint32_t      s_tx = 0;
@@ -48,7 +49,7 @@ bool pushConfig(const tm::RadioPlan& p) {
     cfg.coding_rate                = p.cr;           // 8 = 4/8
     cfg.sync_word                  = p.sync_word;    // 0x12, MeshCore
     cfg.preamble_length            = p.preamble;     // 32 for SF<=8, MeshCore's own rule
-    cfg.power                      = p.power_dbm;
+    cfg.power                      = (uint8_t)p.power_dbm;   // int8 -9..22; the C6 reads the same byte signed
     cfg.ramp_time                  = p.ramp_us;
     cfg.crc_enabled                = p.crc;
     cfg.invert_iq                  = false;
@@ -66,9 +67,10 @@ bool pushConfig(const tm::RadioPlan& p) {
 
 }  // namespace
 
-bool begin() {
+bool begin(const tm::RadioPlan& plan) {
     if (!s_started) {
-        if (!tm::radio_plan_valid(tm::kSloPlan)) {
+        s_plan = plan;
+        if (!tm::radio_plan_valid(s_plan)) {
             ESP_LOGE(TAG, "the plan is outside the chip's limits: refusing to transmit");
             setState("FAIL (plan)");
             return false;
@@ -89,14 +91,14 @@ bool begin() {
             s_chip_known = true;
             ESP_LOGI(TAG, "chip %s, version %s, errors %u", chipName(), st.version_string, (unsigned)st.errors);
         }
-        if (!pushConfig(tm::kSloPlan)) {
+        if (!pushConfig(s_plan)) {
             setState("FAIL (config)");
             return false;
         }
-        ESP_LOGI(TAG, "configured %.3f MHz bw %u kHz sf %u cr 4/%u sync 0x%02X preamble %u pwr %u dBm",
-                 (double)tm::kSloPlan.freq_hz / 1000000.0, (unsigned)tm::kSloPlan.bw_khz, (unsigned)tm::kSloPlan.sf,
-                 (unsigned)tm::kSloPlan.cr, (unsigned)tm::kSloPlan.sync_word,
-                 (unsigned)tm::kSloPlan.preamble, (unsigned)tm::kSloPlan.power_dbm);
+        ESP_LOGI(TAG, "configured %.3f MHz bw %u kHz sf %u cr 4/%u sync 0x%02X preamble %u pwr %d dBm",
+                 (double)s_plan.freq_hz / 1000000.0, (unsigned)s_plan.bw_khz, (unsigned)s_plan.sf,
+                 (unsigned)s_plan.cr, (unsigned)s_plan.sync_word,
+                 (unsigned)s_plan.preamble, (int)s_plan.power_dbm);
         esp_err_t err = lora_set_mode(&s_handle, LORA_PROTOCOL_MODE_RX);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "set RX failed: %s", esp_err_to_name(err));
@@ -108,6 +110,33 @@ bool begin() {
         ESP_LOGI(TAG, "listening");
     }
     return s_started;
+}
+
+// S534: a Settings change pushes the new config and returns to RX, without a restart. Called by the radio
+// task (radiosettings::serviceApply) so both config paths belong to the same task.
+bool apply(const tm::RadioPlan& plan) {
+    if (!tm::radio_plan_valid(plan)) {
+        ESP_LOGE(TAG, "new plan is outside the chip's limits: keeping it out of the air");
+        setState("FAIL (plan)");
+        return false;
+    }
+    s_plan = plan;
+    if (!s_started) return true;   // begin() will push it
+    if (!pushConfig(s_plan)) {
+        setState("FAIL (config)");
+        return false;
+    }
+    esp_err_t err = lora_set_mode(&s_handle, LORA_PROTOCOL_MODE_RX);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "set RX after reconfigure failed: %s", esp_err_to_name(err));
+        setState("FAIL (rx)");
+        return false;
+    }
+    setState("RX");
+    ESP_LOGI(TAG, "reconfigured %.3f MHz bw %u kHz sf %u cr 4/%u pwr %d dBm",
+             (double)s_plan.freq_hz / 1000000.0, (unsigned)s_plan.bw_khz, (unsigned)s_plan.sf,
+             (unsigned)s_plan.cr, (int)s_plan.power_dbm);
+    return true;
 }
 
 void end() {
@@ -187,10 +216,11 @@ const char* statusText() {
     // can be 10 digits each.
     static char out[96];
     if (s_rx > 0) {
-        snprintf(out, sizeof(out), "radio 869.618 · %s · %u/%u · %d dBm", s_state, (unsigned)s_tx,
-                 (unsigned)s_rx, s_last_rssi);
+        snprintf(out, sizeof(out), "radio %.3f · %s · %u/%u · %d dBm",
+                 (double)s_plan.freq_hz / 1000000.0, s_state, (unsigned)s_tx, (unsigned)s_rx, s_last_rssi);
     } else {
-        snprintf(out, sizeof(out), "radio 869.618 · %s · %u/%u", s_state, (unsigned)s_tx, (unsigned)s_rx);
+        snprintf(out, sizeof(out), "radio %.3f · %s · %u/%u",
+                 (double)s_plan.freq_hz / 1000000.0, s_state, (unsigned)s_tx, (unsigned)s_rx);
     }
     return out;
 }

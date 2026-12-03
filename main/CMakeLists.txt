@@ -16,6 +16,10 @@ idf_component_register(
         "screen.cpp"
         "launcher_page.cpp"
         "radio_link.cpp"
+        # S534: the live radio plan / TX power / path hash / time zone (NVS mcrad).
+        "radio_settings.cpp"
+        # S534: setenv("TZ")+tzset() alone in a <time.h> TU (no `namespace tm` here).
+        "tz_apply.cpp"
         # S502 step 4: the shared chrome (status bar / page head / hint bar) and the two new pages.
         "chrome.cpp"
         "nodes_page.cpp"

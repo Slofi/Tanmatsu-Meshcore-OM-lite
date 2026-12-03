@@ -36,6 +36,7 @@
 #include "mc_dm.h"
 #include "mc_identity.h"
 #include "mc_wire.h"
+#include "radio_plan.h"
 
 namespace meshcore {
 
@@ -141,10 +142,10 @@ uint32_t dmFloodTimeoutMillis(uint32_t airtime_ms);
 uint32_t dmDirectTimeoutMillis(uint32_t airtime_ms, uint8_t out_path_len);
 
 // The airtime those two rules want, estimated from the frame's length. The Tanmatsu's lora component (the C6) has
-// no getEstAirtimeFor(), so this is the SX1262 time-on-air formula at THIS radio's own numbers (core/radio_plan.h
-// kSloPlan: SF8, BW 62.5 kHz, CR 4/8, preamble 32, CRC on, LDRO off), in integer microseconds. It only has to be
-// right enough to size a timeout; the ACK still decides delivery.
-uint32_t dmAirtimeMillis(size_t frame_bytes);
+// no getEstAirtimeFor(), so this is the Semtech SX126x time-on-air formula at the CURRENT plan's numbers (SF, BW
+// with 62 = 62.5 kHz, CR, preamble, LDRO, CRC; implicit header, as the driver configures none), in integer
+// microseconds. It only has to be right enough to size a timeout; the ACK still decides delivery.
+uint32_t dmAirtimeMillis(size_t frame_bytes, const tm::RadioPlan& plan);
 
 // ---- the ACK packet -----------------------------------------------------------------------------------------
 // A plain ACK as Mesh.cpp:117-128 carries it: payload = the 4-byte crc, nothing else (the frame already says

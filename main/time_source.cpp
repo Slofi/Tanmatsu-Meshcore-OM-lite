@@ -13,6 +13,7 @@
 #include "nvs.h"
 
 #include "clock.h"
+#include "tz_apply.h"   // S534: the stored time zone, applied in a <time.h>-safe TU
 
 extern "C" {
 #include "bsp/rtc.h"
@@ -29,9 +30,9 @@ const char* TAG = "tm/clock";
 constexpr const char* kNvsNamespace = "mcid";
 constexpr const char* kNvsEpochKey  = "epoch";
 
-// central European time. The POSIX string is the one-timezone home: hour shifts are the C library's job, not ours.
-// (CET-1 = UTC+1 in winter, CEST in summer from the last Sunday of March to the last Sunday of October.)
-constexpr const char* kTimezone = "CET-1CEST,M3.5.0,M10.5.0/3";
+// S534: the POSIX time zone is a settings value now (main/radio_settings.cpp, NVS mcrad/tz); its default is
+// today's CET string, so a device that never chose a zone keeps exactly the clock it had. The C library does
+// the DST arithmetic: our only job is setenv+tzset at boot and when the Settings row changes.
 
 // What the radio task recorded: recent ADVERT time samples, which the main task snapshots and decides on
 // (core/clock.h owns the rules). The spinlock publishes the fixed-size table; the class of bug it keeps out
@@ -135,8 +136,7 @@ void localHhmmss(char* out, size_t n, uint32_t epoch) {
 }  // namespace
 
 void begin() {
-    setenv("TZ", kTimezone, 1);
-    tzset();
+    om::radiosettings::applyTimeZoneNow();
 
     uint32_t rtc = 0;
     const esp_err_t r = bsp_rtc_get_time(&rtc);

@@ -41,6 +41,7 @@
 #include "dm_send.h"    // S513/EST-436/439: compose, the PATH parser, the pending/ACK table and the retry rule
 #include "msg_outbox.h"  // S533 rR: the split-send outbox (pure state machine, host-tested)
 #include "radio_link.h"
+#include "radio_settings.h"   // S534: the user's path-hash size for every frame WE send
 #include "audio_out.h"     // S514/EST-450: the notification sounds (queue-only, never blocks this task)
 #include "settings.h"     // EST-445: the name rule and the advert-interval mapping (pure, host-tested)
 #include "sd_history.h"   // step 5: the chat history on the card
@@ -2389,7 +2390,7 @@ static int doText(size_t i, const char* sender, const char* text) {
     const meshcore::ScopePlan plan = meshcore::scopePlanFor(scopeStored, nullptr);
 
     uint8_t      frame[256];
-    const size_t n = meshcore::buildScopedChannelText(g_set.ch[i], ts, sender, text, meshcore::kFloodPathHashSize, plan, nullptr, frame,
+    const size_t n = meshcore::buildScopedChannelText(g_set.ch[i], ts, sender, text, om::radiosettings::pathHash(), plan, nullptr, frame,
                                                       sizeof(frame));
     if (n == 0) {
         ESP_LOGE(TAG, "tx: build failed (text too long? %u chars)", (unsigned)strlen(text));
@@ -2499,7 +2500,7 @@ static int doAdvert(const TxRequest& req) {
     const meshcore::AdvertRoute route =
         req.advert_zero_hop ? meshcore::AdvertRoute::ZeroHop : meshcore::AdvertRoute::Flood;
     const size_t n =
-        meshcore::advertBuild(g_id, ts, name, meshcore::kFloodPathHashSize, frame, sizeof(frame), route, posp);
+        meshcore::advertBuild(g_id, ts, name, om::radiosettings::pathHash(), frame, sizeof(frame), route, posp);
     if (n == 0) {
         ESP_LOGE(TAG, "advert: build failed (name too long for a position? invalid position?)");
         resolve(false);
@@ -2652,7 +2653,7 @@ bool queueDm(const uint8_t pub[32], const char* text) {
         seq = dmPush(g_dms, m);
     }
 
-    const uint32_t airtime = meshcore::dmAirtimeMillis(c.frame_len);
+    const uint32_t airtime = meshcore::dmAirtimeMillis(c.frame_len, om::radiosettings::plan());
     xSemaphoreTake(g_dm_lock, portMAX_DELAY);
     meshcore::dmPendingBegin(g_dm_pending, pub, seq, c.expected_ack,
                              c.flood ? meshcore::dmFloodTimeoutMillis(airtime)
@@ -2846,7 +2847,7 @@ bool dmTick() {
         return false;
     }
 
-    const uint32_t airtime = meshcore::dmAirtimeMillis(c.frame_len);
+    const uint32_t airtime = meshcore::dmAirtimeMillis(c.frame_len, om::radiosettings::plan());
     const uint32_t timeout = c.flood ? meshcore::dmFloodTimeoutMillis(airtime)
                                      : meshcore::dmDirectTimeoutMillis(airtime, path_len);
     // Rearm BEFORE queueing: the reply to this attempt can arrive before queueFrame() has even returned.
