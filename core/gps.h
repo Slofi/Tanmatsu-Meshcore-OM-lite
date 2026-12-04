@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: MIT
+// S535 round V: an EXTERNAL GPS (CATT UART or USB VCP) as My position's second source and as a clock.
+//
+// The Tanmatsu has no GPS inside (Nicolai: "GPS = external module"; WadaMesh shows none). This file is the PURE
+// half: NMEA-0183 line assembly, checksum, GGA / RMC / GSA / GSV, coordinate conversion, the auto-baud decision,
+// fix freshness, the position-source rule Filip chose, and the clock rule. The device glue (main/gps_link.cpp)
+// owns UART1, the USB host, NVS and the clock path; nothing here touches IDF, NVS, FreeRTOS or a UART.
+//
+// Filip's rule (2026-12-04): Map > Position source = Picked (default, today) or GPS. Source GPS: a FRESH fix
+// (valid, age <= 10 s) is My position; without one it FALLS BACK to the picked position, shown as "picked"; with
+// neither there is no position, shown as "waiting for GPS". A GPS fix NEVER overwrites the stored picked record.
+//
+// Talkers accepted: GP, GN, GL, GA, BD, GB, QZ (GPS, any-GNSS, GLONASS, Galileo, BeiDou, BeiDou, QZSS).
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "clock.h"   // om::clock::plausible: a GPS date is only a time if it could be one
+
+namespace om {
+namespace gps {
+
+// -------------------------------------------------------------------------------------------------- NMEA lines
+// A UART at the wrong baud delivers arbitrary bytes, so the assembler resynchronises at '$', strips CR/LF, and
+// drops a line longer than `cap` instead of writing past it (the overflow guard). A truncated line (no newline)
+// is never returned: it is still in the buffer.
+constexpr size_t kLineMax = 128;
+
+struct LineAssembler {
+    char     buf[kLineMax] = {};
+    size_t   len           = 0;
+    bool     overflow      = false;
+    uint32_t dropped       = 0;   // complete lines dropped by the overflow guard
+};
+
+// Returns 1 when `out` holds a complete line (NUL-terminated, no CR/LF), 0 for "no line yet", -1 for a complete
+// but over-long line that was DROPPED. `out` must have room for kLineMax bytes.
+int assemblerFeed(LineAssembler& a, uint8_t byte, char* out, size_t cap);
+void assemblerReset(LineAssembler& a);
+
+// XOR of every byte between '$' and '*' (exclusive), as NMEA defines it.
+uint8_t nmeaChecksum(const char* body, size_t len);
+
+// True when the line is "$...*HH" (with optional CR/LF) and HH equals the XOR. Hex is case-insensitive.
+bool nmeaChecksumOk(const char* line);
+
+// --------------------------------------------------------------------------------------------------- sentences
+struct Field {
+    const char* p = nullptr;
+    uint8_t     n = 0;
+};
+
+struct NmeaFields {
+    char    talker[3] = {};   // "GP", "GN", ...
+    char    type[4]   = {};   // "GGA", "RMC", ...
+    uint8_t count     = 0;
+    Field   field[32] = {};
+};
+
+// Validates the checksum and splits the body on ','. False for a bad checksum, an unknown talker, or a body with
+// more than 32 fields. A leading '$' is required; CR/LF is optional.
+bool parseNmea(const char* line, NmeaFields* out);
+
+// "4807.038" + 'N' -> 48117300 (48.1173 deg). Empty/blank, a wrong hemisphere, a missing decimal part, out of
+// range, or a coordinate that would be exactly 0,0 returns false: empty fields are NO DATA, never 0,0.
+bool parseCoordinate(const Field& value, char hemi, bool is_lat, int32_t* out_e6);
+
+// UTC date + time -> a Unix epoch. Validates the calendar (a bad date is not a time). Leap seconds (ss == 60)
+// are accepted and clamped to 59.
+bool utcEpoch(int year, int month, int day, int hour, int minute, int second, uint32_t* out);
+
+// ------------------------------------------------------------------------------------------------------- fixes
+struct Fix {
+    bool     pos_valid = false;   // a position from a GGA quality > 0 or an RMC status 'A'
+    int32_t  lat_e6    = 0;
+    int32_t  lon_e6    = 0;
+    uint8_t  quality   = 0;       // GGA field 6: 0 none, 1 GPS, 2 DGPS, ...
+    uint8_t  fix_type  = 0;       // GSA field 2: 1 none, 2 2D, 3 3D
+    uint8_t  sats      = 0;       // GGA field 7, else GSV "sats in view"
+    bool     hdop_valid = false;
+    uint16_t hdop_x10   = 0;      // 1.1 -> 11
+    bool     rmc_status_a = false;
+    bool     utc_valid    = false;
+    uint32_t utc_epoch    = 0;    // UTC date + time, as an epoch
+    uint32_t updated_ms   = 0;    // monotonic ms of the last VALID position
+};
+
+// Applies one complete line. Returns true only for a checksum-valid, known sentence of an accepted talker.
+// A GGA quality 0 or an RMC status 'V' clears pos_valid; it never leaves an old position looking fresh.
+bool applyNmea(Fix& fix, const char* line, uint32_t now_ms);
+
+constexpr uint32_t kFixMaxAgeMs = 10u * 1000u;
+
+// Unsigned subtraction: a 32-bit millisecond clock wrapping is normal on a device left running for weeks.
+inline bool fixFresh(const Fix& f, uint32_t now_ms) {
+    return f.pos_valid && (uint32_t)(now_ms - f.updated_ms) <= kFixMaxAgeMs;
+}
+
+inline uint32_t fixAgeS(const Fix& f, uint32_t now_ms) {
+    if (!f.pos_valid) return 0;
+    return (uint32_t)(now_ms - f.updated_ms) / 1000u;
+}
+
+// ---------------------------------------------------------------------------------------------- CATT pins
+// The CATT connector (official external-add-on-port pinout + catt.pdf; matches badge-bsp tanmatsu_hardware.h):
+// a 2x7 2.54 mm socket on the LEFT side. Only these pins may carry the GPS UART. Pin 6 (GPIO34) is NEVER offered:
+// it is both a P4 strapping pin (esp-idf-v6.0.2 gpio/esp32p4.inc:302, GPIO34-38) and the JTAG DETECT pin.
+// Pins 3/4 (GPIO12/13) are the I2C pair and carry launcher add-on detection at startup, so they are offered but
+// marked "CATT I2C". Pins 7..10 are normal GPIOs for us (JTAG only while DETECT is low, and they are not used by
+// this app today). CATT pin 1/14 is +3.3 V, 2/11/12 is GND; there is no 5 V and the 3.3 V budget is <= 1 A.
+struct CattPin {
+    uint8_t pin;    // the number printed on the connector
+    uint8_t gpio;   // the P4 GPIO
+    bool    i2c;    // pins 3/4: the CATT I2C pair
+};
+
+inline constexpr CattPin kCattPins[] = {
+    {3, 12, true}, {4, 13, true}, {5, 15, false}, {7, 4, false},
+    {8, 5, false}, {9, 2, false},  {10, 3, false},
+};
+inline constexpr int kCattPinCount = (int)(sizeof(kCattPins) / sizeof(kCattPins[0]));
+
+// The owner's wiring (Claude's defaults): RX = CATT pin 5 (GPIO15, the GPS's TX wire), TX = CATT pin 7
+// (GPIO4, the GPS's RX wire), baud Auto. GPIO34 is not in the table, so it can never be selected.
+inline constexpr uint8_t kCattDefaultRxGpio = 15;
+inline constexpr uint8_t kCattDefaultTxGpio = 4;
+
+constexpr bool cattGpioAllowed(uint32_t gpio) {
+    for (int i = 0; i < kCattPinCount; ++i)
+        if (kCattPins[i].gpio == gpio) return true;
+    return false;
+}
+
+// Every choice row's label: "Pin 5 · GPIO15" / "Pin 3 · GPIO12 (CATT I2C)".
+inline const char* cattPinLabel(int index, char* out, size_t cap) {
+    if (out == nullptr || cap == 0) return "";
+    if (index < 0 || index >= kCattPinCount) {
+        snprintf(out, cap, "not set");
+        return out;
+    }
+    const CattPin& p = kCattPins[index];
+    snprintf(out, cap, "Pin %u \xC2\xB7 GPIO%u%s", (unsigned)p.pin, (unsigned)p.gpio,
+             p.i2c ? " (CATT I2C)" : "");
+    return out;
+}
+
+// ------------------------------------------------------------------------------------------ position source
+enum class Source : uint8_t { Off = 0, Uart = 1, Usb = 2 };   // the GPS transport's Source row
+enum class Origin : uint8_t { None = 0, Picked = 1, Gps = 2 };
+
+struct Position {
+    bool    set    = false;
+    int32_t lat_e6 = 0;
+    int32_t lon_e6 = 0;
+};
+
+struct Effective {
+    Position pos;
+    Origin   origin           = Origin::None;
+    bool     waiting_for_gps  = false;
+    uint32_t fix_age_s        = 0;   // GPS only: whole seconds since the fresh fix landed
+};
+
+// Filip's rule, exactly: GPS chosen + a fresh fix = GPS; otherwise the picked record if one is set; otherwise no
+// position. `waiting_for_gps` is the third state's wording ("waiting for GPS"), not a guessed place.
+Effective choosePosition(bool gps_choice, Source transport, const Position& picked, const Fix& fix,
+                         uint32_t now_ms);
+
+// "46.051 N" / "14.506 E": three decimals, the ticket's Settings form.
+void formatCoordinate3(char* out, size_t cap, int32_t e6, bool is_lat);
+
+// The Settings value: "46.051 N 14.506 E · GPS 3 s", "… · picked", "waiting for GPS", or "Not set".
+const char* positionValueText(char* out, size_t cap, const Effective& eff, uint32_t now_ms);
+
+// The GPS section's Status row: "Off", "UART pins not set", "No data", "No fix, 5 sats in view",
+// "3D fix, 9 sats, HDOP 1.1". `have_data` means any checksum-valid sentence has ever arrived.
+const char* statusText(char* out, size_t cap, Source transport, bool pins_set, bool have_data, const Fix& fix,
+                       uint32_t now_ms);
+
+// ----------------------------------------------------------------------------------------------- auto baud
+// Auto tries 9600, 38400, 115200, 4800, 57600 and keeps the first that gives 2 checksum-valid sentences within
+// 2 s. After 10 s of silence a locked port re-detects. Manual baud bypasses this entirely.
+constexpr uint8_t  kAutoBaudCount       = 5;
+constexpr uint32_t kAutoBaudCandidates[kAutoBaudCount] = {9600, 38400, 115200, 4800, 57600};
+constexpr uint32_t kAutoBaudWindowMs    = 2000;
+constexpr uint32_t kAutoBaudSilenceMs   = 10000;
+
+enum class AutoBaudResult : uint8_t { None = 0, Retune = 1 };
+
+struct AutoBaud {
+    bool     enabled       = false;
+    bool     locked        = false;
+    uint8_t  index         = 0;
+    uint8_t  good          = 0;
+    uint32_t window_start  = 0;
+    uint32_t last_good_ms  = 0;
+    uint32_t baud          = kAutoBaudCandidates[0];
+};
+
+void autoBaudBegin(AutoBaud& a, uint32_t now_ms);
+inline uint32_t autoBaudCandidate(const AutoBaud& a) { return kAutoBaudCandidates[a.index % kAutoBaudCount]; }
+
+// One complete line's checksum result. Retune means the caller must set autoBaudCandidate() on the wire.
+AutoBaudResult autoBaudSentence(AutoBaud& a, bool checksum_ok, uint32_t now_ms);
+
+// Called when no line arrives (the silence re-detect) and to advance the 2 s window.
+AutoBaudResult autoBaudTick(AutoBaud& a, uint32_t now_ms);
+
+// -------------------------------------------------------------------------------------------------- clock
+// From a valid RMC (status A, date + time) when the clock is unset or off by more than 2 s, at most once per 60 s.
+constexpr uint32_t kClockGapS        = 2;
+constexpr uint32_t kClockMinPeriodS  = 60;
+
+struct ClockPlan {
+    bool     set   = false;
+    uint32_t epoch = 0;
+};
+
+ClockPlan clockPlan(const Fix& fix, bool clock_plausible, uint32_t clock_now, uint32_t now_mono_s,
+                    bool last_set_valid, uint32_t last_set_mono_s);
+
+}  // namespace gps
+}  // namespace om

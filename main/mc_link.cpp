@@ -33,7 +33,8 @@
 #include "mc_identity.h"
 #include "mc_crypto.h"
 #include "mc_wire.h"
-#include "map_link.h"    // S526 rC: loadMyPosition() — the position an advert may carry (mcset/mylat/mylon)
+#include "map_link.h"    // S526 rC: the picked My position record (mcset/mylat/mylon)
+#include "gps_link.h"    // S535 V: the EFFECTIVE position at send time (GPS fix or picked)
 #include "channel_scope.h"   // S513/EST-440: per-channel flood scope, ported from the L2's S509
 #include "channel_admin.h"    // S514/EST-446: add/rename/remove a channel, and the safe NVS rewrite
 #include "mc_dm.h"      // S513/EST-433/434: TXT_MSG open + the two reply frames
@@ -2452,7 +2453,7 @@ static int doAdvert(const TxRequest& req) {
     const meshcore::AdvertPosition* posp = nullptr;
     if (req.advert_share_position) {
         om::map::MyPosition mp;
-        if (om::maplink::loadMyPosition(&mp) && mp.set) {
+        if (om::gpslink::effective(&mp, nullptr) && mp.set) {
             pos.lat_e6       = mp.lat_e6;
             pos.lon_e6       = mp.lon_e6;
             pos.has_position = true;

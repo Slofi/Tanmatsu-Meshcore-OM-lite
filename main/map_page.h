@@ -73,6 +73,7 @@ struct MapView {
     bool    my_set         = false;
     int32_t my_lat_e6      = 0;
     int32_t my_lon_e6      = 0;
+    bool    my_gps         = false;   // S535 V: the marker's label says which source it is
     bool    show_my_centre = false;
     // S526 rB: PICK MODE. The centre crosshair gets the steady (not 2 s) centre mark, the top edge says what
     // Enter does, and the hint bar carries only move/zoom/save/cancel. The panel is closed, so it is full width.

@@ -10,6 +10,9 @@ idf_component_register(
          # The clock's RULES (S502): what time to believe at boot, when a peer's authenticated timestamp wins,
          # and how the advert timestamp is floored. Host-tested, because a wrong decision here fails silently.
          "clock.cpp"
+         # S535 round V: the external GPS's pure NMEA-0183 parser, auto-baud, freshness / position-source and
+         # clock rules. Host-tested (test/host/test_gps.cpp).
+         "gps.cpp"
          # The store the pages read (S502, step 4): contacts by public key + the message ring.
          "mc_store.cpp"
          # Chat history records, in the L2's format (S502, step 5).
@@ -105,3 +108,6 @@ idf_component_register(
     INCLUDE_DIRS "." "ed25519" "${CMAKE_CURRENT_LIST_DIR}/../../firmware/src"
     REQUIRES mbedtls
 )
+
+# S535 round V: size, for the same reason as main/CMakeLists.txt (-Os is a compile option, not a size limit).
+target_compile_options(${COMPONENT_LIB} PRIVATE -Os)

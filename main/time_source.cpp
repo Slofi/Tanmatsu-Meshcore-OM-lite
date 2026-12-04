@@ -2,6 +2,7 @@
 #include "time_source.h"
 
 #include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
 #include <sys/time.h>
 #include <time.h>
@@ -113,8 +114,23 @@ void isoUtc(char* out, size_t n, uint32_t epoch) {
     time_t    t = (time_t)epoch;
     struct tm tm_utc;
     gmtime_r(&t, &tm_utc);
-    snprintf(out, n, "%04d-%02d-%02d %02d:%02d:%02dZ", tm_utc.tm_year + 1900, tm_utc.tm_mon + 1,
-             tm_utc.tm_mday, tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
+    // A fixed 32-byte shape first, then a bounded copy: GCC's -Os format-truncation analysis cannot prove the
+    // struct tm fields fit a caller's 24-byte buffer, and a blanket -Wno does not belong in this tree.
+    int year = tm_utc.tm_year + 1900;
+    if (year < 0) year = 0;
+    if (year > 9999) year = 9999;
+    const unsigned mon = (unsigned)(tm_utc.tm_mon + 1) % 100u;
+    const unsigned day = (unsigned)tm_utc.tm_mday % 100u;
+    const unsigned hh  = (unsigned)tm_utc.tm_hour % 100u;
+    const unsigned mm  = (unsigned)tm_utc.tm_min % 100u;
+    const unsigned ss  = (unsigned)tm_utc.tm_sec % 100u;
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%04d-%02u-%02u %02u:%02u:%02uZ", year, mon, day, hh, mm, ss);
+    if (n > 0) {
+        const size_t k = strlen(tmp) < n - 1 ? strlen(tmp) : n - 1;
+        memcpy(out, tmp, k);
+        out[k] = '\0';
+    }
 }
 
 // Local time, for the status bar and for a log line a human reads.
@@ -187,6 +203,52 @@ void begin() {
     }
 
     if (s.epoch != 0 && om::clock::shouldPersist(s.epoch, stored)) storeEpoch(s.epoch);
+}
+
+bool setFromGps(uint32_t epoch) {
+    if (!om::clock::plausible(epoch)) {
+        ESP_LOGW(TAG, "GPS clock: refusing an implausible time (%u)", (unsigned)epoch);
+        return false;
+    }
+    // S501: the advert timestamp is floored by mcid/advts, and this must NEVER lower it. The floor is only
+    // written when an advert is sent (core/clock.h::advertFloor takes the max), but a GPS time behind it would
+    // still make the NEXT advert's `now` pointlessly old; refusing here keeps the whole timeline monotonic.
+    uint32_t advts = 0;
+    {
+        nvs_handle_t h;
+        if (nvs_open(kNvsNamespace, NVS_READONLY, &h) == ESP_OK) {
+            (void)nvs_get_u32(h, "advts", &advts);
+            nvs_close(h);
+        }
+    }
+    const uint32_t floor = advts > g_stored ? advts : g_stored;
+    if (om::clock::plausible(floor) && epoch < floor) {
+        char gps_iso[24], floor_iso[24];
+        isoUtc(gps_iso, sizeof(gps_iso), epoch);
+        isoUtc(floor_iso, sizeof(floor_iso), floor);
+        ESP_LOGW(TAG, "GPS clock: %s is behind the stored/advert floor %s; NOT moving the clock back",
+                 gps_iso, floor_iso);
+        return false;
+    }
+
+    const uint32_t old = systemNow();
+    char old_iso[24], new_iso[24], old_local[8], new_local[8];
+    if (om::clock::plausible(old)) isoUtc(old_iso, sizeof(old_iso), old);
+    else snprintf(old_iso, sizeof(old_iso), "unset");
+    isoUtc(new_iso, sizeof(new_iso), epoch);
+    localHhmm(old_local, sizeof(old_local), old);
+    localHhmm(new_local, sizeof(new_local), epoch);
+
+    setSystemTime(epoch);
+    // The CH32 RTC is the clock that survives a power loss: give it the GPS time too.
+    if (bsp_rtc_set_time(epoch) == ESP_OK) {
+        rememberRtc(epoch);
+    } else {
+        ESP_LOGW(TAG, "GPS clock: could not set the coprocessor RTC");
+    }
+    storeEpoch(epoch);
+    ESP_LOGI(TAG, "clock: GPS set %s (%s local) -> %s (%s local)", old_iso, old_local, new_iso, new_local);
+    return true;
 }
 
 void noteAdvert(uint32_t ts, const uint8_t* pub_key, size_t len) {

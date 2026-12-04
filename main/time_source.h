@@ -19,6 +19,11 @@ namespace time_source {
 // and say so. Also sets the timezone. Needs badge-bsp initialised and NVS mounted; call once.
 void begin();
 
+// S535 round V: a valid GPS RMC (status A, date + time) sets the SAME clock path: the system clock, the CH32 RTC
+// and the NVS floor, logged old -> new. It NEVER lowers the monotonic advert floor (mcid/advts, S501): a GPS time
+// behind that floor is refused, and a time behind the stored floor is refused too.
+bool setFromGps(uint32_t epoch);
+
 // The radio task: record an authenticated timestamp we received. A verified ADVERT carries the public key
 // that signed it, which is what makes two independent witnesses possible; a channel TEXT has no such key
 // (its MAC only proves the channel key, and that key can be public), so it is recorded and never counts

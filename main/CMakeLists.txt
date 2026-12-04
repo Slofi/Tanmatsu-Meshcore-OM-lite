@@ -47,6 +47,8 @@ idf_component_register(
         "bright_store.cpp"
         # S526 rC: the REAL Wi-Fi probe task behind the status bar's Wi-Fi icon (rule in core/status_bar.h).
         "wifi_status.cpp"
+        # S535 round V: the external GPS — UART1 on CATT, USB host/VCP, one mutex-protected snapshot, clock.
+        "gps_link.cpp"
     INCLUDE_DIRS
         "."
     # The six Tanmatsu faces (tools/mkfonts.py -> main/fonts/*.bin, decoded by font.cpp).
@@ -75,10 +77,16 @@ idf_component_register(
         sdmmc
         vfs
         esp_driver_usb_serial_jtag   # S530 P9: only log key/map lines when a host is on the USB console
+        esp_driver_uart              # S535 round V: UART1 for the external GPS
         wear_levelling   # S515/EST-464: /int is the launcher's locfd partition mounted with wear levelling
         core
         ${extra_requires}
 )
+
+# S535 round V: the GPS + USB host pushed the image past the launcher's 2 MiB ota slot. Size-optimise ONLY our
+# own app component (not the SDK, not a partition table, not a size limit): the UI code is not in a hot loop that
+# needs -Og. This is a compile option, not an sdkconfig size setting.
+target_compile_options(${COMPONENT_LIB} PRIVATE -Os)
 
 # TEMP (S499): panel calibration build — flip to 0 to get the normal Launcher back.
 set(TM_CALIBRATION 0)

@@ -10,6 +10,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "launcher_page.h"
+#include "gps_link.h"   // S535 round V: the EFFECTIVE My position (GPS or picked)
 #include "map_link.h"
 #include "map_pack.h"     // worldPxXForLon/worldPxYForLat: the raw projection for path points
 #include "mc_link.h"      // StoreLock: the node table and the HEARD ring are written by the radio task
@@ -439,7 +440,7 @@ bool traceQueueRow(const mc::RxRow& r, uint32_t start_ms) {
     // cached in map_link (no flash read here), exactly as main.cpp:3247 reads it for the draw. The build has no
     // default arguments any more, so this cannot silently fall back to "no me".
     om::map::MyPosition mp;
-    om::maplink::loadMyPosition(&mp);
+    (void)om::gpslink::effective(&mp, nullptr);
     if (!tracePrepareRoute(mc::contacts(), r, mp.set, mp.lat_e6, mp.lon_e6, &route)) {
         ESP_LOGD("tm/map", "trace: %08lx has fewer than 2 positioned points, not animated", (unsigned long)r.fp);
         return false;
@@ -1035,6 +1036,12 @@ void drawMap(Screen& s, const MapView& v) {
                     s.disc(kMapAreaX + mx, kMapAreaY + my, 3, (uint16_t)kBg);
                     s.ring(kMapAreaX + mx, kMapAreaY + my, 7, 2, (uint16_t)kAcc);
                     s.disc(kMapAreaX + mx, kMapAreaY + my, 1, (uint16_t)kAcc);
+                    // S535 V: "every place that shows My position says which it is". The marker carries it too.
+                    const char* tag = v.my_gps ? "me \xC2\xB7 GPS" : "me \xC2\xB7 picked";
+                    const int ly = kMapAreaY + my - 17;
+                    drawText(s, Face::Hint, kMapAreaX + mx + 10,
+                             textBaseline(s, Face::Hint, ly < kMapAreaY ? kMapAreaY : ly, 14), tag,
+                             (uint16_t)kAcc);
                 }
             }
             // S525 r3: the dots and rings ABOVE markers and labels (L2's two-pass order).

@@ -65,6 +65,7 @@ extern "C" {
 #include "sd_history.h"          // step 5: chat history on the card
 #include <unistd.h>
 #include "map_link.h"            // step 6: the map pack on the card
+#include "gps_link.h"            // S535 round V: external GPS (CATT UART / USB), effective My position
 #include "map_page.h"            // step 6: the Map page
 #include "map_focus.h"           // S524 r8: the Map focus/key routing (pure, host-tested)
 #include "rx_menu.h"             // S524 r8: the transmission menu / hop list / Details sheet text
@@ -595,7 +596,26 @@ enum : uint16_t {
 // S535 round U: everything staged here is RAM only. Nothing touches NVS or the radio until Apply.
 tm::RadioStaged g_radio_staged;
 bool            g_radio_freq_edit = false;   // the shared text page is open on Frequency
-enum class RadioPickKind : uint8_t { None = 0, Bandwidth, Spreading, Coding, TxPower, PathHash };
+enum class RadioPickKind : uint8_t { None = 0, Bandwidth, Spreading, Coding, TxPower, PathHash,
+                                     GpsPosition, GpsSource, GpsRx, GpsTx, GpsBaud };
+
+// S535 round V: the GPS row ids. Two ranges so no id can collide with a radio row, a sound event or a MAP pack.
+enum : uint16_t {
+    kMapRowPosSource = 23,   // MAP › Position source (Picked / GPS)
+    kGpsRowSource    = 400,  // GPS › Source (Off / UART / USB)
+    kGpsRowRx,
+    kGpsRowTx,
+    kGpsRowBaud,
+    kGpsRowStatus,
+    kGpsRowPosition,
+    kGpsRowLastFix,
+    kGpsRowClock,
+};
+
+inline bool isGpsPick(RadioPickKind k) {
+    return k == RadioPickKind::GpsPosition || k == RadioPickKind::GpsSource ||
+           k == RadioPickKind::GpsRx || k == RadioPickKind::GpsTx || k == RadioPickKind::GpsBaud;
+}
 RadioPickKind g_radio_pick_kind   = RadioPickKind::None;
 int           g_radio_pick_focus  = 0;
 int           g_radio_pick_scroll = 0;
@@ -796,6 +816,11 @@ RadioPickKind radioPickKindForRow(uint16_t id) {
         case kSetRowRadioCoding:    return RadioPickKind::Coding;
         case kSetRowTxPower:        return RadioPickKind::TxPower;
         case kSetRowPathHash:       return RadioPickKind::PathHash;
+        case kMapRowPosSource:      return RadioPickKind::GpsPosition;
+        case kGpsRowSource:         return RadioPickKind::GpsSource;
+        case kGpsRowRx:             return RadioPickKind::GpsRx;
+        case kGpsRowTx:             return RadioPickKind::GpsTx;
+        case kGpsRowBaud:           return RadioPickKind::GpsBaud;
         default:                    return RadioPickKind::None;
     }
 }
@@ -807,8 +832,133 @@ const char* radioPickRowHint(tm::Core&, const tm::SettingRow& row) {
     return row.id < (uint16_t)n ? items[row.id].hint : "";
 }
 
+// S535 round V: the SAME shared pop-up, for the four GPS choice rows and MAP › Position source. The values are
+// the ticket's: Source Off / UART (CATT) / USB; Picked / GPS; the seven CATT pins (pin 6 is never in the table);
+// and Auto / the five fixed rates. Auto is FIRST here; the detector's own try order is core/gps.h.
+constexpr uint32_t kGpsBaudChoices[] = {0, 4800, 9600, 38400, 57600, 115200};
+constexpr int      kGpsBaudChoiceCount = (int)(sizeof(kGpsBaudChoices) / sizeof(kGpsBaudChoices[0]));
+
+int gpsPickCount(RadioPickKind k) {
+    switch (k) {
+        case RadioPickKind::GpsPosition: return 2;
+        case RadioPickKind::GpsSource:   return 3;
+        case RadioPickKind::GpsRx:
+        case RadioPickKind::GpsTx:       return om::gps::kCattPinCount;
+        case RadioPickKind::GpsBaud:     return kGpsBaudChoiceCount;
+        default:                         return 0;
+    }
+}
+
+int gpsPickCurrent(RadioPickKind k) {
+    const om::gpslink::Settings& g = om::gpslink::settings();
+    switch (k) {
+        case RadioPickKind::GpsPosition: return g.pos_choice ? 1 : 0;
+        case RadioPickKind::GpsSource:   return (int)g.source;
+        case RadioPickKind::GpsRx:
+            for (int i = 0; i < om::gps::kCattPinCount; ++i)
+                if (om::gps::kCattPins[i].gpio == g.rx_gpio) return i;
+            return -1;
+        case RadioPickKind::GpsTx:
+            for (int i = 0; i < om::gps::kCattPinCount; ++i)
+                if (om::gps::kCattPins[i].gpio == g.tx_gpio) return i;
+            return -1;
+        case RadioPickKind::GpsBaud:
+            for (int i = 0; i < kGpsBaudChoiceCount; ++i)
+                if (kGpsBaudChoices[i] == g.baud) return i;
+            return -1;
+        default: return -1;
+    }
+}
+
+const char* gpsPickTitle(RadioPickKind k) {
+    switch (k) {
+        case RadioPickKind::GpsPosition: return "Position source";
+        case RadioPickKind::GpsSource:   return "GPS source";
+        case RadioPickKind::GpsRx:       return "GPS RX pin";
+        case RadioPickKind::GpsTx:       return "GPS TX pin";
+        case RadioPickKind::GpsBaud:     return "GPS baud";
+        default:                         return "";
+    }
+}
+
+const char* gpsPickLabel(RadioPickKind k, int i, char* out, size_t cap) {
+    switch (k) {
+        case RadioPickKind::GpsPosition: return i == 1 ? "GPS" : "Picked";
+        case RadioPickKind::GpsSource:
+            return i == 0 ? "Off" : (i == 1 ? "UART (CATT)" : "USB");
+        case RadioPickKind::GpsRx:
+        case RadioPickKind::GpsTx: return om::gps::cattPinLabel(i, out, cap);
+        case RadioPickKind::GpsBaud:
+            if (i == 0) return "Auto";
+            snprintf(out, cap, "%u", (unsigned)kGpsBaudChoices[i]);
+            return out;
+        default: return "";
+    }
+}
+
+const char* gpsPickHint(RadioPickKind k, int i) {
+    switch (k) {
+        case RadioPickKind::GpsPosition:
+            return i == 1 ? "fresh fix; falls back to picked" : "stored on this device (default)";
+        case RadioPickKind::GpsSource:
+            return i == 0 ? "nothing initialised" : (i == 1 ? "UART1 on the CATT pins" : "host + VCP; power only here");
+        case RadioPickKind::GpsRx:
+            if (i >= 0 && i < om::gps::kCattPinCount && om::gps::kCattPins[i].i2c)
+                return "CATT I2C";
+            return "normal GPIO; pin 6 never offered";
+        case RadioPickKind::GpsTx:
+            if (i >= 0 && i < om::gps::kCattPinCount && om::gps::kCattPins[i].i2c)
+                return "CATT I2C";
+            return "normal GPIO; pin 6 never offered";
+        case RadioPickKind::GpsBaud:
+            return i == 0 ? "tries 9600, 38400, 115200, 4800, 57600" : "fixed rate";
+        default: return "";
+    }
+}
+
+const char* gpsPickRowHint(tm::Core&, const tm::SettingRow& row) {
+    return gpsPickHint(g_radio_pick_kind, (int)row.id);
+}
+
+void buildGpsPickRows() {
+    g_radio_pick_count = 0;
+    const int n      = gpsPickCount(g_radio_pick_kind);
+    const int cur    = gpsPickCurrent(g_radio_pick_kind);
+    static char labels[8][40];
+    for (int i = 0; i < n && i < 8; ++i) {
+        tm::SettingRow r;
+        r.kind           = tm::SettingKind::Action;
+        r.id             = (uint16_t)i;
+        r.label          = gpsPickLabel(g_radio_pick_kind, i, labels[i], sizeof(labels[i]));
+        r.value          = (i == cur) ? "current" : "";
+        r.read_row_hint  = gpsPickRowHint;
+        g_radio_pick_rows[g_radio_pick_count++] = r;
+    }
+}
+
+bool gpsPickApply(RadioPickKind k, int i) {
+    switch (k) {
+        case RadioPickKind::GpsPosition: return om::gpslink::setPositionChoice(i == 1);
+        case RadioPickKind::GpsSource:   return om::gpslink::setSource((uint8_t)i);
+        case RadioPickKind::GpsRx:
+            if (i < 0 || i >= om::gps::kCattPinCount) return false;
+            return om::gpslink::setRxPin(om::gps::kCattPins[i].gpio);
+        case RadioPickKind::GpsTx:
+            if (i < 0 || i >= om::gps::kCattPinCount) return false;
+            return om::gpslink::setTxPin(om::gps::kCattPins[i].gpio);
+        case RadioPickKind::GpsBaud:
+            if (i < 0 || i >= kGpsBaudChoiceCount) return false;
+            return om::gpslink::setBaud(kGpsBaudChoices[i]);
+        default: return false;
+    }
+}
+
 void buildRadioPickRows() {
     g_radio_pick_count = 0;
+    if (isGpsPick(g_radio_pick_kind)) {
+        buildGpsPickRows();
+        return;
+    }
     int n = 0;
     const tm::RadioPickItem* items = tm::radioPickItems(radioPickFromKind(g_radio_pick_kind), &n);
     const tm::RadioPlan plan = radioShownPlan();
@@ -841,6 +991,17 @@ void openRadioPicker(RadioPickKind kind) {
     g_radio_pick_kind = kind;
     g_radio_pick_scroll = 0;
     buildRadioPickRows();
+    if (isGpsPick(kind)) {
+        int focus = gpsPickCurrent(kind);
+        if (focus < 0) focus = 0;
+        if (focus >= g_radio_pick_count) focus = g_radio_pick_count > 0 ? g_radio_pick_count - 1 : 0;
+        g_radio_pick_focus = focus;
+        constexpr int kPickerRowH = 28;
+        constexpr int kPickerBodyH = 286;
+        if ((focus + 1) * kPickerRowH > kPickerBodyH)
+            g_radio_pick_scroll = (focus + 1) * kPickerRowH - kPickerBodyH;
+        return;
+    }
     const tm::RadioPlan plan = radioShownPlan();
     const int current = tm::radioPickCurrentIndex(radioPickFromKind(kind), plan,
                                                   om::radiosettings::txPower(),
@@ -1353,12 +1514,15 @@ void mapCycleStartZoom(tm::Core&, const tm::SettingRow&) {
     if (!om::maplink::setMapStartZoom((uint8_t)next)) om::ui::noticeSet("Start zoom not saved", 3000);
 }
 
-// S525 r4: "Not set" or "46.05123, 14.50567". The value is local only; it never enters an advert.
+// S535 round V: the EFFECTIVE My position, with which source it is ("· GPS 3 s" / "· picked" /
+// "waiting for GPS"). Enter still edits the PICKED record; a GPS fix never overwrites it.
 const char* mapMyPositionValue(tm::Core&) {
-    static char buf[40];
-    om::map::MyPosition p;
-    om::maplink::loadMyPosition(&p);
-    return om::map::myPositionText(buf, sizeof(buf), p);
+    static char buf[56];
+    return om::gpslink::positionText(buf, sizeof(buf));
+}
+
+const char* mapPositionSourceValue(tm::Core&) {
+    return om::gpslink::settings().pos_choice ? "GPS" : "Picked";
 }
 
 // S534 round T: one row per discovered pack. The size text is the same form the old fixed rows used (MB / GB);
@@ -1406,7 +1570,7 @@ void mapTogglePack(tm::Core&, const tm::SettingRow& row) {
         om::ui::noticeSet(p.on ? "Map pack switched off" : "Map pack switched on", 3000);
 }
 
-constexpr int kMapPackValueRows = 3 + om::map::kMaxMapPacks + 1;
+constexpr int kMapPackValueRows = 4 + om::map::kMaxMapPacks + 1;   // S535 V: + Position source
 tm::SettingRow g_map_rows[kMapPackValueRows];
 char           g_map_pack_label[om::map::kMaxMapPacks][48];
 
@@ -1421,6 +1585,10 @@ int buildMapRows() {
     // S525 r4: Action, because Enter raises the sheet (Set to the map centre / Clear when set / Cancel).
     g_map_rows[n++] = tm::SettingRow(tm::SettingKind::Action, kMapRowMyPosition, "My position", "",
                                      mapMyPositionValue, nullptr);
+    // S535 round V, Filip: "My position should be able to choose picked position or GPS position."
+    // Enter opens the shared picker; the choice is NVS mcgps/pos (0 Picked, the default, 1 GPS).
+    g_map_rows[n++] = tm::SettingRow(tm::SettingKind::Action, kMapRowPosSource, "Position source", "",
+                                     mapPositionSourceValue, nullptr);
 
     const int packs = om::maplink::packCount();
     for (int i = 0; i < packs && n < kMapPackValueRows - 1; ++i) {
@@ -1439,6 +1607,69 @@ int buildMapRows() {
     }
     return n;
 }
+// ---- S535 round V: the GPS section -----------------------------------------------------------------------
+// Source Off is the default and initialises nothing. The four choice rows use the SAME shared pop-up as the
+// RADIO rows (radioPickKindForRow above); the four info rows read the live snapshot, never a stored copy.
+const char* gpsSourceValue(tm::Core&) {
+    const uint8_t src = om::gpslink::settings().source;
+    return src == 0 ? "Off" : (src == 1 ? "UART (CATT)" : "USB");
+}
+
+const char* gpsRxValue(tm::Core&) {
+    static char buf[40];
+    return om::gpslink::pinLabelForGpio(om::gpslink::settings().rx_gpio, buf, sizeof(buf));
+}
+
+const char* gpsTxValue(tm::Core&) {
+    static char buf[40];
+    return om::gpslink::pinLabelForGpio(om::gpslink::settings().tx_gpio, buf, sizeof(buf));
+}
+
+const char* gpsBaudValue(tm::Core&) {
+    static char buf[12];
+    const uint32_t b = om::gpslink::settings().baud;
+    if (b == 0) return "Auto";
+    snprintf(buf, sizeof(buf), "%u", (unsigned)b);
+    return buf;
+}
+
+const char* gpsStatusValue(tm::Core&) {
+    static char buf[64];
+    return om::gpslink::statusText(buf, sizeof(buf));
+}
+
+const char* gpsPositionValue(tm::Core&) {
+    static char buf[56];
+    return om::gpslink::positionText(buf, sizeof(buf));
+}
+
+const char* gpsLastFixValue(tm::Core&) {
+    static char buf[24];
+    om::gps::Fix fix;
+    bool        have = false;
+    om::gpslink::snapshot(&fix, &have);
+    if (!have) return "No data";
+    if (!fix.pos_valid) return "never";
+    snprintf(buf, sizeof(buf), "%u s", (unsigned)om::gps::fixAgeS(fix, (uint32_t)(esp_timer_get_time() / 1000)));
+    return buf;
+}
+
+const char* gpsClockValue(tm::Core&) {
+    static char buf[16];
+    return om::gpslink::lastClockSetText(buf, sizeof(buf));
+}
+
+static const tm::SettingRow kOmGpsRows[] = {
+    {tm::SettingKind::Action, kGpsRowSource, "Source", "", gpsSourceValue, nullptr},
+    {tm::SettingKind::Action, kGpsRowRx, "UART RX pin", "", gpsRxValue, nullptr},
+    {tm::SettingKind::Action, kGpsRowTx, "UART TX pin", "", gpsTxValue, nullptr},
+    {tm::SettingKind::Action, kGpsRowBaud, "Baud", "", gpsBaudValue, nullptr},
+    {tm::SettingKind::Info, kGpsRowStatus, "Status", "", gpsStatusValue, nullptr},
+    {tm::SettingKind::Info, kGpsRowPosition, "Position", "", gpsPositionValue, nullptr},
+    {tm::SettingKind::Info, kGpsRowLastFix, "Last fix age", "", gpsLastFixValue, nullptr},
+    {tm::SettingKind::Info, kGpsRowClock, "Clock (last GPS set)", "", gpsClockValue, nullptr},
+};
+
 // ---- S514/EST-453: the RPTR section ----------------------------------------------------------------------
 // Part 1 changes nothing on a repeater, so the section carries only the two local rules: whether a password may
 // be remembered (the L2's On, its default) and one way to forget them all. "Forget all" raises the shared sheet.
@@ -1602,7 +1833,7 @@ char        g_chat_add_key[64];
 char        g_chat_title[48];
 tm::SettingRow       g_chat_tab_rows[meshcore::kMaxChannels + 2];
 tm::SettingRow       g_chat_sub_rows[6];
-tm::SettingsSection  g_om_sections[4];
+tm::SettingsSection  g_om_sections[5];
 tm::SettingsSection  g_chat_sub_sections[1];
 
 // S514/EST-447: the NODES list sub-page. Like the CHAT rows, it is rebuilt on every draw from the live table,
@@ -1813,7 +2044,9 @@ const tm::SettingsSection* omLiteSettings(tm::Core&, int* count) {
     const int map_n = buildMapRows();
     g_om_sections[2] = tm::SettingsSection("MAP", g_map_rows, map_n);
     g_om_sections[3] = tm::SettingsSection("RPTR", kOmRptrRows, 2);
-    if (count != nullptr) *count = 4;
+    g_om_sections[4] = tm::SettingsSection("GPS", kOmGpsRows,
+                                           (int)(sizeof(kOmGpsRows) / sizeof(kOmGpsRows[0])));
+    if (count != nullptr) *count = 5;
     return g_om_sections;
 }
 
@@ -2294,6 +2527,10 @@ extern "C" void app_main(void) {
     // S506: the map is only fast because the P4's hardware JPEG codec does the tiles. Prove at boot that it agrees
     // with the software decoder, which is the one whose pixels were checked on the glass in S503.
     if (g_sd_mounted) om::maplink::verifyDecoders(46.15, 14.99);
+    // S535 round V: the external GPS. Source Off (the default) initialises nothing: no UART driver, no USB host,
+    // no port power. UART starts UART1 on the stored CATT pins; USB starts the host and the port's boost supply.
+    drawStartScreen("Starting the GPS...");
+    om::gpslink::begin();
 
     // ---- the core: one owner, the registry, the router
     static tm::Core core;
@@ -2549,6 +2786,9 @@ extern "C" void app_main(void) {
     bool     map_follow_seen_set = false;
     int32_t  map_follow_lat_e6  = 0;
     int32_t  map_follow_lon_e6  = 0;
+    // S535 V: a GPS fix moves continuously; FOLLOW re-centres at most once a second AND only when the marker
+    // moved >= 2 SCREEN px, so a stationary GPS does not repaint the map for noise.
+    uint32_t map_follow_last_centre_ms = 0;
     // The one wording for "there is nothing to follow" (2.5 s). Local only: it names a Settings row, not a place.
     static const char* const kMapNoMyPos = "My position is not set: Settings \xE2\x80\xBA MAP \xE2\x80\xBA My position";
     // The last-position write's state: the monotonic ms of the last successful write (0 = none this boot) and
@@ -2826,7 +3066,9 @@ extern "C" void app_main(void) {
                                          strcmp(g_radio_pick_rows[i].value, "(current)") == 0);
             }
             om::ui::RadioPickerView pv;
-            pv.title  = tm::radioPickTitle(radioPickFromKind(g_radio_pick_kind));
+            pv.title  = isGpsPick(g_radio_pick_kind)
+                            ? gpsPickTitle(g_radio_pick_kind)
+                            : tm::radioPickTitle(radioPickFromKind(g_radio_pick_kind));
             pv.items  = pick_items;
             pv.count  = g_radio_pick_count;
             pv.focus  = g_radio_pick_focus;
@@ -4243,6 +4485,19 @@ extern "C" void app_main(void) {
         map_view_changed = true;
         return true;
     };
+    // S535 V: would centring on `my` move the view by at least `min_px` on screen? The comparison is between the
+    // current top-left and the target top-left at the same zoom, so it is the marker's real pixel movement.
+    auto mapCentreMoved = [&](const om::map::MyPosition& my, int z2, int w, int min_px) -> bool {
+        if (!my.set) return false;
+        int64_t tx = 0, ty = 0;
+        mapPlaceAt((double)my.lat_e6 / 1000000.0, (double)my.lon_e6 / 1000000.0, z2, w, om::ui::kMapAreaH, &tx,
+                   &ty);
+        const int64_t dx = tx > map_wx ? tx - map_wx : map_wx - tx;
+        const int64_t dy = ty > map_wy ? ty - map_wy : map_wy - ty;
+        const int     sx = (int)om::map::zoomWorldToScreen(z2, dx);
+        const int     sy = (int)om::map::zoomWorldToScreen(z2, dy);
+        return sx >= min_px || sy >= min_px;
+    };
     // THE START VIEW (S529 N1, T5 of S534 round T): the decision is core/map_settings.h::startCentreForMaps,
     // host-tested; this only performs it. My position / Last position keep their saved place; an explicit
     // Ljubljana stays Ljubljana; only the old FALLBACK to Ljubljana moves to the first ON pack with known bounds.
@@ -4259,7 +4514,7 @@ extern "C" void app_main(void) {
         const int  saved_whole = om::map::zoomWholeFloor(z2);
         const bool saved_ok = om::maplink::loadLastView(&saved) &&
                               om::map::startViewFromSaved(saved, saved_whole, w, om::ui::kMapAreaH, &sx, &sy);
-        om::maplink::loadMyPosition(&my);
+        (void)om::gpslink::effective(&my, nullptr);
         om::map::PackStart pack_start;
         const bool          pack_ok = om::maplink::firstOnPackStart(&pack_start);
         const om::map::StartCentre sc =
@@ -4291,26 +4546,43 @@ extern "C" void app_main(void) {
     // the view or raised the notice, so the caller repaints.
     auto mapFollowSync = [&]() -> bool {
         om::map::MyPosition my;
-        om::maplink::loadMyPosition(&my);
+        (void)om::gpslink::effective(&my, nullptr);
         const bool moved = (my.set != map_follow_seen_set) ||
                            (my.set && (my.lat_e6 != map_follow_lat_e6 || my.lon_e6 != map_follow_lon_e6));
         const om::ui::MapFollow st = om::ui::mapFollowPosition(map_follow, my.set, moved);
         const bool was_on = map_follow;
         map_follow          = st.follow;
-        map_follow_seen_set = my.set;
-        map_follow_lat_e6   = my.lat_e6;
-        map_follow_lon_e6   = my.lon_e6;
         bool repaint = false;
         if (was_on && !st.follow && !my.set) {
             om::ui::noticeSet(kMapNoMyPos, 2500);
             ESP_LOGI(TAG, "map: follow off, My position cleared");
             repaint = true;
         }
-        if (st.centre && mapCentreMy(my, map_z2, om::ui::mapDrawW(map_panel_open))) {
-            char ztext[8];
-            om::map::zoomText(map_z2, ztext, sizeof(ztext));
-            ESP_LOGI(TAG, "map: follow re-centred at %s", ztext);   // no coordinates: local only
-            repaint = true;
+        const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        if (st.centre) {
+            const int  w     = om::ui::mapDrawW(map_panel_open);
+            const bool due   = map_follow_last_centre_ms == 0 ||
+                               (uint32_t)(now_ms - map_follow_last_centre_ms) >= 1000u;
+            // S535 V: at most once a second, and only when the marker moved >= 2 px. While neither holds, the
+            // seen point stays OLD on purpose, so the movement is still there at the next eligible second.
+            if (due && mapCentreMoved(my, map_z2, w, 2)) {
+                if (mapCentreMy(my, map_z2, w)) {
+                    map_follow_last_centre_ms = now_ms == 0 ? 1 : now_ms;
+                    map_follow_seen_set = my.set;
+                    map_follow_lat_e6   = my.lat_e6;
+                    map_follow_lon_e6   = my.lon_e6;
+                    char ztext[8];
+                    om::map::zoomText(map_z2, ztext, sizeof(ztext));
+                    ESP_LOGI(TAG, "map: follow re-centred at %s", ztext);   // no coordinates: local only
+                    repaint = true;
+                }
+            }
+            // A move under 2 px is NOT recorded: the next eligible second compares against the LAST CENTRE,
+            // so 1 px/s accumulates until it is worth a repaint instead of being forgotten each second.
+        } else {
+            map_follow_seen_set = my.set;
+            map_follow_lat_e6   = my.lat_e6;
+            map_follow_lon_e6   = my.lon_e6;
         }
         return repaint;
     };
@@ -4347,10 +4619,12 @@ extern "C" void app_main(void) {
         mv.panel_open    = map_panel_open;
         // S525 r4: the manual position (cached; no flash read on a draw) and the 2 s 'p' centre mark.
         om::map::MyPosition myp;
-        om::maplink::loadMyPosition(&myp);
+        om::gps::Origin     my_origin = om::gps::Origin::None;
+        (void)om::gpslink::effective(&myp, &my_origin);
         mv.my_set    = myp.set;
         mv.my_lat_e6 = myp.lat_e6;
         mv.my_lon_e6 = myp.lon_e6;
+        mv.my_gps    = my_origin == om::gps::Origin::Gps;
         const uint32_t mynow = (uint32_t)(esp_timer_get_time() / 1000);
         mv.show_my_centre = map_my_centre_until_ms != 0 &&
                             (int32_t)(mynow - map_my_centre_until_ms) < 0;
@@ -4520,7 +4794,7 @@ extern "C" void app_main(void) {
             // Settings › MAP › Start zoom is a WHOLE level, so z2 is even here.
             map_z2 = 2 * (int)om::maplink::mapStartZoom();
             om::map::MyPosition mp;
-            om::maplink::loadMyPosition(&mp);
+            (void)om::gpslink::effective(&mp, nullptr);
             if (mp.set) {
                 mapPlaceAt((double)mp.lat_e6 / 1000000.0, (double)mp.lon_e6 / 1000000.0, map_z2,
                            om::ui::kMapAreaW, om::ui::kMapAreaH, &map_wx, &map_wy);
@@ -4685,7 +4959,7 @@ extern "C" void app_main(void) {
         }
         om::map::MyPosition pos;
         const bool with_pos =
-            om::mc::advertSharePosition() && om::maplink::loadMyPosition(&pos) && pos.set;
+            om::mc::advertSharePosition() && om::gpslink::effective(&pos, nullptr) && pos.set;
         g_confirm_target  = ConfirmTarget::Advert;
         snprintf(g_confirm_title, sizeof(g_confirm_title), "Send advert");
         snprintf(g_confirm_text, sizeof(g_confirm_text),
@@ -6705,7 +6979,18 @@ extern "C" void app_main(void) {
                             } else if (k == tm::Key::Enter && g_radio_pick_focus >= 0 &&
                                        g_radio_pick_focus < g_radio_pick_count) {
                                 const tm::SettingRow& prow = g_radio_pick_rows[g_radio_pick_focus];
-                                if (prow.id != kRadioPickCustomId) {
+                                if (isGpsPick(g_radio_pick_kind)) {
+                                    // S535 round V: the SAME pop-up, applied through gps_link's NVS setters.
+                                    const bool ok = gpsPickApply(g_radio_pick_kind, (int)prow.id);
+                                    if (!ok) {
+                                        om::ui::noticeSet(g_radio_pick_kind == RadioPickKind::GpsRx ||
+                                                                  g_radio_pick_kind == RadioPickKind::GpsTx
+                                                              ? "RX and TX must be different CATT pins"
+                                                              : "GPS setting not saved",
+                                                          3000);
+                                    }
+                                    g_radio_pick_kind = RadioPickKind::None;
+                                } else if (prow.id != kRadioPickCustomId) {
                                     int pn = 0;
                                     const tm::RadioPickItem* pitems =
                                         tm::radioPickItems(radioPickFromKind(g_radio_pick_kind), &pn);
@@ -7582,7 +7867,7 @@ extern "C" void app_main(void) {
                         // HEARD row's badge uses, so the sheet and the row never disagree.
                         if (r->hops > 0) {
                             om::map::MyPosition myp;
-                            om::maplink::loadMyPosition(&myp);
+                            (void)om::gpslink::effective(&myp, nullptr);
                             om::mc::RxPathResult p;
                             d.placed = om::mc::resolveRxPath(om::mc::contacts(), r->path, r->hops, r->hash_size,
                                                              &p, myp.set, myp.lat_e6, myp.lon_e6)
@@ -7958,7 +8243,7 @@ extern "C" void app_main(void) {
                                 // S529 N2: zooming KEEPS follow and zooms ABOUT My position: the new zoom's
                                 // centre is My position again (clamped like every other move).
                                 om::map::MyPosition my;
-                                om::maplink::loadMyPosition(&my);
+                                (void)om::gpslink::effective(&my, nullptr);
                                 const om::ui::MapFollow st = om::ui::mapFollowZoom(map_follow, my.set);
                                 map_follow = st.follow;
                                 if (st.centre) {
@@ -7998,7 +8283,7 @@ extern "C" void app_main(void) {
                                 // stored nothing moves and FOLLOW stays OFF: the notice names the Settings row
                                 // (2.5 s, the ticket's wording) instead of guessing a place.
                                 om::map::MyPosition my;
-                                om::maplink::loadMyPosition(&my);
+                                (void)om::gpslink::effective(&my, nullptr);
                                 const om::ui::MapFollow st = om::ui::mapFollowCentre(my.set);
                                 map_follow = st.follow;
                                 if (st.notice_unset) {
@@ -8009,6 +8294,8 @@ extern "C" void app_main(void) {
                                     map_follow_seen_set = my.set;
                                     map_follow_lat_e6   = my.lat_e6;
                                     map_follow_lon_e6   = my.lon_e6;
+                                    map_follow_last_centre_ms =
+                                        (uint32_t)(esp_timer_get_time() / 1000) | 1u;
                                     map_my_centre_until_ms =
                                         (uint32_t)(esp_timer_get_time() / 1000) + 2000u;
                                     om::ui::noticeSet("Following my position", 1500);
@@ -8713,6 +9000,8 @@ extern "C" void app_main(void) {
             // S502: apply a time the radio task heard (and correct the CH32 RTC / store the floor), then show it.
             // S525: the floor is an NVS write; no NEW write after the goodbye has started.
             if (!powering_off) om::time_source::service();
+            // S535 round V: freshness first-fix/fix-lost logs, the minute summary, and the GPS clock rule.
+            if (!powering_off && om::gpslink::service()) dirty = true;
             snprintf(view.clock, sizeof(view.clock), "%s", om::time_source::hhmm());
             if (strcmp(old_clock, view.clock) != 0 || strcmp(old_right, view.right_head) != 0 ||
                 old_batt != view.battery_pct || old_charging != view.charging)
@@ -8915,6 +9204,14 @@ extern "C" void app_main(void) {
                 mask = om::ui::statusIconMask(unread_ch, unread_dm, om::mc::contactsFreshCount(om::mc::contacts()));
             }
             om::ui::statusIconsSet(mask);
+            // S535 round V: the GPS cell is drawn while Source != Off; dim = no data/no fix, lit = a fresh fix.
+            {
+                om::gps::Fix gfix;
+                bool        ghave = false;
+                om::gpslink::snapshot(&gfix, &ghave);
+                om::ui::statusBarGpsSet(om::gpslink::sourceOn(),
+                                        om::gps::fixFresh(gfix, (uint32_t)(esp_timer_get_time() / 1000)));
+            }
             // S515/EST-468 / S516/EST-477: the LED rule reads the SAME unread total as the Chat icon, plus the
             // battery facts the power LED emulates and whether our C6 link is up. The task polls these every
             // 25 ms, so the main loop never does an LED write itself. S516/EST-479: the Settings page flag ends a

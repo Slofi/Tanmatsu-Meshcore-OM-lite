@@ -525,6 +525,28 @@ void drawCardPlate(Screen& s, int x, int y, int w, int h, int radius, int thickn
 
 void drawChargeBolt(Screen& s, int x, int y, uint16_t c);   // S526 rE, defined below drawStatusBar
 
+// S535 round V: set once per main-loop pass. Fixed slot 112 px, right of the two notification icons (66, 88):
+// one appearing or going never moves the clock, the radio, the battery or the gear. PLAN.md:123 said the cell is
+// not drawn while no module is present; an external GPS on CATT (or USB) IS the module now.
+bool g_gps_visible = false;
+bool g_gps_lit     = false;
+
+void statusBarGpsSet(bool visible, bool lit) {
+    g_gps_visible = visible;
+    g_gps_lit     = lit;
+}
+
+// A 13 x 13 satellite: a square body, one wing left and one right, and a dot in the body. The hint face has no
+// satellite glyph, so this is drawn as strokes like the battery and the Wi-Fi arcs.
+void drawGpsStatusIcon(Screen& s, int cx, int cy, uint16_t ink) {
+    s.frame(cx - 3, cy - 3, 7, 7, 1, ink);
+    s.px(cx, cy, ink);
+    s.fillRect(cx - 8, cy - 2, 4, 4, ink);
+    s.fillRect(cx + 5, cy - 2, 4, 4, ink);
+    s.vline(cx - 1, cy - 8, cy - 5, ink);
+    s.vline(cx + 1, cy - 8, cy - 5, ink);
+}
+
 void drawStatusBar(Screen& s, const char* clock, int battery_pct, bool charging) {
     const int W = kTmW;
     s.fillRect(0, 0, W, kTmStatusH, kBar);
@@ -537,6 +559,7 @@ void drawStatusBar(Screen& s, const char* clock, int battery_pct, bool charging)
     if ((g_status_icons & kStatusIconChat) != 0) drawChatStatusIcon(s, kStatusIconCx0, icon_cy, kAcc);
     if ((g_status_icons & kStatusIconNode) != 0)
         drawNodeStatusIcon(s, kStatusIconCx0 + kStatusIconPitch, icon_cy, kAcc);
+    if (g_gps_visible) drawGpsStatusIcon(s, 112, icon_cy, g_gps_lit ? (uint16_t)kAcc : (uint16_t)kDimmer);
 
     int right = W - kTmPad;
     // S526 rC (Filip): the "o" gear placeholder is gone, and so is its 26 px slot. The right end of the bar

@@ -13,3 +13,9 @@ dependencies:
   # decoder is a supported one rather than something we maintain. The L2 uses JPEGDEC; the pack format is
   # identical, only the decoder differs per platform.
   espressif/esp_jpeg: "=1.0.5"
+  # S535 round V: the USB host + CDC-ACM class driver and the three VCP chip drivers. In IDF v6.0.2 the USB
+  # host library is NOT in-tree; cdc_acm depends on the registry component espressif/usb (^1.0.0).
+  espressif/usb_host_cdc_acm: "=2.4.1"
+  espressif/usb_host_ch34x_vcp: "=2.2.1"
+  espressif/usb_host_cp210x_vcp: "=2.2.0"
+  espressif/usb_host_ftdi_vcp: "=2.1.1"

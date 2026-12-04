@@ -32,6 +32,10 @@ struct HintItem {
 // are gone.
 void drawStatusBar(Screen& s, const char* clock, int battery_pct, bool charging);
 
+// S535 round V: the GPS cell. Drawn while Position source != Off; dim = no data / no fix, lit = a fresh fix.
+// The callers only publish the two facts once per loop pass (main.cpp reads main/gps_link.cpp's snapshot).
+void statusBarGpsSet(bool visible, bool lit);
+
 // Page-head band: title left, right-hand text right, and the line under it. Returns the y of the line.
 int drawPageHead(Screen& s, const char* title, const char* right_text);
 
