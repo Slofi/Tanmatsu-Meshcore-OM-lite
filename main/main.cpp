@@ -601,7 +601,7 @@ enum class RadioPickKind : uint8_t { None = 0, Bandwidth, Spreading, Coding, TxP
 
 // S535 round V: the GPS row ids. Two ranges so no id can collide with a radio row, a sound event or a MAP pack.
 enum : uint16_t {
-    kMapRowPosSource = 23,   // MAP › Position source (Picked / GPS)
+    kMapRowPosSource = 83,   // MAP › Position source (Picked / GPS). S535 v146: was 23 = a SOUND event id (20..26)
     kGpsRowSource    = 400,  // GPS › Source (Off / UART / USB)
     kGpsRowRx,
     kGpsRowTx,
@@ -1487,11 +1487,11 @@ static const tm::SettingRow kOmNodesRows[] = {
 
 // ---- S514/EST-447: the MAP section --------------------------------------------------------------------
 enum : uint16_t {
-    kMapRowStartPos = 20,
+    kMapRowStartPos = 80,   // S535 v146: was 20, inside the SOUND event range 20..26 (guard: test/host/row_id_guard.py)
     kMapRowStartZoom,
     kMapRowMyPosition,   // S525 r4: the manual position (local only, never sent)
     // S534 round T: the discovered pack rows; id = kMapRowPackBase + index in maplink's name-sorted list.
-    kMapRowPackBase = 40,
+    kMapRowPackBase = 90,   // S535 v146: was 40 = kSetRowWifiBoot; packs now 90..97
 };
 
 const char* mapStartPositionValue(tm::Core&) {

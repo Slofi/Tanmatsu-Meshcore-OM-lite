@@ -16,6 +16,8 @@ if bad=$(grep -rnE '\b(FIL|FF_DIR)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*
     exit 1
 fi
 echo "fatfs-init guard: ok"
+# S535 (Claude): Settings row ids unique across sections (see the script's header).
+python3 row_id_guard.py ../../main/main.cpp ../../core/sound_events.h ../../core/map_packs.h
 
 CXX="${CXX:-g++}"
 CC="${CC:-gcc}"
