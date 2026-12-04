@@ -74,6 +74,9 @@ struct SettingRow {
   // S534 round T: a hint that also sees the ROW, for one MAP pack per row (which folder's area). At the very end
   // for the same reason; wins over read_hint when set.
   SettingsValueRowFn read_row_hint = nullptr;
+  // S535 round U: draw this row's VALUE in the accent/gold colour (a staged-but-not-applied RADIO value).
+  // Optional and last, so every existing initialiser keeps its meaning.
+  SettingsFlagFn read_accent = nullptr;
 
   constexpr SettingRow() = default;
   constexpr SettingRow(SettingKind k, uint16_t i, const char* l, const char* v = "",

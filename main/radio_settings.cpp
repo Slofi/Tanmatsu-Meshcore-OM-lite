@@ -311,6 +311,54 @@ bool setPreset(int index) {
   return true;
 }
 
+bool setPlan(const tm::RadioPlan& in) {
+  tm::RadioPlan p = in;
+  int8_t power;
+  taskENTER_CRITICAL(&s_mux);
+  power = s_power;
+  taskEXIT_CRITICAL(&s_mux);
+  // The plan's power is the user's own TX-power setting, never part of a staged frequency edit.
+  p.power_dbm = power;
+  if (p.sf >= 5 && p.sf <= 12) p = tm::radio_plan_normalised(p);
+  if (!tm::radio_plan_valid(p)) {
+    ESP_LOGE(TAG, "staged radio plan is outside the chip's limits; nothing changed");
+    return false;
+  }
+
+  nvs_handle_t h;
+  if (nvs_open(kNamespace, NVS_READWRITE, &h) != ESP_OK) return false;
+  // ONE write set: every version-1 key the loader reads (no new key), then one commit.
+  esp_err_t r = nvs_set_u8(h, kVerKey, kVer);
+  if (r == ESP_OK) r = nvs_set_u8(h, "preset", 0xFF);   // Custom: the values no longer match a stored title
+  if (r == ESP_OK) r = nvs_set_u32(h, "freq", p.freq_hz);
+  if (r == ESP_OK) r = nvs_set_u16(h, "bw", p.bw_khz);
+  if (r == ESP_OK) r = nvs_set_u8(h, "sf", p.sf);
+  if (r == ESP_OK) r = nvs_set_u8(h, "cr", p.cr);
+  if (r == ESP_OK) r = nvs_set_u8(h, "sync", p.sync_word);
+  if (r == ESP_OK) r = nvs_set_u16(h, "pre", p.preamble);
+  if (r == ESP_OK) r = nvs_set_u16(h, "ramp", p.ramp_us);
+  if (r == ESP_OK) r = nvs_set_u8(h, "crc", p.crc ? 1 : 0);
+  if (r == ESP_OK) r = nvs_set_u8(h, "ldro", p.ldro ? 1 : 0);
+  if (r == ESP_OK) r = nvs_set_u8(h, "boost", p.rx_boost ? 1 : 0);
+  if (r == ESP_OK) r = nvs_set_i8(h, "pwr", power);
+  if (r == ESP_OK) r = nvs_commit(h);
+  nvs_close(h);
+  if (r != ESP_OK) {
+    ESP_LOGE(TAG, "radio plan: NVS write failed (%s); the old values stay", esp_err_to_name(r));
+    return false;
+  }
+
+  const bool radio_started = radio::started();
+  taskENTER_CRITICAL(&s_mux);
+  s_plan         = p;
+  s_preset_index = -1;
+  markChangedLocked(true, radio_started);   // the chip's config changed; ONE push on the radio task
+  taskEXIT_CRITICAL(&s_mux);
+  ESP_LOGI(TAG, "radio plan -> %.3f MHz bw %u sf %u cr 4/%u (mcrad, one write set)",
+           (double)p.freq_hz / 1000000.0, (unsigned)p.bw_khz, (unsigned)p.sf, (unsigned)p.cr);
+  return true;
+}
+
 bool setTxPower(int dbm) {
   if (dbm < -9 || dbm > 22) return false;
   nvs_handle_t h;

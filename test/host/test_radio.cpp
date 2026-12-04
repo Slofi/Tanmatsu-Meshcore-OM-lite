@@ -8,6 +8,7 @@
 #include <string.h>
 #include <type_traits>
 
+#include "radio_edit.h"
 #include "radio_presets.h"
 #include "radio_plan.h"
 #include "settings.h"
@@ -15,6 +16,16 @@
 #include "../../main/radio_settings.h"
 
 namespace {
+
+using tm::radioApplySheetText;
+using tm::radioBwValueLabel;
+using tm::radioFrequencyDraftAccepts;
+using tm::radioFrequencyFromText;
+using tm::radioFrequencyText;
+using tm::radioPickCurrentIndex;
+using tm::radioPickItems;
+using tm::radioPlanApplyStaged;
+using tm::radioStagedPresetName;
 
 int g_checks = 0;
 int g_failures = 0;
@@ -440,6 +451,171 @@ void test_time_zones() {
   checkZoneIndex(14, "Vietnam / Thailand", ZoneWant{19, 0, 19, 0});
 }
 
+void test_round_u_frequency_text() {
+  printf("test  round U: typed frequency -> Hz (edges, comma, decimals, 915 warning)\n");
+  uint32_t hz = 0;
+  bool w915 = false;
+  CHECK_EQ((int)radioFrequencyFromText("869.618", &hz, &w915), (int)tm::RadioFreqParse::Ok);
+  CHECK_EQ(hz, 869618000u);
+  CHECK_EQ(w915, 0);
+  CHECK_EQ((int)radioFrequencyFromText("869.6", &hz, &w915), (int)tm::RadioFreqParse::Ok);
+  CHECK_EQ(hz, 869600000u);
+  CHECK_EQ((int)radioFrequencyFromText("869", &hz, &w915), (int)tm::RadioFreqParse::Ok);
+  CHECK_EQ(hz, 869000000u);
+  // A comma is refused, never read as a decimal point.
+  CHECK_EQ((int)radioFrequencyFromText("869,618", &hz, &w915), (int)tm::RadioFreqParse::Syntax);
+  CHECK_EQ((int)radioFrequencyFromText("870.001", &hz, &w915), (int)tm::RadioFreqParse::Range);
+  CHECK_EQ((int)radioFrequencyFromText("901.999", &hz, &w915), (int)tm::RadioFreqParse::Range);
+  CHECK_EQ((int)radioFrequencyFromText("902.000", &hz, &w915), (int)tm::RadioFreqParse::Ok);
+  CHECK_EQ(hz, 902000000u);
+  CHECK_EQ(w915, 1);
+  CHECK_EQ((int)radioFrequencyFromText("915.000", &hz, &w915), (int)tm::RadioFreqParse::Ok);
+  CHECK_EQ(w915, 1);
+  CHECK_EQ((int)radioFrequencyFromText("928.000", &hz, &w915), (int)tm::RadioFreqParse::Ok);
+  CHECK_EQ(hz, 928000000u);
+  CHECK_EQ((int)radioFrequencyFromText("928.001", &hz, &w915), (int)tm::RadioFreqParse::Range);
+  CHECK_EQ((int)radioFrequencyFromText("863.000", &hz, &w915), (int)tm::RadioFreqParse::Ok);
+  CHECK_EQ((int)radioFrequencyFromText("870.000", &hz, &w915), (int)tm::RadioFreqParse::Ok);
+  CHECK_EQ((int)radioFrequencyFromText("", &hz, &w915), (int)tm::RadioFreqParse::Empty);
+  CHECK_EQ((int)radioFrequencyFromText("abc", &hz, &w915), (int)tm::RadioFreqParse::Syntax);
+  CHECK_EQ((int)radioFrequencyFromText("869.6180", &hz, &w915), (int)tm::RadioFreqParse::Syntax);
+
+  CHECK(radioFrequencyDraftAccepts("869.61", '8'));
+  CHECK(!radioFrequencyDraftAccepts("869.618", '8'));
+  CHECK(radioFrequencyDraftAccepts("869", '.'));
+  CHECK(!radioFrequencyDraftAccepts("869.618", '.'));
+  CHECK(!radioFrequencyDraftAccepts("869", ','));
+  CHECK(!radioFrequencyDraftAccepts("869", 'a'));
+  CHECK(!radioFrequencyDraftAccepts("", '.'));
+
+  char text[20];
+  radioFrequencyText(869618000u, text, sizeof(text));
+  CHECK_STR(text, "869.618");
+  radioFrequencyText(915800000u, text, sizeof(text));
+  CHECK_STR(text, "915.800");
+}
+
+void test_round_u_staged_preset() {
+  printf("test  round U: staged set -> preset name (exact match only)\n");
+  const tm::RadioPlan base = tm::kSloPlan;
+  tm::RadioStaged s;
+  char name[40];
+
+  radioStagedPresetName(base, -1, s, name, sizeof(name));
+  CHECK_STR(name, "EU/UK (Narrow)");
+  CHECK_EQ(s.any(), 0);
+
+  // The owner's plan with one changed value is Custom, not a near miss.
+  s.sf_set = true;
+  s.sf = 7;
+  radioStagedPresetName(base, -1, s, name, sizeof(name));
+  CHECK_STR(name, "Custom");
+  CHECK_EQ(s.any(), 1);
+
+  // Exactly EU/UK (Deprecated) reads its own title.
+  s = tm::RadioStaged{};
+  s.freq_set = true;
+  s.freq_hz = 869525000u;
+  s.bw_set = true;
+  s.bw_khz = 250u;
+  s.sf_set = true;
+  s.sf = 11u;
+  s.cr_set = true;
+  s.cr = 5u;
+  radioStagedPresetName(base, -1, s, name, sizeof(name));
+  CHECK_STR(name, "EU/UK (Deprecated)");
+  const tm::RadioPlan applied = tm::radioPlanApplyStaged(base, s);
+  CHECK_EQ(applied.preamble, 16u);   // MeshCore's rule follows the staged SF
+  CHECK_EQ(applied.ldro, 0);
+
+  // A staged value equal to the live one is still an exact match.
+  s = tm::RadioStaged{};
+  s.freq_set = true;
+  s.freq_hz = base.freq_hz;
+  radioStagedPresetName(base, -1, s, name, sizeof(name));
+  CHECK_STR(name, "EU/UK (Narrow)");
+}
+
+void test_round_u_apply_sheet() {
+  printf("test  round U: the Apply sheet names only the changed values, plus the 915 line\n");
+  const tm::RadioPlan base = tm::kSloPlan;
+  tm::RadioStaged s;
+  s.freq_set = true;
+  s.freq_hz = 869525000u;
+  s.sf_set = true;
+  s.sf = 7u;
+  char text[224];
+  radioApplySheetText(base, s, text, sizeof(text));
+  CHECK(strstr(text, "869.618 -> 869.525 MHz") != nullptr);
+  CHECK(strstr(text, "SF8 -> SF7") != nullptr);
+  CHECK(strstr(text, "BW") == nullptr);
+  CHECK(strstr(text, "CR") == nullptr);
+  CHECK(strstr(text, "Nodes on other settings will not hear you.") != nullptr);
+  CHECK(strstr(text, "915 MHz band") == nullptr);
+
+  s = tm::RadioStaged{};
+  s.freq_set = true;
+  s.freq_hz = 915800000u;
+  radioApplySheetText(base, s, text, sizeof(text));
+  CHECK(strstr(text, "869.618 -> 915.800 MHz") != nullptr);
+  CHECK(strstr(text, "915 MHz band: only for 915 MHz hardware; not allowed in the EU.") != nullptr);
+  CHECK(strstr(text, "Nodes on other settings") == nullptr);
+}
+
+void test_round_u_picker_lists() {
+  printf("test  round U: the five picker lists, their current index and a custom bandwidth\n");
+  int n = 0;
+  const tm::RadioPickItem* bw = tm::radioPickItems(tm::RadioPick::Bandwidth, &n);
+  CHECK_EQ(n, 10);
+  CHECK_EQ(bw[0].value, 7);
+  CHECK_STR(bw[0].label, "7.8 kHz");
+  CHECK_EQ(bw[2].value, 15);
+  CHECK_STR(bw[2].label, "15.6 kHz");
+  CHECK_EQ(bw[6].value, 62);
+  CHECK_STR(bw[6].label, "62.5 kHz");
+  CHECK_EQ(bw[9].value, 500);
+  CHECK_STR(bw[9].label, "500 kHz");
+
+  const tm::RadioPickItem* sf = tm::radioPickItems(tm::RadioPick::Spreading, &n);
+  CHECK_EQ(n, 8);
+  CHECK_EQ(sf[0].value, 5);
+  CHECK_EQ(sf[7].value, 12);
+  CHECK_STR(sf[3].label, "SF8");
+
+  const tm::RadioPickItem* cr = tm::radioPickItems(tm::RadioPick::Coding, &n);
+  CHECK_EQ(n, 4);
+  CHECK_EQ(cr[0].value, 5);
+  CHECK_EQ(cr[3].value, 8);
+  CHECK_STR(cr[3].label, "4/8");
+
+  const tm::RadioPickItem* tx = tm::radioPickItems(tm::RadioPick::TxPower, &n);
+  CHECK_EQ(n, 32);
+  CHECK_EQ(tx[0].value, -9);
+  CHECK_EQ(tx[31].value, 22);
+  CHECK_STR(tx[31].label, "22 dBm");
+
+  const tm::RadioPickItem* ph = tm::radioPickItems(tm::RadioPick::PathHash, &n);
+  CHECK_EQ(n, 3);
+  CHECK_EQ(ph[0].value, 1);
+  CHECK_EQ(ph[2].value, 3);
+  CHECK(strstr(ph[1].hint, "MeshCore 1.14+") != nullptr);
+  CHECK(strstr(ph[2].hint, "MeshCore 1.14+") != nullptr);
+
+  const tm::RadioPlan owner = tm::kSloPlan;
+  CHECK_EQ(tm::radioPickCurrentIndex(tm::RadioPick::Bandwidth, owner, 22, 2), 6);
+  CHECK_EQ(tm::radioPickCurrentIndex(tm::RadioPick::Spreading, owner, 22, 2), 3);
+  CHECK_EQ(tm::radioPickCurrentIndex(tm::RadioPick::Coding, owner, 22, 2), 3);
+  CHECK_EQ(tm::radioPickCurrentIndex(tm::RadioPick::TxPower, owner, 22, 2), 31);
+  CHECK_EQ(tm::radioPickCurrentIndex(tm::RadioPick::PathHash, owner, 22, 2), 1);
+
+  tm::RadioPlan custom = owner;
+  custom.bw_khz = 100;   // stored by an older/future build: not in the list
+  CHECK_EQ(tm::radioPickCurrentIndex(tm::RadioPick::Bandwidth, custom, 22, 2), -1);
+  char label[20];
+  tm::radioBwValueLabel(100, label, sizeof(label));
+  CHECK_STR(label, "100 kHz");
+}
+
 }  // namespace
 
 int main() {
@@ -452,6 +628,10 @@ int main() {
   test_path_hash();
   test_validation();
   test_time_zones();
+  test_round_u_frequency_text();
+  test_round_u_staged_preset();
+  test_round_u_apply_sheet();
+  test_round_u_picker_lists();
 
   printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

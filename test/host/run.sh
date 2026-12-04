@@ -365,7 +365,7 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$MENTIONSASAN"
 # wrong TZ string both print got/want and fail.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
     test_radio.cpp time_zone_probe.cpp \
-    ../../core/radio_presets.cpp ../../core/radio_plan.cpp \
+    ../../core/radio_edit.cpp ../../core/radio_presets.cpp ../../core/radio_plan.cpp \
     -o "$RADIO"
 "$RADIO"
 

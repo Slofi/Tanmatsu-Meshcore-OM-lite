@@ -80,6 +80,7 @@ extern "C" {
 #include "radio_link.h"          // step 3a: the only path to the SX1262
 #include "radio_plan.h"          // step 3a: the numbers, host-tested in core/
 #include "radio_presets.h"       // S534: MeshCore's 27 presets + the migration rule (pure)
+#include "radio_edit.h"          // S535 U: staged plan, typed frequency and the five picker lists (pure)
 #include "radio_settings.h"      // S534: the live plan / TX power / path hash / time zone (NVS)
 #include "time_zones.h"          // S534: the POSIX time-zone list (pure)
 #include "screen.h"
@@ -582,7 +583,25 @@ enum : uint16_t {
     kSetRowTxPower,
     kSetRowPathHash,
     kSetRowTimeZone,
+    // S535 round U: the editable RADIO rows and the two staged-change actions.
+    kSetRowRadioFreq,
+    kSetRowRadioBandwidth,
+    kSetRowRadioSpreading,
+    kSetRowRadioCoding,
+    kSetRowRadioApply,
+    kSetRowRadioDiscard,
 };
+
+// S535 round U: everything staged here is RAM only. Nothing touches NVS or the radio until Apply.
+tm::RadioStaged g_radio_staged;
+bool            g_radio_freq_edit = false;   // the shared text page is open on Frequency
+enum class RadioPickKind : uint8_t { None = 0, Bandwidth, Spreading, Coding, TxPower, PathHash };
+RadioPickKind g_radio_pick_kind   = RadioPickKind::None;
+int           g_radio_pick_focus  = 0;
+int           g_radio_pick_scroll = 0;
+constexpr uint16_t kRadioPickCustomId = 0xFFFF;
+tm::SettingRow g_radio_pick_rows[33];
+int            g_radio_pick_count = 0;
 
 static char gset_name[32], gset_pub[32], gset_adv[8], gset_freq[24], gset_bw[16];
 static char gset_sf[12], gset_cr[12], gset_tx[12], gset_hash[8];
@@ -601,21 +620,42 @@ const char* gsetAdvert(tm::Core&) {
              tm::advertIntervalLabel(tm::advertIntervalFromSeconds(om::mc::advertIntervalSeconds())));
     return gset_adv;
 }
+// S535 U: the live plan with the RAM-only staged fields applied. Every RADIO getter reads THIS, so a
+// staged value is visible while the radio still has the old one; Apply is the only path to NVS.
+const tm::RadioPlan radioShownPlan() {
+    return tm::radioPlanApplyStaged(om::radiosettings::plan(), g_radio_staged);
+}
+bool gsetFrequencyGold(tm::Core&) {
+    const tm::RadioPlan live = om::radiosettings::plan();
+    return g_radio_staged.freq_set && g_radio_staged.freq_hz != live.freq_hz;
+}
+bool gsetBandwidthGold(tm::Core&) {
+    const tm::RadioPlan live = om::radiosettings::plan();
+    return g_radio_staged.bw_set && g_radio_staged.bw_khz != live.bw_khz;
+}
+bool gsetSpreadingGold(tm::Core&) {
+    const tm::RadioPlan live = om::radiosettings::plan();
+    return g_radio_staged.sf_set && g_radio_staged.sf != live.sf;
+}
+bool gsetCodingGold(tm::Core&) {
+    const tm::RadioPlan live = om::radiosettings::plan();
+    return g_radio_staged.cr_set && g_radio_staged.cr != live.cr;
+}
 const char* gsetFrequency(tm::Core&) {
-    snprintf(gset_freq, sizeof(gset_freq), "%.3f MHz", (double)om::radiosettings::plan().freq_hz / 1000000.0);
+    snprintf(gset_freq, sizeof(gset_freq), "%.3f MHz", (double)radioShownPlan().freq_hz / 1000000.0);
     return gset_freq;
 }
 const char* gsetBandwidth(tm::Core&) {
     // bw_khz is the chip's integer step: 62 means 62.5 kHz (see core/radio_plan.h).
-    snprintf(gset_bw, sizeof(gset_bw), "%s kHz", tm::radioBwLabel(om::radiosettings::plan().bw_khz));
+    tm::radioBwValueLabel(radioShownPlan().bw_khz, gset_bw, sizeof(gset_bw));
     return gset_bw;
 }
 const char* gsetSpreading(tm::Core&) {
-    snprintf(gset_sf, sizeof(gset_sf), "SF %u", (unsigned)om::radiosettings::plan().sf);
+    snprintf(gset_sf, sizeof(gset_sf), "SF %u", (unsigned)radioShownPlan().sf);
     return gset_sf;
 }
 const char* gsetCoding(tm::Core&) {
-    snprintf(gset_cr, sizeof(gset_cr), "4/%u", (unsigned)om::radiosettings::plan().cr);
+    snprintf(gset_cr, sizeof(gset_cr), "4/%u", (unsigned)radioShownPlan().cr);
     return gset_cr;
 }
 const char* gsetTxPower(tm::Core&) {
@@ -626,14 +666,12 @@ const char* gsetPathHash(tm::Core&) {
     snprintf(gset_hash, sizeof(gset_hash), "%u B", (unsigned)om::radiosettings::pathHash());
     return gset_hash;
 }
-// S534: the preset the user chose (its OWN title, even when another row shares the same radio values), or
-// the first value match for a migrated install, or "Custom" when no row matches. There is no Custom editor
-// this round: a fresh device always matches EU/UK (Narrow), today's values.
+// S534/S535: the stored title while the values still match; with anything staged, an EXACT match of
+// the resulting plan, else "Custom". The owner's own plan is EU/UK (Narrow).
 const char* gsetRegion(tm::Core&) {
     static char buf[40];
-    const int idx =
-        tm::radioPresetCurrent(om::radiosettings::presetIndex(), om::radiosettings::plan());
-    snprintf(buf, sizeof(buf), "%s", idx >= 0 ? tm::kRadioPresets[idx].title : "Custom");
+    tm::radioStagedPresetName(om::radiosettings::plan(), om::radiosettings::presetIndex(),
+                              g_radio_staged, buf, sizeof(buf));
     return buf;
 }
 const char* gsetTimeZoneValue(tm::Core&) {
@@ -739,8 +777,93 @@ const tm::SettingsSection* radioTimeZoneSections(int* count) {
     return &sec;
 }
 
-// TX power is a stepper: Enter (on the row), '+'/'=' and Right step up; '-' and Left step down. It stays in
-// -9..22 and is its own setting, so no preset ever moves it.
+// ---- S535 U: ONE shared picker pop-up for bandwidth / spreading / coding / TX power / path hash --------
+tm::RadioPick radioPickFromKind(RadioPickKind k) {
+    switch (k) {
+        case RadioPickKind::Bandwidth: return tm::RadioPick::Bandwidth;
+        case RadioPickKind::Spreading: return tm::RadioPick::Spreading;
+        case RadioPickKind::Coding:    return tm::RadioPick::Coding;
+        case RadioPickKind::TxPower:   return tm::RadioPick::TxPower;
+        case RadioPickKind::PathHash:  return tm::RadioPick::PathHash;
+        default:                       return tm::RadioPick::Bandwidth;
+    }
+}
+
+RadioPickKind radioPickKindForRow(uint16_t id) {
+    switch (id) {
+        case kSetRowRadioBandwidth: return RadioPickKind::Bandwidth;
+        case kSetRowRadioSpreading: return RadioPickKind::Spreading;
+        case kSetRowRadioCoding:    return RadioPickKind::Coding;
+        case kSetRowTxPower:        return RadioPickKind::TxPower;
+        case kSetRowPathHash:       return RadioPickKind::PathHash;
+        default:                    return RadioPickKind::None;
+    }
+}
+
+const char* radioPickRowHint(tm::Core&, const tm::SettingRow& row) {
+    if (row.id == kRadioPickCustomId) return "stored value not in this list";
+    int n = 0;
+    const tm::RadioPickItem* items = tm::radioPickItems(radioPickFromKind(g_radio_pick_kind), &n);
+    return row.id < (uint16_t)n ? items[row.id].hint : "";
+}
+
+void buildRadioPickRows() {
+    g_radio_pick_count = 0;
+    int n = 0;
+    const tm::RadioPickItem* items = tm::radioPickItems(radioPickFromKind(g_radio_pick_kind), &n);
+    const tm::RadioPlan plan = radioShownPlan();
+    const int current = tm::radioPickCurrentIndex(radioPickFromKind(g_radio_pick_kind), plan,
+                                                  om::radiosettings::txPower(),
+                                                  om::radiosettings::pathHash());
+    static char custom_label[24];
+    if (g_radio_pick_kind == RadioPickKind::Bandwidth && current < 0) {
+        tm::radioBwValueLabel(plan.bw_khz, custom_label, sizeof(custom_label));
+        tm::SettingRow r;
+        r.kind = tm::SettingKind::Action;
+        r.id = kRadioPickCustomId;
+        r.label = custom_label;
+        r.value = "(current)";
+        r.read_row_hint = radioPickRowHint;
+        g_radio_pick_rows[g_radio_pick_count++] = r;
+    }
+    for (int i = 0; i < n; ++i) {
+        tm::SettingRow r;
+        r.kind = tm::SettingKind::Action;
+        r.id = (uint16_t)i;
+        r.label = items[i].label;
+        r.value = (i == current) ? "current" : "";
+        r.read_row_hint = radioPickRowHint;
+        g_radio_pick_rows[g_radio_pick_count++] = r;
+    }
+}
+
+void openRadioPicker(RadioPickKind kind) {
+    g_radio_pick_kind = kind;
+    g_radio_pick_scroll = 0;
+    buildRadioPickRows();
+    const tm::RadioPlan plan = radioShownPlan();
+    const int current = tm::radioPickCurrentIndex(radioPickFromKind(kind), plan,
+                                                  om::radiosettings::txPower(),
+                                                  om::radiosettings::pathHash());
+    int focus = 0;
+    if (current < 0) {
+        focus = (kind == RadioPickKind::Bandwidth) ? 0 : 0;   // the extra "(current)" row is first
+    } else {
+        focus = current + ((kind == RadioPickKind::Bandwidth && current >= 0 && g_radio_pick_rows[0].id == kRadioPickCustomId) ? 1 : 0);
+    }
+    if (focus < 0) focus = 0;
+    if (focus >= g_radio_pick_count) focus = g_radio_pick_count > 0 ? g_radio_pick_count - 1 : 0;
+    g_radio_pick_focus = focus;
+    constexpr int kPickerRowH = 28;
+    constexpr int kPickerBodyH = 286;
+    g_radio_pick_scroll = 0;
+    if ((focus + 1) * kPickerRowH > kPickerBodyH)
+        g_radio_pick_scroll = (focus + 1) * kPickerRowH - kPickerBodyH;
+}
+
+// TX power is still a stepper too: '+'/'=' and Right step up; '-' and Left step down. It stays in
+// -9..22 and is its own setting, so no preset ever moves it. Enter opens the shared picker.
+
 void adjustTxPower(int delta) {
     int v = (int)om::radiosettings::txPower() + delta;
     if (v < -9) v = -9;
@@ -1040,18 +1163,42 @@ static const tm::SettingRow kGeneralWifiRows[] = {
     {tm::SettingKind::Toggle, kSetRowWifiBoot, "Wi-Fi at boot", "", gsetWifiAtBoot, generalToggleWifiAtBoot,
      false, gsetWifiAtBootHint},
 };
-static const tm::SettingRow kGeneralRadioRows[] = {
-    // S534: the preset picker. Enter opens the 27-title list; picking one goes through the shared sheet.
-    {tm::SettingKind::SubPage, kSetRowRadioPreset, "Region / preset", "", gsetRegion, nullptr},
-    {tm::SettingKind::Info, 0, "Frequency", "", gsetFrequency, nullptr},
-    {tm::SettingKind::Info, 0, "Bandwidth", "", gsetBandwidth, nullptr},
-    {tm::SettingKind::Info, 0, "Spreading", "", gsetSpreading, nullptr},
-    {tm::SettingKind::Info, 0, "Coding", "", gsetCoding, nullptr},
-    // S534: TX power is its own setting, -9..22 dBm; Enter / +/- / Left-Right step it.
-    {tm::SettingKind::Action, kSetRowTxPower, "TX power", "", gsetTxPower, generalStepTxPower},
-    // S534: 1 / 2 / 3 bytes; Enter raises the shared sheet, never changes it silently.
-    {tm::SettingKind::Action, kSetRowPathHash, "Path hash", "", gsetPathHash, nullptr},
-};
+static tm::SettingRow kGeneralRadioRows[9];
+
+// S535 U: the RADIO rows are rebuilt on every draw. The four editable plan values are ACTION rows
+// (Frequency opens the shared text page, the other three one shared picker); a staged value is drawn
+// gold; and while ANYTHING is staged the two action rows appear at the end of the section.
+int buildGeneralRadioRows() {
+    kGeneralRadioRows[0] = tm::SettingRow(tm::SettingKind::SubPage, kSetRowRadioPreset,
+                                          "Region / preset", "", gsetRegion, nullptr);
+    kGeneralRadioRows[1] = tm::SettingRow(tm::SettingKind::Action, kSetRowRadioFreq, "Frequency", "",
+                                          gsetFrequency, nullptr);
+    kGeneralRadioRows[1].read_accent = gsetFrequencyGold;
+    kGeneralRadioRows[2] = tm::SettingRow(tm::SettingKind::Action, kSetRowRadioBandwidth, "Bandwidth", "",
+                                          gsetBandwidth, nullptr);
+    kGeneralRadioRows[2].read_accent = gsetBandwidthGold;
+    kGeneralRadioRows[3] = tm::SettingRow(tm::SettingKind::Action, kSetRowRadioSpreading, "Spreading", "",
+                                          gsetSpreading, nullptr);
+    kGeneralRadioRows[3].read_accent = gsetSpreadingGold;
+    kGeneralRadioRows[4] = tm::SettingRow(tm::SettingKind::Action, kSetRowRadioCoding, "Coding", "",
+                                          gsetCoding, nullptr);
+    kGeneralRadioRows[4].read_accent = gsetCodingGold;
+    // TX power and path hash are applied at pick (they never make the node deaf); the picker replaces
+    // the path hash's old confirm sheet.
+    kGeneralRadioRows[5] = tm::SettingRow(tm::SettingKind::Action, kSetRowTxPower, "TX power", "",
+                                          gsetTxPower, nullptr);
+    kGeneralRadioRows[6] = tm::SettingRow(tm::SettingKind::Action, kSetRowPathHash, "Path hash", "",
+                                          gsetPathHash, nullptr);
+    int n = 7;
+    if (g_radio_staged.any()) {
+        kGeneralRadioRows[n++] = tm::SettingRow(tm::SettingKind::Action, kSetRowRadioApply,
+                                                "Apply radio", "", nullptr, nullptr);
+        kGeneralRadioRows[n++] = tm::SettingRow(tm::SettingKind::Action, kSetRowRadioDiscard,
+                                                "Discard changes", "", nullptr, nullptr);
+    }
+    return n;
+}
+
 static const tm::SettingRow kGeneralDeviceRows[] = {
     {tm::SettingKind::Info, 0, "Time", "", gsetTime, nullptr},
     // S534: the POSIX-zone picker; the default is today's CET string.
@@ -1062,7 +1209,7 @@ static const tm::SettingRow kGeneralDeviceRows[] = {
     {tm::SettingKind::Info, 0, "Free internal heap", "", gsetHeap, nullptr},
     {tm::SettingKind::Info, 0, "Free PSRAM", "", gsetPsram, nullptr},
 };
-static const tm::SettingsSection kGeneralSections[] = {
+static tm::SettingsSection g_general_sections[] = {
     {"NODE", kGeneralNodeRows, 3},
     {"ADVERT", kGeneralAdvertRows, 2},
     // S516/EST-480: its own small section — Wi-Fi is not part of the mesh radio, so it must not sit under
@@ -1071,7 +1218,7 @@ static const tm::SettingsSection kGeneralSections[] = {
     {"SOUND", kGeneralSoundRows,
      (int)(sizeof(kGeneralSoundRows) / sizeof(kGeneralSoundRows[0]))},
     {"LED", kGeneralLedRows, (int)(sizeof(kGeneralLedRows) / sizeof(kGeneralLedRows[0]))},
-    // S534: renamed from "RADIO (READ ONLY)": the preset, TX power and path hash are editable now.
+    // S534/S535: every RADIO value is editable now; the row count grows while changes are staged.
     {"RADIO", kGeneralRadioRows, 7},
     // S534: Time zone is editable here now, so this section can no longer call itself read-only (the other
     // rows still are).
@@ -1081,8 +1228,10 @@ constexpr int kGeneralSectionCount = 7;
 
 // The CORE's General tab. Not a module: the shell owns it, exactly as the L2's General does.
 const tm::SettingsSection* generalSettings(int* count) {
+    g_general_sections[5].rows = kGeneralRadioRows;
+    g_general_sections[5].row_count = buildGeneralRadioRows();
     if (count != nullptr) *count = kGeneralSectionCount;
-    return kGeneralSections;
+    return g_general_sections;
 }
 
 // OM Lite's tab: ONE scrolling list with the same sections General has. S514/EST-446 fills CHAT with the
@@ -1364,7 +1513,7 @@ enum class ConfirmTarget : uint8_t { Name = 0, RemoveChannel, ShowKey, RemoveCon
                                      MyPosition,             // S525 r4: Set / Clear the manual position
                                      Advert,                 // S526 rC: the 'a' key's Local / Flood sheet
                                      RadioPreset,            // S534: the preset picker's confirm sheet
-                                     RadioPathHash,          // S534: the path-hash change's confirm sheet
+                                     RadioApply,             // S535 U: apply every staged RADIO value at once
                                      MapPackOff };           // S534 round T: switching a map pack OFF
 
 // S534 round S: the two list sub-pages under General › RADIO / DEVICE. One enum, so only one can be open and
@@ -1374,7 +1523,6 @@ RadioSub g_radio_sub        = RadioSub::None;
 int      g_radio_sub_focus  = 0;
 int      g_radio_sub_scroll = 0;
 int      g_radio_pending_preset = -1;   // confirmed through ConfirmTarget::RadioPreset
-int      g_radio_pending_hash   = 2;    // confirmed through ConfirmTarget::RadioPathHash
 
 // S514/EST-453: the RPTR page's UI state. The link owns the found list, the login machine and the status;
 // these are only where the cursor and the typed password are.
@@ -2607,6 +2755,18 @@ extern "C" void app_main(void) {
                     sv.sub_max  = tm::kNodeNameMaxBytes;
                     break;
             }
+        } else if (settings_frame.subPage() && g_radio_freq_edit) {
+            // S535 U: the shared text page on Frequency. Digits and one '.', 3 decimals; the 915 MHz
+            // warning appears while the draft is inside 902-928.
+            sv.sections      = nullptr;
+            sv.section_count = 0;
+            sv.sub_title     = "Frequency (MHz)";
+            sv.sub_hint      = "863-870 or 902-928 MHz; digits and one '.', up to 3 decimals";
+            sv.sub_max       = 10;
+            uint32_t hz = 0;
+            bool w915 = false;
+            if (tm::radioFrequencyFromText(settings_draft, &hz, &w915) == tm::RadioFreqParse::Ok && w915)
+                sv.sub_warning = "915 MHz band: only for 915 MHz hardware; not allowed in the EU.";
         } else if (settings_frame.subPage() && g_sound_sub) {
             // S514/EST-450: the per-event picker. Same row renderer as every tab, grouped by the L2's
             // shapes. The sub-title names the event; the row's value says "now" (stored) or "preview".
@@ -2653,6 +2813,26 @@ extern "C" void app_main(void) {
             sv.confirm_pick = settings_frame.confirm_pick;
         }
         om::ui::drawSettings(g_screen, sv);
+        // S535 U: the ONE shared picker pop-up, over the page and under the confirm sheet.
+        if (g_radio_pick_kind != RadioPickKind::None) {
+            static om::ui::RadioPickerItem pick_items[33];
+            for (int i = 0; i < g_radio_pick_count; ++i) {
+                pick_items[i].label   = g_radio_pick_rows[i].label;
+                pick_items[i].hint    = g_radio_pick_rows[i].read_row_hint != nullptr
+                                            ? g_radio_pick_rows[i].read_row_hint(core, g_radio_pick_rows[i])
+                                            : "";
+                pick_items[i].current = g_radio_pick_rows[i].value != nullptr &&
+                                        (strcmp(g_radio_pick_rows[i].value, "current") == 0 ||
+                                         strcmp(g_radio_pick_rows[i].value, "(current)") == 0);
+            }
+            om::ui::RadioPickerView pv;
+            pv.title  = tm::radioPickTitle(radioPickFromKind(g_radio_pick_kind));
+            pv.items  = pick_items;
+            pv.count  = g_radio_pick_count;
+            pv.focus  = g_radio_pick_focus;
+            pv.scroll = g_radio_pick_scroll;
+            om::ui::drawRadioPicker(g_screen, pv);
+        }
         if (sv.confirm) om::ui::drawConfirmSheet(g_screen, sv);
     };
 
@@ -6475,7 +6655,8 @@ extern "C" void app_main(void) {
                         const bool step_char = is_char && (ch == '+' || ch == '=' || ch == '-');
                         const bool arrow_key = (k == tm::Key::Left || k == tm::Key::Right);
                         if ((step_char || arrow_key) && settings_frame.tab == tm::kSettingsGeneralTab &&
-                            !settings_frame.confirmOpen() && !settings_frame.subPage()) {
+                            !settings_frame.confirmOpen() && !settings_frame.subPage() &&
+                            g_radio_pick_kind == RadioPickKind::None) {
                             int vn = 0;
                             const tm::SettingsSection* vs = settingsSectionsForTab(settings_frame.tab, &vn);
                             const tm::SettingRow* vr = tm::settingsRowAt(vs, vn, settings_frame.focus);
@@ -6500,6 +6681,68 @@ extern "C" void app_main(void) {
 
                         if (row_key) {
                             // Handled above: the focused row did not move.
+                        } else if (g_radio_pick_kind != RadioPickKind::None) {
+                            // S535 U: the ONE picker owns every key while it is up. Up/Down move, Enter
+                            // picks, Esc closes unchanged. A custom bandwidth's extra row only closes.
+                            if (k == tm::Key::Up || k == tm::Key::Down) {
+                                const int dir = (k == tm::Key::Down) ? 1 : -1;
+                                int f = g_radio_pick_focus + dir;
+                                if (f < 0) f = 0;
+                                if (f >= g_radio_pick_count) f = g_radio_pick_count > 0 ? g_radio_pick_count - 1 : 0;
+                                g_radio_pick_focus = f;
+                                constexpr int kPickerRowH = 28;
+                                constexpr int kPickerBodyH = 286;
+                                if (g_radio_pick_focus * kPickerRowH < g_radio_pick_scroll)
+                                    g_radio_pick_scroll = g_radio_pick_focus * kPickerRowH;
+                                if ((g_radio_pick_focus + 1) * kPickerRowH >
+                                    g_radio_pick_scroll + kPickerBodyH)
+                                    g_radio_pick_scroll =
+                                        (g_radio_pick_focus + 1) * kPickerRowH - kPickerBodyH;
+                                dirty = true;
+                            } else if (k == tm::Key::Esc) {
+                                g_radio_pick_kind = RadioPickKind::None;
+                                dirty = true;
+                            } else if (k == tm::Key::Enter && g_radio_pick_focus >= 0 &&
+                                       g_radio_pick_focus < g_radio_pick_count) {
+                                const tm::SettingRow& prow = g_radio_pick_rows[g_radio_pick_focus];
+                                if (prow.id != kRadioPickCustomId) {
+                                    int pn = 0;
+                                    const tm::RadioPickItem* pitems =
+                                        tm::radioPickItems(radioPickFromKind(g_radio_pick_kind), &pn);
+                                    if (prow.id < (uint16_t)pn) {
+                                        const int value = pitems[prow.id].value;
+                                        if (g_radio_pick_kind == RadioPickKind::Bandwidth) {
+                                            g_radio_staged.bw_set = true;
+                                            g_radio_staged.bw_khz = (uint16_t)value;
+                                            g_radio_pick_kind = RadioPickKind::None;
+                                        } else if (g_radio_pick_kind == RadioPickKind::Spreading) {
+                                            g_radio_staged.sf_set = true;
+                                            g_radio_staged.sf = (uint8_t)value;
+                                            g_radio_pick_kind = RadioPickKind::None;
+                                        } else if (g_radio_pick_kind == RadioPickKind::Coding) {
+                                            g_radio_staged.cr_set = true;
+                                            g_radio_staged.cr = (uint8_t)value;
+                                            g_radio_pick_kind = RadioPickKind::None;
+                                        } else if (g_radio_pick_kind == RadioPickKind::TxPower) {
+                                            if (om::radiosettings::setTxPower(value))
+                                                om::ui::noticeSet("TX power changed", 3000);
+                                            else
+                                                om::ui::noticeSet("TX power not saved", 3000);
+                                            g_radio_pick_kind = RadioPickKind::None;
+                                        } else if (g_radio_pick_kind == RadioPickKind::PathHash) {
+                                            if (om::radiosettings::setPathHash((uint8_t)value))
+                                                om::ui::noticeSet("Path hash changed", 3000);
+                                            else
+                                                om::ui::noticeSet("Path hash not saved", 3000);
+                                            g_radio_pick_kind = RadioPickKind::None;
+                                        }
+                                    }
+                                } else {
+                                    g_radio_pick_kind = RadioPickKind::None;
+                                }
+                                dirty = true;
+                            }
+                            dirty = true;
                         } else if (settings_frame.confirmOpen()) {
                             // The shared sheet owns every key: it opens on Cancel (S515/EST-467), Left/Right
                             // move its focus, Enter chooses the focused button and Esc always cancels. Every
@@ -6599,6 +6842,7 @@ extern "C" void app_main(void) {
                                     // S534: the confirmed preset is now written and the radio task pushes it
                                     // on its next loop. Return to the RADIO section at the row we came from.
                                     if (g_radio_pending_preset >= 0 && om::radiosettings::setPreset(g_radio_pending_preset)) {
+                                        g_radio_staged.clear();   // S535 U: a preset supersedes staged edits
                                         om::ui::noticeSet("Radio preset changed", 3000);
                                     } else {
                                         om::ui::noticeSet("Radio preset not changed: storage error", 3000);
@@ -6606,11 +6850,20 @@ extern "C" void app_main(void) {
                                     g_radio_pending_preset = -1;
                                     if (settings_frame.subPage()) settings_frame.closeSubPage();
                                     g_radio_sub = RadioSub::None;
-                                } else if (g_confirm_target == ConfirmTarget::RadioPathHash) {
-                                    if (om::radiosettings::setPathHash((uint8_t)g_radio_pending_hash)) {
-                                        om::ui::noticeSet("Path hash changed", 3000);
+                                } else if (g_confirm_target == ConfirmTarget::RadioApply) {
+                                    // S535 U: ALL staged values at once, through the existing apply path:
+                                    // one NVS write set and one push to the radio task.
+                                    const tm::RadioPlan p = radioShownPlan();
+                                    if (om::radiosettings::setPlan(p)) {
+                                        g_radio_staged.clear();
+                                        g_radio_pick_kind = RadioPickKind::None;
+                                        int an = 0;
+                                        const tm::SettingsSection* as =
+                                            settingsSectionsForTab(settings_frame.tab, &an);
+                                        settings_frame.focusSection(as, an, 5);   // back to RADIO
+                                        om::ui::noticeSet("Radio settings applied", 3000);
                                     } else {
-                                        om::ui::noticeSet("Path hash not saved", 3000);
+                                        om::ui::noticeSet("Radio settings not applied: storage error", 3000);
                                     }
                                 } else if (om::mc::setNodeName(settings_pending_name)) {
                                     om::ui::noticeSet("Node name saved", 3000);
@@ -6630,6 +6883,56 @@ extern "C" void app_main(void) {
                                 ESP_LOGI(TAG, "settings: change cancelled; the old value stays");
                             }
                             dirty = true;
+                        } else if (settings_frame.subPage() && g_radio_freq_edit) {
+                            // S535 U: the shared text field on Frequency. Enter stages a legal value;
+                            // Esc (or the diamond) cancels without changing anything.
+                            if (own_settings_key || k == tm::Key::Esc) {
+                                g_radio_freq_edit = false;
+                                settings_frame.closeSubPage();
+                                dirty = true;
+                            } else if (k == tm::Key::Backspace) {
+                                om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
+                                                  settings_draft_cursor};
+                                if (om::text::backspace(de)) {
+                                    settings_draft_len    = de.len;
+                                    settings_draft_cursor = de.cursor;
+                                }
+                                dirty = true;
+                            } else if (k == tm::Key::Left || k == tm::Key::Right ||
+                                       k == tm::Key::Home || k == tm::Key::End) {
+                                om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
+                                                  settings_draft_cursor};
+                                if (k == tm::Key::Left) om::text::left(de);
+                                else if (k == tm::Key::Right) om::text::right(de);
+                                else if (k == tm::Key::Home) om::text::home(de);
+                                else om::text::end(de);
+                                settings_draft_cursor = de.cursor;
+                                dirty = true;
+                            } else if (k == tm::Key::Enter) {
+                                uint32_t hz = 0;
+                                bool w915 = false;
+                                if (tm::radioFrequencyFromText(settings_draft, &hz, &w915) ==
+                                    tm::RadioFreqParse::Ok) {
+                                    g_radio_staged.freq_set = true;
+                                    g_radio_staged.freq_hz  = hz;
+                                    g_radio_freq_edit       = false;
+                                    settings_frame.closeSubPage();
+                                    om::ui::noticeClear();
+                                } else {
+                                    // Both a bad draft and an out-of-range value are refused with the
+                                    // ticket's own words; nothing is staged.
+                                    om::ui::noticeSet("Frequency must be 863-870 or 902-928 MHz", 3500);
+                                }
+                                dirty = true;
+                            } else if (is_char && tm::radioFrequencyDraftAccepts(settings_draft, ch)) {
+                                om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
+                                                  settings_draft_cursor};
+                                if (om::text::insertChar(de, ch, 10)) {
+                                    settings_draft_len    = de.len;
+                                    settings_draft_cursor = de.cursor;
+                                }
+                                dirty = true;
+                            }
                         } else if (settings_frame.subPage() && g_chat_field != ChatField::None) {
                             // A chat TEXT page: the shared field, with THAT page's character rules. Esc goes
                             // back to the list it was opened from, or closes the page when there is none.
@@ -6956,10 +7259,40 @@ extern "C" void app_main(void) {
                                     // Two rows need the SHEET or the map's own state, which live in this scope:
                                     // Clear all contacts raises the shared confirm, and a MAP start row
                                     // re-places the map so the next Map draw uses the new choice.
-                                    // S534 round T: an ON pack row asks before switching OFF. An OFF row falls
-                                    // through to its handler and switches ON immediately (no prompt to undo a
-                                    // thing the user already chose to hide).
-                                    if (row != nullptr && row->id >= kMapRowPackBase &&
+                                    // S535 U: the RADIO editor's row actions come first, so a TX power Enter
+                                    // opens the picker (the +/- stepper still works off Enter).
+                                    if (row != nullptr && row->id == kSetRowRadioFreq) {
+                                        g_radio_freq_edit = true;
+                                        g_radio_pick_kind = RadioPickKind::None;
+                                        g_radio_sub       = RadioSub::None;
+                                        g_sound_sub       = false;
+                                        g_nodes_list      = false;
+                                        g_chat_sub        = ChatSub::None;
+                                        g_chat_field      = ChatField::None;
+                                        char txt[20];
+                                        tm::radioFrequencyText(radioShownPlan().freq_hz, txt, sizeof(txt));
+                                        snprintf(settings_draft, sizeof(settings_draft), "%s", txt);
+                                        settings_draft_len    = strlen(settings_draft);
+                                        settings_draft_cursor = settings_draft_len;
+                                        if (!settings_frame.subPage()) settings_frame.openSubPage();
+                                    } else if (row != nullptr && radioPickKindForRow(row->id) != RadioPickKind::None) {
+                                        openRadioPicker(radioPickKindForRow(row->id));
+                                    } else if (row != nullptr && row->id == kSetRowRadioApply) {
+                                        // One sheet for ALL staged values, Cancel focused; Apply runs the
+                                        // existing plan write (one NVS set, one radio push).
+                                        g_confirm_target = ConfirmTarget::RadioApply;
+                                        snprintf(g_confirm_title, sizeof(g_confirm_title),
+                                                 "Apply radio settings?");
+                                        tm::radioApplySheetText(om::radiosettings::plan(), g_radio_staged,
+                                                                g_confirm_text, sizeof(g_confirm_text));
+                                        snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Apply");
+                                        g_confirm_danger = false;
+                                        settings_frame.beginConfirm(r.row);   // opens on Cancel
+                                    } else if (row != nullptr && row->id == kSetRowRadioDiscard) {
+                                        g_radio_staged.clear();
+                                        settings_frame.focusSection(secs, ns, 5);   // back to RADIO
+                                        om::ui::noticeSet("Staged radio changes discarded", 3000);
+                                    } else if (row != nullptr && row->id >= kMapRowPackBase &&
                                         row->id < kMapRowPackBase + om::map::kMaxMapPacks) {
                                         const int pi = (int)row->id - (int)kMapRowPackBase;
                                         om::map::PackInfo pp;
@@ -7014,19 +7347,6 @@ extern "C" void app_main(void) {
                                             settings_frame.confirm_pick =
                                                 (uint8_t)om::ui::kConfirmPickCancel;
                                         }
-                                    } else if (row != nullptr && row->id == kSetRowPathHash) {
-                                        // S534: 1 -> 2 -> 3 -> 1, through the shared sheet. The path hash is
-                                        // what WE put in a flood frame, so the whole mesh must agree.
-                                        const int cur = (int)om::radiosettings::pathHash();
-                                        g_radio_pending_hash = (cur >= 1 && cur <= 3) ? (cur % 3) + 1 : 2;
-                                        snprintf(g_confirm_title, sizeof(g_confirm_title), "Change path hash?");
-                                        snprintf(g_confirm_text, sizeof(g_confirm_text),
-                                                 "Path hash is how this node's flood packets are addressed. "
-                                                 "Every node on the mesh must use the same size.");
-                                        snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Change");
-                                        g_confirm_danger = false;
-                                        g_confirm_target = ConfirmTarget::RadioPathHash;
-                                        settings_frame.beginConfirm(r.row);   // opens on Cancel
                                     } else {
                                         if (row != nullptr && row->on_enter != nullptr)
                                             row->on_enter(core, *row);

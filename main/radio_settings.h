@@ -39,6 +39,10 @@ const char* timeZonePosix();
 // Each setter writes NVS first; on failure it returns false and the old RAM value stays.
 // setPreset also applies the preset's path-hash value when it has one ("-" keeps the current setting).
 bool setPreset(int index);
+// S535 round U: write the WHOLE edited plan at once (one NVS commit set, one push to the radio
+// task). The stored "preset" key becomes 0xFF (Custom), so the row cannot claim a preset whose values
+// no longer match. No new mcrad key is needed; every value is an existing version-1 key.
+bool setPlan(const tm::RadioPlan& plan);
 bool setTxPower(int dbm);
 bool setPathHash(uint8_t bytes);
 bool setTimeZoneIndex(int index);

@@ -79,6 +79,9 @@ struct SettingsView {
   // maximum. Defaults keep EST-445's node-name editor exactly as it was.
   const char* sub_hint = "Allowed: letters, digits, space; no [ ] \\ : , ? *";
   size_t      sub_max  = tm::kNodeNameMaxBytes;
+  // S535 U: an extra warning line under the hint, in the accent colour (the 915 MHz band warning on the
+  // Frequency field). nullptr/empty = no line, so every other text page draws exactly as before.
+  const char* sub_warning = nullptr;
 
   // The ONE shared confirm sheet (EST-422): the row behind it still shows the OLD value until Apply.
   bool confirm = false;
@@ -102,8 +105,26 @@ struct SettingsView {
 // S525: the three-button sheet's focus indices (only read when confirm_alt != nullptr).
 enum ConfirmPick : uint8_t { kConfirmPickCancel = 0, kConfirmPickAlt = 1, kConfirmPickApply = 2 };
 
+// S535 round U: ONE small picker pop-up shared by Bandwidth, Spreading, Coding, TX power and Path
+// hash. The shell owns the state; this only paints the list, its current row and the focused row.
+struct RadioPickerItem {
+  const char* label = "";
+  const char* hint = "";
+  bool        current = false;
+};
+struct RadioPickerView {
+  const char* title = "";
+  const RadioPickerItem* items = nullptr;
+  int count = 0;
+  int focus = 0;
+  int scroll = 0;
+};
+
 // Draws a whole Settings frame into `s` (does not present it).
 void drawSettings(Screen& s, const SettingsView& v);
+
+// The picker pop-up over the Settings frame (scrim + panel). Does not draw a hint bar.
+void drawRadioPicker(Screen& s, const RadioPickerView& v);
 
 // The shared sheet over the current frame. Public because the Name page raises it and the frame must be
 // drawn first (the row keeps its old value behind it).

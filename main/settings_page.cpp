@@ -99,8 +99,11 @@ void drawSettingsRows(Screen& s, const tm::SettingsSection* secs, int count, int
             const bool row_dim = (core != nullptr && row.read_dim != nullptr) ? row.read_dim(*core) : false;
             const uint16_t label_col =
                 focused ? (uint16_t)(row_dim ? kDim : kAccInk) : (uint16_t)(row_dim ? kDimmer : kInk);
+            const bool row_accent = (core != nullptr && row.read_accent != nullptr) ? row.read_accent(*core) : false;
             const uint16_t value_col =
-                focused ? (uint16_t)(row_dim ? kDimmer : kAcc) : (uint16_t)(row_dim ? kDimmer : kDim);
+                row_accent ? (uint16_t)kAcc
+                           : (focused ? (uint16_t)(row_dim ? kDimmer : kAcc)
+                                      : (uint16_t)(row_dim ? kDimmer : kDim));
             const char* label = row.label != nullptr ? row.label : "";
             drawText(s, Face::Body, pad + 6, textBaseline(s, Face::Body, top, rh), label, label_col);
             const char* hint = nullptr;
@@ -191,6 +194,9 @@ void drawSettings(Screen& s, const SettingsView& v) {
         drawText(s, Face::Meta, fx + 4, textBaseline(s, Face::Meta, fy + field_h + 10, 24), count, kDim);
         drawText(s, Face::Meta, fx + 4, textBaseline(s, Face::Meta, fy + field_h + 38, 24),
                  v.sub_hint != nullptr ? v.sub_hint : "", kDimmer);
+        if (v.sub_warning != nullptr && v.sub_warning[0] != '\0')
+            drawText(s, Face::Meta, fx + 4, textBaseline(s, Face::Meta, fy + field_h + 64, 24),
+                     v.sub_warning, kAcc);
         }
     } else {
         // ---- the owner tabs, equal widths, the current one gold with an underline. The list is the
@@ -242,6 +248,57 @@ void drawSettings(Screen& s, const SettingsView& v) {
                                          {"up/dn", "row"}};
         drawHintBar(s, tm::Page::Settings, hints, 4);
     }
+}
+
+void drawRadioPicker(Screen& s, const RadioPickerView& v) {
+    const int W = kTmW, H = kTmH;
+    for (int y = 0; y < H; y += 2) s.fillRect(0, y, W, 1, kBg);
+    const int x0 = 96, x1 = W - 96;
+    const int y0 = 92, y1 = 388;
+    s.fillRect(x0, y0, x1 - x0, y1 - y0, kPanel);
+    s.frame(x0, y0, x1 - x0, y1 - y0, 2, kAcc);
+
+    drawText(s, Face::Row, x0 + 16, textBaseline(s, Face::Row, y0, 42),
+             v.title != nullptr ? v.title : "", kAccInk);
+    s.hline(x0 + 1, x1 - 1, y0 + 42, kLine);
+
+    const int row_h   = 28;
+    const int body_top = y0 + 44;
+    const int body_h   = y1 - body_top - 6;
+    const int total    = v.count * row_h;
+    int scroll = v.scroll;
+    const int max_scroll = total > body_h ? total - body_h : 0;
+    if (scroll < 0) scroll = 0;
+    if (scroll > max_scroll) scroll = max_scroll;
+    if (v.items == nullptr || v.count <= 0) return;
+
+    for (int i = 0; i < v.count; ++i) {
+        const int top = body_top + i * row_h - scroll;
+        const int bot = top + row_h;
+        if (bot <= body_top || top >= body_top + body_h) continue;
+        if (top < body_top || bot > body_top + body_h) continue;
+        const bool focused = (i == v.focus);
+        if (focused) {
+            s.fillRect(x0 + 8, top, x1 - x0 - 16, row_h, kSelBg);
+            s.frame(x0 + 8, top, x1 - x0 - 16, row_h, 2, kAcc);
+        }
+        const int text_x = x0 + 18;
+        int label_x = text_x;
+        if (v.items[i].current) {
+            drawText(s, Face::Body, text_x, textBaseline(s, Face::Body, top, row_h), "*", kAcc);
+            label_x += 12;
+        }
+        drawText(s, Face::Body, label_x, textBaseline(s, Face::Body, top, row_h),
+                 v.items[i].label != nullptr ? v.items[i].label : "",
+                 focused ? (uint16_t)kAccInk : (uint16_t)kInk);
+        if (v.items[i].hint != nullptr && v.items[i].hint[0] != '\0') {
+            const Font* f = fontFor(Face::Body);
+            const int label_w = (f != nullptr && f->ready()) ? f->textWidth(v.items[i].label) : 0;
+            drawText(s, Face::Meta, label_x + label_w + 14,
+                     textBaseline(s, Face::Meta, top, row_h), v.items[i].hint, kDim);
+        }
+    }
+    drawScrollThumb(s, body_top, body_h, total, scroll);
 }
 
 void drawConfirmSheet(Screen& s, const SettingsView& v) {
