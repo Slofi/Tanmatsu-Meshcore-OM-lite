@@ -16,11 +16,15 @@
 #include "jpeg_decoder.h"         // espressif/esp_jpeg: the software decoder, and the fallback
 #include "map_clmt.h"             // S514/EST-452: the Fast Seek link map's numbers, retry rule and ownership
 #include "map_pack.h"
+#include "map_packs.h"           // S534 round T: discovery, per-tile pack choice, the OFF list
 #include "map_view.h"
 #include "nvs.h"   // S514/EST-447: the MAP rows and the last position live in NVS "mcset"
 
 namespace om {
 namespace maplink {
+
+// S534 round T: defined at the end of this file; begin() calls it once the card is mounted.
+void discoverPacks();
 
 namespace {
 
@@ -36,32 +40,52 @@ constexpr int kWorkerStack = 12288;
 // while the panel task composes on the other; at priority 1 it would round-robin with the UI and halve it.
 constexpr int kWorkerPriority = 2;
 
-// The pack currently open. One at a time: zooming across a band boundary closes the old pair and opens the new
-// one, which keeps the mount's open-file count at two instead of six.
+// The pack currently open. One at a time: a tile may need an older pack than the previous tile (two overlapping
+// countries), so lookup closes the old pair and opens the new one. The CACHES are per discovered pack (PackCache
+// below), not per fixed slot any more: switching folders does not throw away a 3.6 GB pack's block keys or link map.
 struct OpenPack {
-    int      z         = -1;
+    int      index     = -1;        // into g_infos / g_pack_cache
     FILE*    idx       = nullptr;   // tiles.idx stays on stdio: at most 21.6 MB, read by record number
     FIL      pack      = {};        // tiles.pack goes through FatFs: 3.6 GB, past what a signed long can seek
     bool     pack_open = false;
     char     drive     = 0;         // the FatFs drive the pack was found on ('0'..'9'), for the log and errors
     uint32_t count     = 0;
-    // S514: the block search's PSRAM storage. Sized from `count` when the pack opens (NO index read at open);
-    // the block keys fill lazily as searches visit them. ~132 KB for z17, well under the 512 KB budget.
+    // S514: the block search's PSRAM storage lives in the pack's PackCache and is pointed at here while open.
     om::map::BlockCache block;
-    om::map::Entry*     block_key_storage  = nullptr;
-    uint8_t*            block_key_valid    = nullptr;
-    om::map::Entry*     block_lru_storage  = nullptr;
-    uint32_t*           block_lru_id       = nullptr;
-    uint32_t*           block_lru_got      = nullptr;
-    uint8_t*            block_lru_valid    = nullptr;
-    // S514/EST-452: the Fast Seek cluster link map table FatFs is given through `pack.cltbl`. Owned here and
-    // freed in closePack(), exactly once; nullptr means this pack seeks the slow way (the v48 behaviour).
+    // S514/EST-452: the Fast Seek cluster link map table FatFs is given through `pack.cltbl`. Owned here while
+    // open and handed back to the pack's cache in closePack(), exactly once.
     om::map::ClmtTable  clmt;
+};
+
+// S534 round T: everything that belongs to ONE discovered pack and survives a zoom (or a folder) change.
+struct PackCache {
+#if FF_USE_FASTSEEK
+    uint32_t* link_table = nullptr;
+    uint32_t  link_items = 0;
+    uint32_t  link_size  = 0;   // the pack's file size when the map was built
+#endif
+    om::map::Entry* block_key_storage = nullptr;
+    uint8_t*        block_key_valid   = nullptr;
+    om::map::Entry* block_lru_storage = nullptr;
+    uint32_t*       block_lru_id      = nullptr;
+    uint32_t*       block_lru_got     = nullptr;
+    uint8_t*        block_lru_valid   = nullptr;
+    uint32_t        block_blocks      = 0;
 };
 
 OpenPack           g_pack;
 om::map::TileCache g_cache;
 uint16_t*          g_pixels[om::map::kCacheSlots] = {nullptr};
+// T4: which pack decoded each cache slot (-1 = none), so the attribution can follow the tiles actually drawn.
+int                g_slot_pack[om::map::kCacheSlots];
+// T4: the tile loop's tally for THIS frame. showView() starts a frame; the three draw calls count it.
+uint32_t           g_frame_drawn[om::map::kMaxMapPacks] = {};
+int                g_frame_z = -1;
+// T1: what discovery found, name-sorted, and the caches that belong to each entry.
+om::map::PackInfo  g_infos[om::map::kMaxMapPacks];
+PackCache          g_pack_cache[om::map::kMaxMapPacks];
+char               g_pack_drive[om::map::kMaxMapPacks] = {};
+int                g_pack_count = 0;
 bool               g_ready = false;
 
 // S514/EST-447: defined with the other MAP-settings helpers at the end of this file; begin() calls it once.
@@ -133,26 +157,38 @@ uint32_t readBlockRecords(void* ctx, uint32_t first, om::map::Entry* out, uint32
     return n;
 }
 
-#if FF_USE_FASTSEEK
-// S514 (Claude): one finished link map per pack, kept across pack switches (see core/map_clmt.h clmtReusable).
-// A table is owned by EXACTLY one place: the open pack (g_pack.clmt) or this cache, never both, so it is freed
-// once at most. Three packs x ~2 KB of PSRAM.
-struct CachedLinkMap {
-    uint32_t* table = nullptr;
-    uint32_t  items = 0;
-    uint32_t  size  = 0;   // the pack's file size when the map was built
-};
-CachedLinkMap g_map_cache[3];
-
-int packSlot(int z) {
-    const char* dir = om::map::packDirForZoom(z);
-    if (dir == nullptr) return -1;
-    if (strcmp(dir, "slo") == 0) return 0;
-    if (strcmp(dir, "slo16") == 0) return 1;
-    if (strcmp(dir, "slo17") == 0) return 2;
-    return -1;
+// S534 round T: a link map belongs to ONE discovered pack now (g_pack_cache[index].link_*), kept across any
+// number of folder/zoom switches. A table is owned by EXACTLY one place: the open pack (g_pack.clmt) or its
+// PackCache, never both, so it is freed once at most. Eight packs x ~2 KB of PSRAM.
+void freeBlockCache(PackCache& c) {
+    heap_caps_free(c.block_key_storage);
+    heap_caps_free(c.block_key_valid);
+    heap_caps_free(c.block_lru_storage);
+    heap_caps_free(c.block_lru_id);
+    heap_caps_free(c.block_lru_got);
+    heap_caps_free(c.block_lru_valid);
+    c.block_key_storage = nullptr;
+    c.block_key_valid   = nullptr;
+    c.block_lru_storage = nullptr;
+    c.block_lru_id      = nullptr;
+    c.block_lru_got     = nullptr;
+    c.block_lru_valid   = nullptr;
+    c.block_blocks      = 0;
 }
+
+// Free everything a pack owns except the open handles (closePack() must run first). Called when the user switches
+// a pack OFF, and when discovery rebuilds the list.
+void freePackCache(int index) {
+    if (index < 0 || index >= om::map::kMaxMapPacks) return;
+    PackCache& c = g_pack_cache[index];
+#if FF_USE_FASTSEEK
+    heap_caps_free(c.link_table);
+    c.link_table = nullptr;
+    c.link_items = 0;
+    c.link_size  = 0;
 #endif
+    freeBlockCache(c);
+}
 
 void closePack() {
     // S514/EST-452: the link map is OURS, not FatFs's. Detach it from the FIL before the FIL goes away and take
@@ -164,31 +200,25 @@ void closePack() {
     const uint32_t  clmt_items = g_pack.clmt.items;
     uint32_t* const clmt       = g_pack.clmt.drop();
 #if FF_USE_FASTSEEK
-    // S514 (Claude): keep the finished map for the next time this pack opens, instead of freeing it.
-    const int      slot = (clmt != nullptr && g_pack.pack_open) ? packSlot(g_pack.z) : -1;
-    const uint32_t size = g_pack.pack_open ? (uint32_t)f_size(&g_pack.pack) : 0u;
+    // Keep the finished map for the next time THIS pack opens, instead of freeing it. A pack switched off has
+    // already had its PackCache freed, so it takes the free() path instead.
+    const int      index = (clmt != nullptr && g_pack.pack_open) ? g_pack.index : -1;
+    const uint32_t size  = g_pack.pack_open ? (uint32_t)f_size(&g_pack.pack) : 0u;
 #endif
     if (g_pack.idx) fclose(g_pack.idx);
     if (g_pack.pack_open) f_close(&g_pack.pack);
 #if FF_USE_FASTSEEK
-    if (slot >= 0 && g_map_cache[slot].table == nullptr) {
-        g_map_cache[slot].table = clmt;
-        g_map_cache[slot].items = clmt_items;
-        g_map_cache[slot].size  = size;
+    if (index >= 0 && index < g_pack_count && g_infos[index].on && g_pack_cache[index].link_table == nullptr) {
+        g_pack_cache[index].link_table = clmt;
+        g_pack_cache[index].link_items = clmt_items;
+        g_pack_cache[index].link_size  = size;
     } else {
         heap_caps_free(clmt);
     }
 #else
     heap_caps_free(clmt);
 #endif
-    // S514: the block cache is owned by the open pack; free it with it, so a zoom across a band boundary does not
-    // leak 132 KB of PSRAM per pack.
-    heap_caps_free(g_pack.block_key_storage);
-    heap_caps_free(g_pack.block_key_valid);
-    heap_caps_free(g_pack.block_lru_storage);
-    heap_caps_free(g_pack.block_lru_id);
-    heap_caps_free(g_pack.block_lru_got);
-    heap_caps_free(g_pack.block_lru_valid);
+    // The block cache is per pack and stays allocated in its PackCache; only the pointers in the open pack go.
     g_pack = OpenPack{};
 }
 
@@ -223,23 +253,30 @@ char probeDrive(const char* dir) {
 //
 // Not fatal on any failure: without a table the pack reads exactly as it did in v48, only slower. The FIL is
 // never left pointing at a table that has been freed.
-void attachLinkMap(int z) {
-    // S514 (Claude): a map this pack had before, if it still fits the file, is attached without a new FAT walk.
-    const int slot = packSlot(z);
-    if (slot >= 0 && g_map_cache[slot].table != nullptr) {
-        CachedLinkMap& c = g_map_cache[slot];
-        if (om::map::clmtReusable(c.table, c.items, c.size, (uint32_t)g_pack.pack.obj.sclust,
+void attachLinkMap(int index) {
+    // S534 round T: a map this pack had before, if it still fits the file, is attached without a new FAT walk.
+    // The cache is the PackCache entry, not a slot derived from the zoom.
+    PackCache& c = g_pack_cache[index];
+    const char* name = g_infos[index].name;
+#if FF_USE_FASTSEEK
+    if (c.link_table != nullptr) {
+        if (om::map::clmtReusable(c.link_table, c.link_items, c.link_size, (uint32_t)g_pack.pack.obj.sclust,
                                   (uint32_t)f_size(&g_pack.pack)) &&
-            g_pack.clmt.adopt(c.table, c.items)) {
-            g_pack.pack.cltbl = c.table;
-            ESP_LOGI(TAG, "z%d: fast seek on, link map reused (%u fragment(s), no FAT walk)", z,
-                     (unsigned)om::map::clmtFragmentsForItems(c.table[0]));
-            c = CachedLinkMap{};   // ownership moved to the open pack
+            g_pack.clmt.adopt(c.link_table, c.link_items)) {
+            g_pack.pack.cltbl = c.link_table;
+            ESP_LOGI(TAG, "%s: fast seek on, link map reused (%u fragment(s), no FAT walk)", name,
+                     (unsigned)om::map::clmtFragmentsForItems(c.link_table[0]));
+            c.link_table = nullptr;   // ownership moved to the open pack
+            c.link_items = 0;
+            c.link_size  = 0;
             return;
         }
-        heap_caps_free(c.table);   // stale or not adoptable: build a fresh one below
-        c = CachedLinkMap{};
+        heap_caps_free(c.link_table);   // stale or not adoptable: build a fresh one below
+        c.link_table = nullptr;
+        c.link_items = 0;
+        c.link_size  = 0;
     }
+#endif
     uint32_t items = om::map::clmtItemsForFragments(om::map::kClmtFirstTryFragments);
     for (int attempt = 1; attempt <= 2; attempt++) {
         const size_t bytes = (size_t)items * sizeof(uint32_t);
@@ -247,7 +284,8 @@ void attachLinkMap(int z) {
         // size in DWORDs before the call — that is the only field the driver reads before it writes.
         uint32_t* tbl = (uint32_t*)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
         if (tbl == nullptr) {
-            ESP_LOGW(TAG, "z%d: no PSRAM for the fast-seek link map (%u B): seeking as before", z, (unsigned)bytes);
+            ESP_LOGW(TAG, "%s: no PSRAM for the fast-seek link map (%u B): seeking as before", name,
+                     (unsigned)bytes);
             return;
         }
         tbl[0]            = items;
@@ -258,10 +296,10 @@ void attachLinkMap(int z) {
             if (!g_pack.clmt.adopt(tbl, items)) {   // cannot happen: closePack() dropped the previous one
                 g_pack.pack.cltbl = nullptr;
                 heap_caps_free(tbl);
-                ESP_LOGW(TAG, "z%d: fast seek off (the previous link map was still held): seeking as before", z);
+                ESP_LOGW(TAG, "%s: fast seek off (the previous link map was still held): seeking as before", name);
                 return;
             }
-            ESP_LOGI(TAG, "z%d: fast seek on, link map %u fragment(s), %u B", z,
+            ESP_LOGI(TAG, "%s: fast seek on, link map %u fragment(s), %u B", name,
                      (unsigned)om::map::clmtFragmentsForItems(tbl[0]), (unsigned)bytes);
             return;
         }
@@ -271,30 +309,56 @@ void attachLinkMap(int z) {
         heap_caps_free(tbl);
         const om::map::ClmtRetry again  = om::map::clmtRetry(needed, items);
         if (!again.retry) {
-            ESP_LOGW(TAG, "z%d: fast seek off (f_lseek CREATE_LINKMAP: %d, %u DWORD(s) needed): seeking as before",
-                     z, (int)fr, (unsigned)needed);
+            ESP_LOGW(TAG, "%s: fast seek off (f_lseek CREATE_LINKMAP: %d, %u DWORD(s) needed): seeking as before",
+                     name, (int)fr, (unsigned)needed);
             return;
         }
-        ESP_LOGI(TAG, "z%d: the pack needs a %u-DWORD link map (%u B); retrying once", z, (unsigned)again.items,
+        ESP_LOGI(TAG, "%s: the pack needs a %u-DWORD link map (%u B); retrying once", name, (unsigned)again.items,
                  (unsigned)(again.items * sizeof(uint32_t)));
         items = again.items;
     }
-    ESP_LOGW(TAG, "z%d: fast seek off after two tries: seeking as before", z);
+    ESP_LOGW(TAG, "%s: fast seek off after two tries: seeking as before", name);
 }
 #endif
 
-// Open the pack that serves `z`, reusing it when it is already the open one. Single-owner: the worker task, or
-// boot before any view exists. The FIL lives here and is closed in closePack() — the om-map worker is the only
-// opener, which is what keeps the mount's open-file count at two.
-bool ensurePack(int z) {
-    if (g_pack.z == z && g_pack.idx != nullptr && g_pack.pack_open) return true;
-    closePack();
-    const char* dir = om::map::packDirForZoom(z);
-    if (dir == nullptr) {
-        ESP_LOGW(TAG, "z%d: no pack covers this zoom", z);
+// Size (or reuse) a discovered pack's block-search PSRAM. Allocation only — no index reads at open; the block
+// keys fill lazily. The storage lives in the PackCache so a return to this pack keeps it warm; the same numbers
+// per pack as before (keys: one Entry per block; LRU: kBlockLruSlots x kBlockRecords Entries).
+bool ensureBlockCache(int index, uint32_t count) {
+    PackCache&     c      = g_pack_cache[index];
+    const uint32_t blocks = om::map::blockCount(count);
+    if (c.block_key_storage != nullptr && c.block_blocks == blocks) return true;
+    freeBlockCache(c);
+
+    c.block_key_storage = (om::map::Entry*)heap_caps_malloc((size_t)blocks * sizeof(om::map::Entry),
+                                                            MALLOC_CAP_SPIRAM);
+    c.block_key_valid   = (uint8_t*)heap_caps_calloc(blocks, 1, MALLOC_CAP_SPIRAM);
+    c.block_lru_storage = (om::map::Entry*)heap_caps_malloc(
+        (size_t)om::map::kBlockLruSlots * om::map::kBlockRecords * sizeof(om::map::Entry), MALLOC_CAP_SPIRAM);
+    c.block_lru_id    = (uint32_t*)heap_caps_calloc(om::map::kBlockLruSlots, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    c.block_lru_got   = (uint32_t*)heap_caps_calloc(om::map::kBlockLruSlots, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    c.block_lru_valid = (uint8_t*)heap_caps_calloc(om::map::kBlockLruSlots, 1, MALLOC_CAP_SPIRAM);
+    if (c.block_key_storage == nullptr || c.block_key_valid == nullptr || c.block_lru_storage == nullptr ||
+        c.block_lru_id == nullptr || c.block_lru_got == nullptr || c.block_lru_valid == nullptr) {
+        freeBlockCache(c);
         return false;
     }
-    const char drive = probeDrive(dir);
+    c.block_blocks = blocks;
+    return true;
+}
+
+// Open discovered pack `index`, reusing it when it is already the open one. Single-owner: the worker task, or
+// boot before any view exists. The FIL lives here and is closed in closePack() — the om-map worker is the only
+// opener, which is what keeps the mount's open-file count at two.
+bool ensurePackIndex(int index) {
+    if (index < 0 || index >= g_pack_count) return false;
+    if (g_pack.index == index && g_pack.idx != nullptr && g_pack.pack_open) return true;
+    closePack();
+    om::map::PackInfo& p = g_infos[index];
+    if (!p.present || !p.on) return false;
+    const char* dir  = p.name;
+    char        drive = (index < om::map::kMaxMapPacks) ? g_pack_drive[index] : 0;
+    if (drive == 0) drive = probeDrive(dir);
     if (drive == 0) return false;
 
     char idxPath[80], packPath[80];
@@ -326,60 +390,37 @@ bool ensurePack(int z) {
         fclose(idx);
         return false;
     }
-    g_pack.z         = z;
+    g_pack.index     = index;
     g_pack.idx       = idx;
     g_pack.pack_open = true;
     g_pack.drive     = drive;
     g_pack.count     = (uint32_t)(size / (long)om::map::kIdxRecordBytes);
+    p.tiles          = g_pack.count;   // the index is the authority for the count
 
-    // S514: size the block search's PSRAM. This is allocation only — opening a pack reads NO index records, so it
-    // stays fast; the block keys fill lazily as searches visit them. If PSRAM is short, the pack still works: the
-    // search falls back to the old binary search (correct, just more reads).
-    const uint32_t blocks = om::map::blockCount(g_pack.count);
-    g_pack.block_key_storage = (om::map::Entry*)heap_caps_malloc((size_t)blocks * sizeof(om::map::Entry),
-                                                                 MALLOC_CAP_SPIRAM);
-    g_pack.block_key_valid   = (uint8_t*)heap_caps_calloc(blocks, 1, MALLOC_CAP_SPIRAM);
-    g_pack.block_lru_storage = (om::map::Entry*)heap_caps_malloc(
-        (size_t)om::map::kBlockLruSlots * om::map::kBlockRecords * sizeof(om::map::Entry), MALLOC_CAP_SPIRAM);
-    g_pack.block_lru_id    = (uint32_t*)heap_caps_calloc(om::map::kBlockLruSlots, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
-    g_pack.block_lru_got   = (uint32_t*)heap_caps_calloc(om::map::kBlockLruSlots, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
-    g_pack.block_lru_valid = (uint8_t*)heap_caps_calloc(om::map::kBlockLruSlots, 1, MALLOC_CAP_SPIRAM);
-    if (g_pack.block_key_storage && g_pack.block_key_valid && g_pack.block_lru_storage && g_pack.block_lru_id &&
-        g_pack.block_lru_got && g_pack.block_lru_valid) {
-        g_pack.block.key         = g_pack.block_key_storage;
-        g_pack.block.key_valid   = g_pack.block_key_valid;
-        g_pack.block.key_cap     = blocks;
-        g_pack.block.block       = g_pack.block_lru_storage;
-        g_pack.block.block_id    = g_pack.block_lru_id;
-        g_pack.block.block_got   = g_pack.block_lru_got;
-        g_pack.block.block_valid = g_pack.block_lru_valid;
+    g_pack.block = om::map::BlockCache{};
+    if (ensureBlockCache(index, g_pack.count)) {
+        PackCache& c           = g_pack_cache[index];
+        g_pack.block.key       = c.block_key_storage;
+        g_pack.block.key_valid = c.block_key_valid;
+        g_pack.block.key_cap   = c.block_blocks;
+        g_pack.block.block     = c.block_lru_storage;
+        g_pack.block.block_id  = c.block_lru_id;
+        g_pack.block.block_got = c.block_lru_got;
+        g_pack.block.block_valid = c.block_lru_valid;
         g_pack.block.lru_slots   = om::map::kBlockLruSlots;
         g_pack.block.next        = 0;
-        ESP_LOGI(TAG, "z%d: block index %u block(s), %u B keys + %u B LRU", z, (unsigned)blocks,
-                 (unsigned)(blocks * sizeof(om::map::Entry)),
+        ESP_LOGI(TAG, "%s: block index %u block(s), %u B keys + %u B LRU", dir, (unsigned)c.block_blocks,
+                 (unsigned)(c.block_blocks * sizeof(om::map::Entry)),
                  (unsigned)(om::map::kBlockLruSlots * om::map::kBlockRecords * sizeof(om::map::Entry)));
     } else {
-        heap_caps_free(g_pack.block_key_storage);
-        heap_caps_free(g_pack.block_key_valid);
-        heap_caps_free(g_pack.block_lru_storage);
-        heap_caps_free(g_pack.block_lru_id);
-        heap_caps_free(g_pack.block_lru_got);
-        heap_caps_free(g_pack.block_lru_valid);
-        g_pack.block_key_storage = nullptr;
-        g_pack.block_key_valid   = nullptr;
-        g_pack.block_lru_storage = nullptr;
-        g_pack.block_lru_id      = nullptr;
-        g_pack.block_lru_got     = nullptr;
-        g_pack.block_lru_valid   = nullptr;
-        g_pack.block             = om::map::BlockCache{};
-        ESP_LOGW(TAG, "z%d: no PSRAM for the block index; binary search per tile", z);
+        ESP_LOGW(TAG, "%s: no PSRAM for the block index; binary search per tile", dir);
     }
-    ESP_LOGI(TAG, "z%d: pack %s open on drive %c:, %u tiles, %lu B", z, dir, drive, (unsigned)g_pack.count,
-             (unsigned long)f_size(&g_pack.pack));
+    ESP_LOGI(TAG, "%s: pack open on drive %c:, %u tiles, %lu B (z%d-%d)", dir, drive, (unsigned)g_pack.count,
+             (unsigned long)f_size(&g_pack.pack), p.min_zoom, p.max_zoom);
 #if FF_USE_FASTSEEK
     // S514/EST-452: last, so the open's own numbers are logged first and a slow map build cannot be mistaken for
     // a slow open. A failure here leaves the pack usable (slow seeks), which is exactly v48's behaviour.
-    attachLinkMap(z);
+    attachLinkMap(index);
 #endif
     return true;
 }
@@ -426,49 +467,60 @@ bool lookupEntry(uint8_t z, uint32_t x, uint32_t y, om::map::Entry* out) {
     return readRecord(g_pack.idx, (uint32_t)record, out);
 }
 
-// Read the compressed bytes of one tile into a fresh PSRAM buffer. nullptr = the pack does not have it, or the card
-// refused. The caller frees it.
+// Read the compressed bytes of one tile into a fresh PSRAM buffer. nullptr = no candidate pack has it, or the card
+// refused. The caller frees it. T2: the candidates are in NAME order, so this tries the first, then the next; a
+// pack whose known bounds exclude the tile never reaches ensurePackIndex() and touches no card. The pack that
+// served the tile comes back in `out_pack` for the attribution.
 //
 // S513: the read is f_lseek/f_read on the FatFs FIL, NOT fseek/fread. picolibc's off_t is a signed 32-bit long, so
 // `(long)e.offset` turned every z17 offset past 2^31-1 negative, fseek returned -1, and the tile became a silent
 // hole in the failed ring (Maribor, Ptuj, Murska Sobota, Krsko). FSIZE_t here is a 32-bit UNSIGNED DWORD
 // (ffconf.h:282 FF_FS_EXFAT 0 -> ff.h:82), so the whole 4 GiB - 1 is reachable; FF_FS_REENTRANT is 1
 // (ffconf.h:326), so a direct call is safe next to the VFS.
-uint8_t* readTileBytes(uint8_t z, uint32_t x, uint32_t y, uint32_t* out_len) {
-    if (!ensurePack(z)) return nullptr;
-    om::map::Entry e;
-    if (!lookupEntry(z, x, y, &e)) return nullptr;
+uint8_t* readTileBytes(uint8_t z, uint32_t x, uint32_t y, uint32_t* out_len, int* out_pack) {
+    int       candidates[om::map::kMaxMapPacks];
+    const int n = om::map::packCandidates(g_infos, g_pack_count, (int)z, x, y, candidates,
+                                          om::map::kMaxMapPacks);
+    for (int k = 0; k < n; ++k) {
+        const int index = candidates[k];
+        if (!ensurePackIndex(index)) continue;
+        om::map::Entry e;
+        if (!lookupEntry(z, x, y, &e)) continue;   // a hole here: the next pack may still have the tile
 
-    om::map::ReadRange rr;
-    if (!om::map::readRangeFor(e, &rr)) {
-        // Cannot be a FAT32 range: say so with the numbers instead of seeking somewhere else on the card.
-        if (!g_read_fail_logged) {
-            g_read_fail_logged = true;
-            ESP_LOGE(TAG, "z%d %u/%u: offset %llu + %u B is past 4 GiB - 1, not a FAT32 tile (logged once per fill)",
-                     z, (unsigned)x, (unsigned)y, (unsigned long long)e.offset, (unsigned)e.length);
+        om::map::ReadRange rr;
+        if (!om::map::readRangeFor(e, &rr)) {
+            // Cannot be a FAT32 range: say so with the numbers instead of seeking somewhere else on the card.
+            if (!g_read_fail_logged) {
+                g_read_fail_logged = true;
+                ESP_LOGE(TAG,
+                         "z%d %u/%u: offset %llu + %u B is past 4 GiB - 1, not a FAT32 tile (logged once per fill)",
+                         z, (unsigned)x, (unsigned)y, (unsigned long long)e.offset, (unsigned)e.length);
+            }
+            continue;
         }
-        return nullptr;
-    }
 
-    uint8_t* raw = (uint8_t*)allocDecoderMem(rr.length, JPEG_DEC_ALLOC_INPUT_BUFFER);
-    if (raw == nullptr) return nullptr;
-    UINT          br = 0;
-    const FRESULT seek = f_lseek(&g_pack.pack, (FSIZE_t)rr.offset);
-    const FRESULT read = (seek == FR_OK) ? f_read(&g_pack.pack, raw, rr.length, &br) : seek;
-    if (seek != FR_OK || read != FR_OK || br != rr.length) {
-        // Once per fill: a hole must never be silent again, and a flood of the same line is not more information.
-        if (!g_read_fail_logged) {
-            g_read_fail_logged = true;
-            ESP_LOGE(TAG, "z%d %u/%u: READ FAILED at offset %u (%u B, seek %d read %d got %u) on drive %c: "
-                          "- logged once per fill",
-                     z, (unsigned)x, (unsigned)y, (unsigned)rr.offset, (unsigned)rr.length, (int)seek, (int)read,
-                     (unsigned)br, g_pack.drive);
+        uint8_t* raw = (uint8_t*)allocDecoderMem(rr.length, JPEG_DEC_ALLOC_INPUT_BUFFER);
+        if (raw == nullptr) return nullptr;
+        UINT          br   = 0;
+        const FRESULT seek = f_lseek(&g_pack.pack, (FSIZE_t)rr.offset);
+        const FRESULT read = (seek == FR_OK) ? f_read(&g_pack.pack, raw, rr.length, &br) : seek;
+        if (seek != FR_OK || read != FR_OK || br != rr.length) {
+            // Once per fill: a hole must never be silent again, and a flood of the same line is not more information.
+            if (!g_read_fail_logged) {
+                g_read_fail_logged = true;
+                ESP_LOGE(TAG, "z%d %u/%u: READ FAILED at offset %u (%u B, seek %d read %d got %u) on drive %c: "
+                              "- logged once per fill",
+                         z, (unsigned)x, (unsigned)y, (unsigned)rr.offset, (unsigned)rr.length, (int)seek,
+                         (int)read, (unsigned)br, g_pack.drive);
+            }
+            heap_caps_free(raw);
+            continue;
         }
-        heap_caps_free(raw);
-        return nullptr;
+        *out_len = rr.length;
+        if (out_pack != nullptr) *out_pack = index;
+        return raw;
     }
-    *out_len = rr.length;
-    return raw;
+    return nullptr;
 }
 
 // ---------------------------------------------------------------------------------------------- decoders
@@ -528,10 +580,13 @@ bool decodeSw(const uint8_t* raw, uint32_t len, uint16_t* out, int* out_w, int* 
     return true;
 }
 
-// Read and decode one tile into `out`. Single-owner (the worker, or boot before any view exists).
-bool decodeInto(uint8_t z, uint32_t x, uint32_t y, uint16_t* out, int* out_w, int* out_h, bool* used_hw) {
-    uint32_t len = 0;
-    uint8_t* raw = readTileBytes(z, x, y, &len);
+// Read and decode one tile into `out`. Single-owner (the worker, or boot before any view exists). `used_pack` is
+// the candidate that served it, for the attribution tally; -1 when nothing was read or the decode failed.
+bool decodeInto(uint8_t z, uint32_t x, uint32_t y, uint16_t* out, int* out_w, int* out_h, bool* used_hw,
+                int* used_pack) {
+    uint32_t len  = 0;
+    int      pack = -1;
+    uint8_t* raw  = readTileBytes(z, x, y, &len, &pack);
     if (raw == nullptr) return false;
     bool ok = decodeHw(raw, len, out);
     if (used_hw) *used_hw = ok;
@@ -542,6 +597,7 @@ bool decodeInto(uint8_t z, uint32_t x, uint32_t y, uint16_t* out, int* out_w, in
         ok = decodeSw(raw, len, out, out_w, out_h);
     }
     heap_caps_free(raw);
+    if (used_pack) *used_pack = ok ? pack : -1;
     return ok;
 }
 
@@ -597,13 +653,16 @@ void fillTask(void*) {
                 continue;
             }
 
-            const int64_t t0      = esp_timer_get_time();
-            bool          used_hw = false;
-            const bool    ok      = (out != nullptr) && decodeInto(z, x, y, out, nullptr, nullptr, &used_hw);
+            const int64_t t0       = esp_timer_get_time();
+            bool          used_hw  = false;
+            int           used_pack = -1;
+            const bool    ok =
+                (out != nullptr) && decodeInto(z, x, y, out, nullptr, nullptr, &used_hw, &used_pack);
             const long    us      = (long)(esp_timer_get_time() - t0);
 
             xSemaphoreTake(g_lock, portMAX_DELAY);
             g_cache.commit(slot, ok);
+            g_slot_pack[slot] = ok ? used_pack : -1;
             ++g_fill_tiles;
             g_landed = true;
             xSemaphoreGive(g_lock);
@@ -624,6 +683,9 @@ void begin() {
     if (g_lock == nullptr) g_lock = xSemaphoreCreateMutex();
     if (g_wake == nullptr) g_wake = xSemaphoreCreateBinary();
     loadMapSettings();   // S514/EST-447: NVS is up by now (app_main initialises it before the card mount)
+    // T1: the card is mounted before begin() (app_main's mountSd()), so this is the boot discovery; a later
+    // begin() after a remount rediscovers and rebuilds the same per-pack caches.
+    discoverPacks();
 
     // Once the boot check has refused the codec, it stays refused: begin() can be called again (card remount) and
     // must not quietly resurrect a decoder that was measured to draw the wrong picture.
@@ -649,6 +711,9 @@ void begin() {
 
     if (g_lock) xSemaphoreTake(g_lock, portMAX_DELAY);
     g_cache.reset();
+    for (int i = 0; i < om::map::kCacheSlots; ++i) g_slot_pack[i] = -1;
+    for (int i = 0; i < om::map::kMaxMapPacks; ++i) g_frame_drawn[i] = 0;
+    g_frame_z = -1;
     g_req_n = g_req_i = 0;
     g_busy            = false;
     g_landed          = false;
@@ -671,6 +736,8 @@ bool drawTile(uint8_t z, uint32_t x, uint32_t y, int dx, int dy, TileBlit blit, 
     // The copy happens under the lock: one tile is a fraction of a millisecond of memcpy, and the worker must not
     // evict this buffer while it is being read.
     blit(g_pixels[slot], kTileSide, kTileSide, dx, dy, ctx);
+    if (g_slot_pack[slot] >= 0 && g_slot_pack[slot] < g_pack_count && g_infos[g_slot_pack[slot]].on)
+        ++g_frame_drawn[g_slot_pack[slot]];
     xSemaphoreGive(g_lock);
     return true;
 }
@@ -688,6 +755,8 @@ bool drawTileScaled(uint8_t z, uint32_t x, uint32_t y, int sx, int sy, int sw, i
         return false;
     }
     blit(g_pixels[slot], kTileSide, kTileSide, sx, sy, sw, sh, dx, dy, dw, dh, ctx);
+    if (g_slot_pack[slot] >= 0 && g_slot_pack[slot] < g_pack_count && g_infos[g_slot_pack[slot]].on)
+        ++g_frame_drawn[g_slot_pack[slot]];
     xSemaphoreGive(g_lock);
     return true;
 }
@@ -706,6 +775,8 @@ bool drawTileScaledAt(uint8_t z, uint32_t x, uint32_t y, int sx, int sy, int sw,
         return false;
     }
     blit(g_pixels[slot], kTileSide, kTileSide, sx, sy, sw, sh, dx, dy, dw, dh, ctx);
+    if (g_slot_pack[slot] >= 0 && g_slot_pack[slot] < g_pack_count && g_infos[g_slot_pack[slot]].on)
+        ++g_frame_drawn[g_slot_pack[slot]];
     xSemaphoreGive(g_lock);
     return true;
 }
@@ -713,6 +784,9 @@ bool drawTileScaledAt(uint8_t z, uint32_t x, uint32_t y, int sx, int sy, int sw,
 int showView(uint8_t z, const om::map::ViewTiles& vt) {
     if (!g_ready || g_lock == nullptr) return 0;
     xSemaphoreTake(g_lock, portMAX_DELAY);
+    // T4: this call starts the frame's visible-tile pass; the three draw calls count what each pack put on screen.
+    g_frame_z = z;
+    for (int i = 0; i < om::map::kMaxMapPacks; ++i) g_frame_drawn[i] = 0;
     const int n = om::map::planTiles(vt, z, g_cache, g_req, om::map::kMaxRequests);
     if (n < 0) {
         xSemaphoreGive(g_lock);
@@ -764,11 +838,13 @@ void probeOne(int z, double lat, double lon) {
     const int64_t t0      = esp_timer_get_time();
     int           w = 0, h = 0;
     bool          used_hw = false;
-    const bool    ok      = decodeInto((uint8_t)z, tx, ty, out, &w, &h, &used_hw);
+    int           used_pack = -1;
+    const bool    ok      = decodeInto((uint8_t)z, tx, ty, out, &w, &h, &used_hw, &used_pack);
     const long    us      = (long)(esp_timer_get_time() - t0);
 
     xSemaphoreTake(g_lock, portMAX_DELAY);
     g_cache.commit(slot, ok);
+    g_slot_pack[slot] = ok ? used_pack : -1;
     xSemaphoreGive(g_lock);
 
     if (!ok) {
@@ -825,7 +901,7 @@ void verifyDecoders(double lat, double lon) {
     const uint32_t ty = om::map::tileYForLat(lat, z);
 
     uint32_t len = 0;
-    uint8_t* raw = readTileBytes((uint8_t)z, tx, ty, &len);
+    uint8_t* raw = readTileBytes((uint8_t)z, tx, ty, &len, nullptr);
     if (raw == nullptr) {
         ESP_LOGW(TAG, "decoder check: no tile to compare");
         return;
@@ -968,14 +1044,6 @@ bool writeU8(const char* key, uint8_t value) {
     return r == ESP_OK;
 }
 
-// A pack directory's cache slot, or -1 for a name this section does not show.
-int packSlot(const char* dir) {
-    if (dir == nullptr) return -1;
-    if (strcmp(dir, "slo") == 0) return 0;
-    if (strcmp(dir, "slo16") == 0) return 1;
-    if (strcmp(dir, "slo17") == 0) return 2;
-    return -1;
-}
 }  // namespace
 
 uint8_t mapStartPosition() {
@@ -1155,44 +1223,360 @@ bool clearMyPosition() {
     return true;
 }
 
-bool packStatus(const char* dir, PackStatus* out) {
-    if (out == nullptr) return false;
-    const int slot = packSlot(dir);
-    if (slot < 0) return false;
-    static PackStatus cache[3];
-    static bool       cached[3] = {false, false, false};
-    if (!cached[slot]) {
-        cached[slot] = true;
-        PackStatus st;
-        char       path[80];
-        FILINFO    info;
-        for (char d = '0'; d <= '9'; d++) {
-            snprintf(path, sizeof(path), "%c:/maps/%s/tiles.pack", d, dir);
-            if (f_stat(path, &info) == FR_OK && info.fsize > 0) {
-                st.present = true;
-                st.bytes   = (uint64_t)info.fsize;
-                break;
-            }
-        }
-        if (st.present) {
-            // The index stays on stdio (the same path the map opens): its size / one record is the count,
-            // with no scan and without touching the map's own open handles.
-            snprintf(path, sizeof(path), "/sdcard/maps/%s/tiles.idx", dir);
-            FILE* idx = fopen(path, "rb");
-            if (idx != nullptr) {
-                if (fseek(idx, 0, SEEK_END) == 0) {
-                    const long size = ftell(idx);
-                    if (size > 0) st.tiles = (uint32_t)((size_t)size / om::map::kIdxRecordBytes);
-                }
-                fclose(idx);
-            }
-        }
-        cache[slot] = st;
-        ESP_LOGI(TAG, "map settings: pack %s %s, %u tiles, %llu B", dir, st.present ? "present" : "absent",
-                 (unsigned)st.tiles, (unsigned long long)st.bytes);
-    }
-    *out = cache[slot];
+// ------------------------------------------------------------------------------ S534 round T: discovery + switches
+namespace {
+
+constexpr const char* kOffListKey = "mapoffpacks";
+
+// One bounded read through FatFs. `fsize` is the WHOLE file's size, which the manifest caller uses to refuse an
+// oversize file rather than parse a prefix of it.
+bool readSmallFile(const char* path, char* out, size_t cap, size_t* got, uint64_t* fsize) {
+    if (out == nullptr || cap == 0) return false;
+    out[0] = '\0';
+    FIL f;
+    if (f_open(&f, path, FA_READ) != FR_OK) return false;
+    const uint64_t size = (uint64_t)f_size(&f);
+    if (fsize != nullptr) *fsize = size;
+    const size_t want = size < (uint64_t)(cap - 1) ? (size_t)size : cap - 1;
+    UINT         br   = 0;
+    const FRESULT fr  = f_read(&f, out, (UINT)want, &br);
+    f_close(&f);
+    if (fr != FR_OK) return false;
+    out[br] = '\0';
+    if (got != nullptr) *got = (size_t)br;
     return true;
+}
+
+char findMapsDrive() {
+    FILINFO info;
+    char    path[16];
+    for (char d = '0'; d <= '9'; ++d) {
+        snprintf(path, sizeof(path), "%c:/maps", d);
+        if (f_stat(path, &info) == FR_OK && (info.fattrib & AM_DIR)) return d;
+    }
+    return 0;
+}
+
+// The zoom range of a pack with no manifest: the sorted index's first and last records.
+bool zoomRangeFromIndex(const char* path, int* min_z, int* max_z) {
+    FIL f;
+    if (f_open(&f, path, FA_READ) != FR_OK) return false;
+    const FSIZE_t size = f_size(&f);
+    if (size < (FSIZE_t)om::map::kIdxRecordBytes) {
+        f_close(&f);
+        return false;
+    }
+    uint8_t buf[om::map::kIdxRecordBytes];
+    UINT    br = 0;
+    if (f_lseek(&f, 0) != FR_OK || f_read(&f, buf, sizeof(buf), &br) != FR_OK || br != sizeof(buf)) {
+        f_close(&f);
+        return false;
+    }
+    om::map::Entry first;
+    if (!om::map::decodeEntry(buf, &first)) {
+        f_close(&f);
+        return false;
+    }
+    if (f_lseek(&f, size - (FSIZE_t)om::map::kIdxRecordBytes) != FR_OK ||
+        f_read(&f, buf, sizeof(buf), &br) != FR_OK || br != sizeof(buf)) {
+        f_close(&f);
+        return false;
+    }
+    om::map::Entry last;
+    if (!om::map::decodeEntry(buf, &last)) {
+        f_close(&f);
+        return false;
+    }
+    f_close(&f);
+    return om::map::zoomRangeFromRecords(first, last, min_z, max_z);
+}
+
+void trimText(char* s) {
+    if (s == nullptr) return;
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) s[--n] = '\0';
+    size_t start = 0;
+    while (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') ++start;
+    if (start > 0) memmove(s, s + start, n - start + 1);
+}
+
+void loadOffListText(char* out, size_t cap) {
+    if (out == nullptr || cap == 0) return;
+    out[0] = '\0';
+    nvs_handle_t h;
+    if (nvs_open("mcset", NVS_READONLY, &h) != ESP_OK) return;
+    size_t len = cap;
+    if (nvs_get_str(h, kOffListKey, out, &len) != ESP_OK) out[0] = '\0';
+    nvs_close(h);
+}
+
+bool writeOffListText(const char* text) {
+    if (text == nullptr) return false;
+    nvs_handle_t h;
+    if (nvs_open("mcset", NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t r;
+    if (text[0] == '\0') {
+        r = nvs_erase_key(h, kOffListKey);
+        if (r == ESP_ERR_NVS_NOT_FOUND) r = ESP_OK;
+    } else {
+        r = nvs_set_str(h, kOffListKey, text);
+    }
+    if (r == ESP_OK) r = nvs_commit(h);
+    nvs_close(h);
+    if (r != ESP_OK) ESP_LOGE(TAG, "map settings: OFF list write failed (%s)", esp_err_to_name(r));
+    return r == ESP_OK;
+}
+
+// The worker may be inside f_read on the pack we are about to free. Wait until it has DRAINED the queue it was
+// given (this does not stop or cancel the queue; g_busy stays true while any queued tile is unfinished). False
+// means the wait timed out and the map is still loading.
+bool waitIdle(uint32_t timeout_ms) {
+    const int64_t start = esp_timer_get_time();
+    while (g_busy) {
+        if ((uint64_t)(esp_timer_get_time() - start) >= (uint64_t)timeout_ms * 1000ULL) break;
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    return !g_busy;
+}
+
+}  // namespace
+
+// T1: list /maps/* once per begin() (the card is mounted by then), keep up to kMaxMapPacks folders that hold both
+// tiles.pack and tiles.idx, name-sort them, and apply the NVS OFF list. A manifest is optional; its absence only
+// costs the zoom range (read from the records) and the attribution/bounds.
+void discoverPacks() {
+    if (!waitIdle(3000)) {
+        ESP_LOGW(TAG, "map packs: the tile worker did not stop; keeping the old pack list");
+        return;
+    }
+    closePack();
+    for (int i = 0; i < om::map::kMaxMapPacks; ++i) freePackCache(i);
+    g_pack_count = 0;
+
+    const char drive = findMapsDrive();
+    if (drive == 0) {
+        ESP_LOGW(TAG, "map packs: no mounted drive has /maps (probed 0:-9:)");
+        return;
+    }
+    char root[16];
+    snprintf(root, sizeof(root), "%c:/maps", drive);
+    FF_DIR  dir;
+    FILINFO info;
+    if (f_opendir(&dir, root) != FR_OK) {
+        ESP_LOGW(TAG, "map packs: cannot list %s", root);
+        return;
+    }
+
+    int found   = 0;
+    int ignored = 0;
+    while (f_readdir(&dir, &info) == FR_OK && info.fname[0] != '\0') {
+        if (!(info.fattrib & AM_DIR)) continue;
+        if (strcmp(info.fname, ".") == 0 || strcmp(info.fname, "..") == 0) continue;
+        if (strlen(info.fname) >= om::map::kPackNameMax) {
+            ++ignored;
+            ESP_LOGW(TAG, "map packs: folder name too long, ignored");
+            continue;
+        }
+        // The length was checked above; copying into a fixed array also tells the compiler the bound, so the
+        // path snprintf()s below cannot be flagged as truncating.
+        char folder[om::map::kPackNameMax];
+        const size_t folder_len = strlen(info.fname);
+        memcpy(folder, info.fname, folder_len + 1);
+        char packPath[96], idxPath[96], manifestPath[96], attrPath[96];
+        snprintf(packPath, sizeof(packPath), "%c:/maps/%s/tiles.pack", drive, folder);
+        snprintf(idxPath, sizeof(idxPath), "%c:/maps/%s/tiles.idx", drive, folder);
+        snprintf(manifestPath, sizeof(manifestPath), "%c:/maps/%s/manifest.json", drive, folder);
+        snprintf(attrPath, sizeof(attrPath), "%c:/maps/%s/attribution.txt", drive, folder);
+        FILINFO pi, ii;
+        if (f_stat(packPath, &pi) != FR_OK || (pi.fattrib & AM_DIR) || pi.fsize == 0) continue;
+        if (f_stat(idxPath, &ii) != FR_OK || (ii.fattrib & AM_DIR) || ii.fsize == 0) continue;
+        if ((ii.fsize % (FSIZE_t)om::map::kIdxRecordBytes) != 0) {
+            ++ignored;
+            ESP_LOGW(TAG, "map packs: %s/tiles.idx is not whole records, ignored", folder);
+            continue;
+        }
+        if (found >= om::map::kMaxMapPacks) {
+            ++ignored;
+            ESP_LOGW(TAG, "map packs: more than %d folders, ignoring the rest", om::map::kMaxMapPacks);
+            continue;
+        }
+
+        om::map::PackInfo& p = g_infos[found];
+        p                    = om::map::PackInfo{};
+        memcpy(p.name, folder, folder_len + 1);
+        p.present = true;
+        p.tiles   = (uint32_t)((uint64_t)ii.fsize / om::map::kIdxRecordBytes);
+        p.bytes   = (uint64_t)pi.fsize;
+
+        const size_t manifest_cap = om::map::kManifestMaxBytes + 1;
+        char*        manifest     = (char*)malloc(manifest_cap);
+        if (manifest != nullptr) {
+            size_t   got  = 0;
+            uint64_t size = 0;
+            if (readSmallFile(manifestPath, manifest, manifest_cap, &got, &size) && got > 0 &&
+                size <= om::map::kManifestMaxBytes) {
+                om::map::PackManifest m;
+                if (om::map::parseManifest(manifest, got, &m)) {
+                    if (m.has_min_zoom && m.has_max_zoom && m.min_zoom <= m.max_zoom) {
+                        p.zoom_known = true;
+                        p.min_zoom   = m.min_zoom;
+                        p.max_zoom   = m.max_zoom;
+                    }
+                    if (m.has_tiles) p.tiles = m.tiles;
+                    if (m.has_bytes) p.bytes = m.bytes;
+                    p.bounds = m.bounds;
+                    if (m.has_attribution) snprintf(p.attribution, sizeof(p.attribution), "%s", m.attribution);
+                } else {
+                    ESP_LOGW(TAG, "map packs: %s/manifest.json is not readable JSON; using the index", p.name);
+                }
+            }
+            free(manifest);
+        }
+        if (!p.zoom_known && !zoomRangeFromIndex(idxPath, &p.min_zoom, &p.max_zoom)) {
+            ++ignored;
+            ESP_LOGW(TAG, "map packs: %s has no usable zoom range, ignored", p.name);
+            continue;
+        }
+        p.zoom_known = true;
+        if (p.attribution[0] == '\0') {
+            char     attr[om::map::kPackAttributionMax];
+            size_t   got  = 0;
+            uint64_t size = 0;
+            if (readSmallFile(attrPath, attr, sizeof(attr), &got, &size) && got > 0) {
+                trimText(attr);
+                if (size > sizeof(attr) - 1) {
+                    // S535 T2 (F1): the file is longer than the bound, so `attr` is only its prefix. End it at a
+                    // whole code point with an ellipsis, exactly as the manifest path does.
+                    om::map::clipTextPrefixWithEllipsis(attr, p.attribution, sizeof(p.attribution));
+                } else {
+                    snprintf(p.attribution, sizeof(p.attribution), "%s", attr);
+                }
+            }
+        }
+        g_pack_drive[found] = drive;
+        ++found;
+    }
+    f_closedir(&dir);
+    g_pack_count = found;
+
+    // Name order is the try order (T2), so sort once here instead of in every tile lookup.
+    for (int i = 1; i < found; ++i) {
+        const om::map::PackInfo key = g_infos[i];
+        const char              kd  = g_pack_drive[i];
+        int                     j   = i - 1;
+        while (j >= 0 && strcmp(g_infos[j].name, key.name) > 0) {
+            g_infos[j + 1]      = g_infos[j];
+            g_pack_drive[j + 1] = g_pack_drive[j];
+            --j;
+        }
+        g_infos[j + 1]      = key;
+        g_pack_drive[j + 1] = kd;
+    }
+
+    char off[320];
+    loadOffListText(off, sizeof(off));
+    om::map::applyOffList(g_infos, g_pack_count, off);
+    char off_names[om::map::kMaxMapPacks][om::map::kPackNameMax];
+    const int off_n = om::map::parseOffList(off, off_names, om::map::kMaxMapPacks);
+
+    ESP_LOGI(TAG, "map packs: %d found on drive %c:, %d ignored, %d OFF", g_pack_count, drive, ignored, off_n);
+    for (int i = 0; i < g_pack_count; ++i) {
+        const om::map::PackInfo& p = g_infos[i];
+        ESP_LOGI(TAG, "map packs: %s z%d-%d %s, %u tiles, %llu B, bounds %s, attribution \"%s\"", p.name, p.min_zoom,
+                 p.max_zoom, p.on ? "on" : "OFF", (unsigned)p.tiles, (unsigned long long)p.bytes,
+                 p.bounds.known ? "known" : "unknown", p.attribution);
+    }
+
+    if (g_lock) xSemaphoreTake(g_lock, portMAX_DELAY);
+    g_cache.reset();
+    for (int i = 0; i < om::map::kCacheSlots; ++i) g_slot_pack[i] = -1;
+    for (int i = 0; i < om::map::kMaxMapPacks; ++i) g_frame_drawn[i] = 0;
+    g_frame_z = -1;
+    g_req_n = g_req_i = 0;
+    g_busy   = false;
+    g_landed = true;
+    if (g_lock) xSemaphoreGive(g_lock);
+}
+
+int packCount() { return g_pack_count; }
+
+bool packAt(int index, om::map::PackInfo* out) {
+    if (out == nullptr || index < 0 || index >= g_pack_count) return false;
+    *out = g_infos[index];
+    return true;
+}
+
+// T5: the first ON pack with known bounds, for the start view. The decision is core/map_packs firstPackStart.
+bool firstOnPackStart(om::map::PackStart* out) {
+    return om::map::firstPackStart(g_infos, g_pack_count, out);
+}
+
+// T3: switch one pack on/off. Stored as the NVS OFF list only (default all ON). Switching OFF frees that pack's
+// per-pack caches (block index, LRU, link map) and drops every decoded tile, so none of its pixels can be drawn
+// afterwards. The worker is WAITED OUT first (drained, not stopped): it may be inside f_read on the pack we are
+// about to free. S535 T2 (F4): the result names the real failure, Busy (still loading) vs Storage (NVS refused).
+om::map::PackSwitch setPackEnabled(int index, bool on) {
+    if (index < 0 || index >= g_pack_count) return om::map::PackSwitch::Storage;
+    if (g_infos[index].on == on) return om::map::PackSwitch::Ok;
+    if (!waitIdle(3000)) {
+        ESP_LOGW(TAG, "map packs: %s not switched: the tile worker is still busy", g_infos[index].name);
+        return om::map::PackSwitch::Busy;
+    }
+    const bool old    = g_infos[index].on;
+    g_infos[index].on = on;
+    char text[320];
+    om::map::buildOffList(g_infos, g_pack_count, text, sizeof(text));
+    if (!writeOffListText(text)) {
+        g_infos[index].on = old;
+        return om::map::PackSwitch::Storage;
+    }
+    if (!on) {
+        if (g_pack.index == index) closePack();
+        freePackCache(index);
+    }
+    if (g_lock) xSemaphoreTake(g_lock, portMAX_DELAY);
+    g_cache.reset();
+    for (int i = 0; i < om::map::kCacheSlots; ++i) g_slot_pack[i] = -1;
+    for (int i = 0; i < om::map::kMaxMapPacks; ++i) g_frame_drawn[i] = 0;
+    g_req_n = g_req_i = 0;
+    g_busy   = false;
+    g_landed = true;
+    if (g_lock) xSemaphoreGive(g_lock);
+    ESP_LOGI(TAG, "map packs: %s %s (OFF list \"%s\")", g_infos[index].name, on ? "ON" : "OFF", text);
+    return om::map::PackSwitch::Ok;
+}
+
+// T4: the attribution of the pack that drew most of this frame's visible tiles, else the first ON pack covering
+// the zoom, else empty. Bounded at discovery (kPackAttributionMax) and clipped for the row by the page.
+const char* attributionForFrame() {
+    if (!g_ready || g_frame_z < 0) return "";
+    int      best   = -1;
+    uint32_t best_n = 0;
+    for (int i = 0; i < g_pack_count; ++i) {
+        if (!g_infos[i].present || !g_infos[i].on) continue;
+        if (g_frame_drawn[i] > best_n) {
+            best_n = g_frame_drawn[i];
+            best   = i;
+        }
+    }
+    if (best >= 0) return g_infos[best].attribution;
+    for (int i = 0; i < g_pack_count; ++i) {
+        if (!g_infos[i].present || !g_infos[i].on) continue;
+        if (om::map::zoomRangeCovers(g_infos[i], g_frame_z)) return g_infos[i].attribution;
+    }
+    return "";
+}
+
+bool packStatus(const char* dir, PackStatus* out) {
+    if (dir == nullptr || out == nullptr) return false;
+    for (int i = 0; i < g_pack_count; ++i) {
+        if (strcmp(g_infos[i].name, dir) != 0) continue;
+        out->present = g_infos[i].present;
+        out->tiles   = g_infos[i].tiles;
+        out->bytes   = g_infos[i].bytes;
+        return true;
+    }
+    return false;
 }
 
 }  // namespace maplink

@@ -40,6 +40,9 @@ idf_component_register(
          "menu_cards.cpp"
          # The map pack rules (S503, step 6): record layout, binary search, zoom -> pack, tile coordinates.
          "map_pack.cpp"
+         # S534 round T: any pack on the card — manifest parse, zoom range from the records, bounds, NAME-order
+         # candidates, the OFF list, the first ON pack's centre and the attribution cut. Pure, host-tested.
+         "map_packs.cpp"
          # The Map page arithmetic (S503): view tiles, panning, zooming, and the decoded-tile cache.
          "map_view.cpp"
          # S515/EST-466: the nodes ON the map — lat/lon -> screen pixel (the pack's own slippy maths), the view

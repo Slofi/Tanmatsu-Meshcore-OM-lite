@@ -823,7 +823,44 @@ void drawTransmissionOverlay(Screen& s, const MapView& v) {
     }
 }
 
-const char* attribution() { return "Esri, HERE, Garmin, OSM"; }
+// T4: the attribution comes from the pack, not from a fixed string. It is clipped to the map's width in WHOLE
+// UTF-8 code points with an ellipsis, so a long manifest cannot run under the panel or off the screen.
+void drawAttributionRight(Screen& s, int right, int y, int max_w) {
+    const char* text = om::maplink::attributionForFrame();
+    if (text == nullptr || text[0] == '\0' || max_w <= 0) return;
+    const Font* f = fontFor(Face::Hint);
+    if (f == nullptr || !f->ready()) {
+        drawTextRight(s, Face::Hint, right, y, text, kWhite);
+        return;
+    }
+    if (f->textWidth(text) <= max_w) {
+        drawTextRight(s, Face::Hint, right, y, text, kWhite);
+        return;
+    }
+    static const char kEll[] = "\xE2\x80\xA6";
+    const int        ell_w   = f->textWidth(kEll);
+    const int        limit   = max_w - ell_w;
+    if (limit <= 0) return;
+    const size_t n   = strlen(text);
+    size_t       end = 0;
+    size_t       i   = 0;
+    while (i < n) {
+        const unsigned char c = (unsigned char)text[i];
+        size_t              step = 1;
+        if ((c & 0xE0) == 0xC0) step = 2;
+        else if ((c & 0xF0) == 0xE0) step = 3;
+        else if ((c & 0xF8) == 0xF0) step = 4;
+        if (i + step > n) break;
+        if (f->textWidthRange(text, (int)(i + step)) > limit) break;
+        end = i + step;
+        i += step;
+    }
+    if (end == 0) return;
+    char buf[om::map::kPackAttributionMax + 4];
+    memcpy(buf, text, end);
+    memcpy(buf + end, kEll, sizeof(kEll));   // includes the NUL
+    drawTextRight(s, Face::Hint, right, y, buf, kWhite);
+}
 
 }  // namespace
 
@@ -1055,7 +1092,7 @@ void drawMap(Screen& s, const MapView& v) {
         drawTextCentred(s, Face::Hint, zx + zpw / 2, textBaseline(s, Face::Hint, zy, zph), ztext, kInk);
     }
 
-    drawTextRight(s, Face::Hint, kMapAreaX + drawW - 6, kMapAreaY + kMapAreaH - 6, attribution(), kWhite);
+    drawAttributionRight(s, kMapAreaX + drawW - 6, kMapAreaY + kMapAreaH - 6, drawW - 12);
 
     // S524 r8: the transmission menu / hop list / Details sheet sit above the page, under the hint bar.
     drawTransmissionOverlay(s, v);

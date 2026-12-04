@@ -103,7 +103,11 @@ void drawSettingsRows(Screen& s, const tm::SettingsSection* secs, int count, int
                 focused ? (uint16_t)(row_dim ? kDimmer : kAcc) : (uint16_t)(row_dim ? kDimmer : kDim);
             const char* label = row.label != nullptr ? row.label : "";
             drawText(s, Face::Body, pad + 6, textBaseline(s, Face::Body, top, rh), label, label_col);
-            const char* hint = (core != nullptr && row.read_hint != nullptr) ? row.read_hint(*core) : nullptr;
+            const char* hint = nullptr;
+            if (core != nullptr) {
+                if (row.read_row_hint != nullptr) hint = row.read_row_hint(*core, row);
+                else if (row.read_hint != nullptr) hint = row.read_hint(*core);
+            }
             if (hint != nullptr && hint[0] != '\0') {
                 const Font* lf = fontFor(Face::Body);
                 const int   label_w = (lf != nullptr && lf->ready()) ? lf->textWidth(label) : 0;

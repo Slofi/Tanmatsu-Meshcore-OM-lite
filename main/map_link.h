@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "map_settings.h"   // S514/EST-447: the MAP rows' choices and the last-position write rule
+#include "map_packs.h"      // S534 round T: a discovered pack and the pure rules around it
 #include "my_position.h"    // S525 r4: the manual "My position" (local only, never sent)
 #include "map_view.h"
 
@@ -88,16 +89,28 @@ bool loadMyPosition(om::map::MyPosition* out);
 bool saveMyPosition(const om::map::MyPosition& p);   // refused (and the old value kept) when not drawable
 bool clearMyPosition();
 
-// One pack's presence and size, for the read-only rows in the MAP section. `dir` is the pack directory name
-// ("slo", "slo16", "slo17"). The tile count comes from the index file's size / one record, so it needs no
-// scan and no open pack (the map's own pack handles are untouched). Answers are cached per pack: the first
-// call opens the index, later calls are free.
+// One pack's presence and size, for the read-only rows in the MAP section. `dir` is the pack directory name.
+// The answer comes from discovery's list, so it costs no card read here.
 struct PackStatus {
     bool     present = false;
     uint32_t tiles   = 0;
     uint64_t bytes   = 0;
 };
 bool packStatus(const char* dir, PackStatus* out);
+
+// ------------------------------------------------------------------------------------ S534 round T: pack list
+// What discovery found at boot (or the last begin()), in NAME order, and the switches behind the MAP rows.
+int  packCount();
+bool packAt(int index, om::map::PackInfo* out);
+// T3: on/off by folder name, stored as the NVS OFF list (mcset/mapoffpacks, a slash-separated string; absent
+// means every pack ON). Switching OFF frees that pack's caches and drops its decoded tiles. S535 T2 (F4): the
+// result says which failure it was (the map still loading vs NVS refusing); the old switch is kept on a failure.
+om::map::PackSwitch setPackEnabled(int index, bool on);
+// T5: the first ON pack with known bounds (its CENTRE only; the caller keeps the user's Start zoom).
+bool firstOnPackStart(om::map::PackStart* out);
+// T4: the current frame's attribution (the pack that drew most visible tiles, else the first ON pack covering the
+// zoom). Empty when none is known. Bounded; the page clips it to the available pixels.
+const char* attributionForFrame();
 
 }  // namespace maplink
 }  // namespace om

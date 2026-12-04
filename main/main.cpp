@@ -1180,6 +1180,8 @@ enum : uint16_t {
     kMapRowStartPos = 20,
     kMapRowStartZoom,
     kMapRowMyPosition,   // S525 r4: the manual position (local only, never sent)
+    // S534 round T: the discovered pack rows; id = kMapRowPackBase + index in maplink's name-sorted list.
+    kMapRowPackBase = 40,
 };
 
 const char* mapStartPositionValue(tm::Core&) {
@@ -1210,56 +1212,84 @@ const char* mapMyPositionValue(tm::Core&) {
     return om::map::myPositionText(buf, sizeof(buf), p);
 }
 
-// The read-only pack rows. The tile count is the index file's size / one record; `bytes` is the pack file.
-void packText(const char* dir, bool with_bytes, char* out, size_t cap) {
+// S534 round T: one row per discovered pack. The size text is the same form the old fixed rows used (MB / GB);
+// the value adds the switch, so the row reads "945 MB · on".
+void packSizeText(uint64_t bytes, char* out, size_t cap) {
     if (out == nullptr || cap == 0) return;
-    out[0] = '\0';
-    if (!g_sd_mounted) {
-        snprintf(out, cap, "no card");
-        return;
-    }
-    om::maplink::PackStatus st;
-    if (!om::maplink::packStatus(dir, &st) || !st.present) {
-        snprintf(out, cap, "absent");
-        return;
-    }
-    if (!with_bytes) {
-        snprintf(out, cap, "%u tiles", (unsigned)st.tiles);
-        return;
-    }
-    const double gb = (double)st.bytes / (1024.0 * 1024.0 * 1024.0);
+    const double gb = (double)bytes / (1024.0 * 1024.0 * 1024.0);
     if (gb >= 1.0)
-        snprintf(out, cap, "%u tiles · %.1f GB", (unsigned)st.tiles, gb);
+        snprintf(out, cap, "%.1f GB", gb);
     else
-        snprintf(out, cap, "%u tiles · %.0f MB", (unsigned)st.tiles, (double)st.bytes / (1024.0 * 1024.0));
+        snprintf(out, cap, "%.0f MB", (double)bytes / (1024.0 * 1024.0));
 }
 
-const char* mapPackSloValue(tm::Core&) {
-    static char buf[40];
-    packText("slo", false, buf, sizeof(buf));
+const char* mapPackRowValue(tm::Core&, const tm::SettingRow& row) {
+    static char buf[64];
+    const int   i = (int)row.id - (int)kMapRowPackBase;
+    om::map::PackInfo p;
+    if (!om::maplink::packAt(i, &p)) return "";
+    char size[24];
+    packSizeText(p.bytes, size, sizeof(size));
+    snprintf(buf, sizeof(buf), "%s · %s", size, p.on ? "on" : "off");
     return buf;
 }
-const char* mapPackSlo16Value(tm::Core&) {
-    static char buf[40];
-    packText("slo16", false, buf, sizeof(buf));
-    return buf;
-}
-const char* mapPackSlo17Value(tm::Core&) {
+
+const char* mapPackRowHint(tm::Core&, const tm::SettingRow& row) {
     static char buf[48];
-    packText("slo17", true, buf, sizeof(buf));
+    const int   i = (int)row.id - (int)kMapRowPackBase;
+    om::map::PackInfo p;
+    if (!om::maplink::packAt(i, &p) || !p.bounds.known) return "";
+    snprintf(buf, sizeof(buf), "%.1f-%.1f E, %.1f-%.1f N", p.bounds.west, p.bounds.east, p.bounds.south,
+             p.bounds.north);
     return buf;
 }
 
-static const tm::SettingRow kOmMapRows[] = {
-    {tm::SettingKind::Cycle, kMapRowStartPos, "Start position", "", mapStartPositionValue,
-     mapCycleStartPosition},
-    {tm::SettingKind::Cycle, kMapRowStartZoom, "Start zoom", "", mapStartZoomValue, mapCycleStartZoom},
+// A pack row's Enter: OFF asks through the shared sheet (raised by the Settings key branch); ON is immediate.
+// S535 T2 (F4): a failed switch says WHY (the map is still loading, or NVS refused) instead of always "storage".
+void mapTogglePack(tm::Core&, const tm::SettingRow& row) {
+    const int i = (int)row.id - (int)kMapRowPackBase;
+    om::map::PackInfo p;
+    if (!om::maplink::packAt(i, &p)) return;
+    const om::map::PackSwitch result = om::maplink::setPackEnabled(i, !p.on);
+    if (result != om::map::PackSwitch::Ok)
+        om::ui::noticeSet(om::map::packSwitchNotice(result), 3000);
+    else
+        om::ui::noticeSet(p.on ? "Map pack switched off" : "Map pack switched on", 3000);
+}
+
+constexpr int kMapPackValueRows = 3 + om::map::kMaxMapPacks + 1;
+tm::SettingRow g_map_rows[kMapPackValueRows];
+char           g_map_pack_label[om::map::kMaxMapPacks][48];
+
+// Rebuilt on every Settings call: discovery only changes at begin(), but the on/off state changes under it and
+// the values are live getters anyway.
+int buildMapRows() {
+    int n = 0;
+    g_map_rows[n++] = tm::SettingRow(tm::SettingKind::Cycle, kMapRowStartPos, "Start position", "",
+                                     mapStartPositionValue, mapCycleStartPosition);
+    g_map_rows[n++] = tm::SettingRow(tm::SettingKind::Cycle, kMapRowStartZoom, "Start zoom", "",
+                                     mapStartZoomValue, mapCycleStartZoom);
     // S525 r4: Action, because Enter raises the sheet (Set to the map centre / Clear when set / Cancel).
-    {tm::SettingKind::Action, kMapRowMyPosition, "My position", "", mapMyPositionValue, nullptr},
-    {tm::SettingKind::Info, 0, "slo (z9-15)", "", mapPackSloValue, nullptr},
-    {tm::SettingKind::Info, 0, "slo16 (z16)", "", mapPackSlo16Value, nullptr},
-    {tm::SettingKind::Info, 0, "slo17 (z17)", "", mapPackSlo17Value, nullptr},
-};
+    g_map_rows[n++] = tm::SettingRow(tm::SettingKind::Action, kMapRowMyPosition, "My position", "",
+                                     mapMyPositionValue, nullptr);
+
+    const int packs = om::maplink::packCount();
+    for (int i = 0; i < packs && n < kMapPackValueRows - 1; ++i) {
+        om::map::PackInfo p;
+        if (!om::maplink::packAt(i, &p)) continue;
+        snprintf(g_map_pack_label[i], sizeof(g_map_pack_label[i]), "%s (z%d-%d)", p.name, p.min_zoom, p.max_zoom);
+        g_map_rows[n] = tm::SettingRow(tm::SettingKind::Toggle, (uint16_t)(kMapRowPackBase + i),
+                                       g_map_pack_label[i], "", tm::RowValueFn(mapPackRowValue), mapTogglePack);
+        g_map_rows[n].read_row_hint = mapPackRowHint;
+        ++n;
+    }
+    if (packs == 0) {
+        // The ticket's exact line: a user with no pack must know where one goes.
+        g_map_rows[n++] = tm::SettingRow(tm::SettingKind::Info, 0,
+                                         "Copy a pack to /maps/<name>/ on the card.", "", nullptr, nullptr);
+    }
+    return n;
+}
 // ---- S514/EST-453: the RPTR section ----------------------------------------------------------------------
 // Part 1 changes nothing on a repeater, so the section carries only the two local rules: whether a password may
 // be remembered (the L2's On, its default) and one way to forget them all. "Forget all" raises the shared sheet.
@@ -1334,7 +1364,8 @@ enum class ConfirmTarget : uint8_t { Name = 0, RemoveChannel, ShowKey, RemoveCon
                                      MyPosition,             // S525 r4: Set / Clear the manual position
                                      Advert,                 // S526 rC: the 'a' key's Local / Flood sheet
                                      RadioPreset,            // S534: the preset picker's confirm sheet
-                                     RadioPathHash };        // S534: the path-hash change's confirm sheet
+                                     RadioPathHash,          // S534: the path-hash change's confirm sheet
+                                     MapPackOff };           // S534 round T: switching a map pack OFF
 
 // S534 round S: the two list sub-pages under General › RADIO / DEVICE. One enum, so only one can be open and
 // the picker's own focus/scroll cannot be confused with the event pickers'.
@@ -1454,6 +1485,9 @@ uint8_t             g_confirm_pub[32] = {0};
 
 ConfirmTarget g_confirm_target  = ConfirmTarget::Name;
 int           g_confirm_channel = -1;
+// S534 round T: the pack row the OFF question names. A row's id is an INDEX into the discovered list, which is
+// stable while Settings is open (discovery only runs at begin()), but the name is what the user reads.
+int           g_confirm_pack = -1;
 char          g_confirm_title[48] = "Change the node name?";
 char          g_confirm_text[224] = "Other nodes will see the new name after the next advert";
 char          g_confirm_apply[16] = "Apply";
@@ -1628,8 +1662,8 @@ const tm::SettingsSection* omLiteSettings(tm::Core&, int* count) {
     g_om_sections[0] = tm::SettingsSection("NODES", kOmNodesRows,
                                            (int)(sizeof(kOmNodesRows) / sizeof(kOmNodesRows[0])));
     g_om_sections[1] = tm::SettingsSection("CHAT", g_chat_tab_rows, chat_n);
-    g_om_sections[2] = tm::SettingsSection("MAP", kOmMapRows,
-                                           (int)(sizeof(kOmMapRows) / sizeof(kOmMapRows[0])));
+    const int map_n = buildMapRows();
+    g_om_sections[2] = tm::SettingsSection("MAP", g_map_rows, map_n);
     g_om_sections[3] = tm::SettingsSection("RPTR", kOmRptrRows, 2);
     if (count != nullptr) *count = 4;
     return g_om_sections;
@@ -4029,20 +4063,27 @@ extern "C" void app_main(void) {
         map_view_changed = true;
         return true;
     };
-    // THE START VIEW (S529 N1): the decision is core/map_settings.h::startCentreFor, host-tested; this only
-    // performs it. My position (the new default) / Last position / Ljubljana, and My position-not-set falls
-    // back to Ljubljana. Used by the first draw and by the 'p' pick's implied view, so they cannot disagree.
-    auto mapStartView = [&](int z2, int w, int64_t* wx, int64_t* wy) {
+    // THE START VIEW (S529 N1, T5 of S534 round T): the decision is core/map_settings.h::startCentreForMaps,
+    // host-tested; this only performs it. My position / Last position keep their saved place; an explicit
+    // Ljubljana stays Ljubljana; only the old FALLBACK to Ljubljana moves to the first ON pack with known bounds.
+    // S535 T2 (F5): the CENTRE moves, the ZOOM does not — Start zoom is the user's saved choice, so the pack's
+    // min zoom is not read here; `z2p` is no longer rewritten.
+    auto mapStartView = [&](int* z2p, int w, int64_t* wx, int64_t* wy) {
+        if (z2p == nullptr) return;
         om::map::SavedView   saved;
         om::map::MyPosition  my;
         int64_t              sx = 0, sy = 0;
+        int                  z2 = *z2p;
         // The saved record is always a WHOLE level (a half step is stored as the level below it), so the saved
         // conversion runs at that whole level and is then zoomed to z2 if z2 is a half step.
         const int  saved_whole = om::map::zoomWholeFloor(z2);
         const bool saved_ok = om::maplink::loadLastView(&saved) &&
                               om::map::startViewFromSaved(saved, saved_whole, w, om::ui::kMapAreaH, &sx, &sy);
         om::maplink::loadMyPosition(&my);
-        const om::map::StartCentre sc = om::map::startCentreFor(om::maplink::mapStartPosition(), my.set, saved_ok);
+        om::map::PackStart pack_start;
+        const bool          pack_ok = om::maplink::firstOnPackStart(&pack_start);
+        const om::map::StartCentre sc =
+            om::map::startCentreForMaps(om::maplink::mapStartPosition(), my.set, saved_ok, pack_ok);
         if (sc == om::map::StartCentre::SavedView) {
             if (om::map::zoom2Half(z2)) om::map::zoomToZoom(2 * saved_whole, z2, &sx, &sy, w, om::ui::kMapAreaH);
             *wx = sx;
@@ -4053,6 +4094,13 @@ extern "C" void app_main(void) {
         if (sc == om::map::StartCentre::MyPosition) {
             mapPlaceAt((double)my.lat_e6 / 1000000.0, (double)my.lon_e6 / 1000000.0, z2, w, om::ui::kMapAreaH, wx,
                        wy);
+            return;
+        }
+        if (sc == om::map::StartCentre::PackBounds) {
+            // F5: the first ON pack supplies the CENTRE only. The Start zoom is a saved user choice; the one
+            // whole-level rule below returns it unchanged (the start is always a whole level).
+            z2 = 2 * om::map::startZoomForPackFallback(om::map::zoomWholeFloor(z2));
+            mapPlaceAt(pack_start.lat, pack_start.lon, z2, w, om::ui::kMapAreaH, wx, wy);
             return;
         }
         mapPlaceAt(kMapLjLat, kMapLjLon, z2, w, om::ui::kMapAreaH, wx, wy);
@@ -4101,12 +4149,12 @@ extern "C" void app_main(void) {
             mv.problem = "No card: the map packs live on the SD card.";
         } else {
             if (map_wx < 0 || map_wy < 0) {
-                // First draw. S514/EST-447, extended by S529 N1: the START POSITION row decides, and it now has
-                // three answers — My position (the new default), Last position (the saved view, converted to the
-                // Start zoom) and Ljubljana. With My position not set the default falls back to Ljubljana, so a
-                // device that never set a position opens exactly where it did before. The rule is
-                // core/map_settings.h::startCentreFor (host-tested); this only performs it and clamps.
-                mapStartView(map_z2, map_w, &map_wx, &map_wy);
+                // First draw. S514/EST-447, extended by S529 N1 and S534 round T (T5): the START POSITION row
+                // decides — My position (the new default), Last position (the saved view) and Ljubljana keep
+                // their place. Only the old FALLBACK to Ljubljana (no saved view / no My position) now opens on
+                // the first ON pack with known bounds, at its min zoom clamped 9..17. The rule is
+                // core/map_settings.h::startCentreForMaps (host-tested); this only performs it and clamps.
+                mapStartView(&map_z2, map_w, &map_wx, &map_wy);
             }
             mv.wx = map_wx;
             mv.wy = map_wy;
@@ -4227,7 +4275,7 @@ extern "C" void app_main(void) {
         if (wx < 0 || wy < 0) {
             z2 = 2 * (int)om::maplink::mapStartZoom();
             w  = om::ui::kMapAreaW;
-            mapStartView(z2, w, &wx, &wy);
+            mapStartView(&z2, w, &wx, &wy);
         }
         om::map::MyPosition mp;
         if (!om::map::myPositionCentreZoom(z2, wx, wy, w, om::ui::kMapAreaH, &mp)) return false;
@@ -6535,6 +6583,18 @@ extern "C" void app_main(void) {
                                     // opens the Map in PICK MODE at My position (when set) or the normal start
                                     // view. Enter saves there; Esc leaves it unchanged; both return HERE.
                                     enterMapPick(true);
+                                } else if (g_confirm_target == ConfirmTarget::MapPackOff) {
+                                    // S534 round T: the switch is only reported once it really happened.
+                                    // S535 T2 (F4): the notice names the REAL cause (still loading vs storage).
+                                    const om::map::PackSwitch result =
+                                        g_confirm_pack >= 0 ? om::maplink::setPackEnabled(g_confirm_pack, false)
+                                                            : om::map::PackSwitch::Storage;
+                                    if (result == om::map::PackSwitch::Ok) {
+                                        om::ui::noticeSet("Map pack switched off", 3000);
+                                    } else {
+                                        om::ui::noticeSet(om::map::packSwitchNotice(result), 3000);
+                                    }
+                                    g_confirm_pack = -1;
                                 } else if (g_confirm_target == ConfirmTarget::RadioPreset) {
                                     // S534: the confirmed preset is now written and the radio task pushes it
                                     // on its next loop. Return to the RADIO section at the row we came from.
@@ -6896,7 +6956,28 @@ extern "C" void app_main(void) {
                                     // Two rows need the SHEET or the map's own state, which live in this scope:
                                     // Clear all contacts raises the shared confirm, and a MAP start row
                                     // re-places the map so the next Map draw uses the new choice.
-                                    if (row != nullptr && row->id == kRptrRowForget) {
+                                    // S534 round T: an ON pack row asks before switching OFF. An OFF row falls
+                                    // through to its handler and switches ON immediately (no prompt to undo a
+                                    // thing the user already chose to hide).
+                                    if (row != nullptr && row->id >= kMapRowPackBase &&
+                                        row->id < kMapRowPackBase + om::map::kMaxMapPacks) {
+                                        const int pi = (int)row->id - (int)kMapRowPackBase;
+                                        om::map::PackInfo pp;
+                                        if (om::maplink::packAt(pi, &pp) && pp.on) {
+                                            g_confirm_pack = pi;
+                                            snprintf(g_confirm_title, sizeof(g_confirm_title),
+                                                     "Switch off map pack");
+                                            snprintf(g_confirm_text, sizeof(g_confirm_text),
+                                                     "Switch off map pack %s? Its tiles will not be drawn.",
+                                                     pp.name);
+                                            snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Switch off");
+                                            g_confirm_danger = false;
+                                            g_confirm_target = ConfirmTarget::MapPackOff;
+                                            settings_frame.beginConfirm(r.row);   // opens on Cancel
+                                        } else if (row->on_enter != nullptr) {
+                                            row->on_enter(core, *row);
+                                        }
+                                    } else if (row != nullptr && row->id == kRptrRowForget) {
                                         // S514/EST-453: the shared confirm sheet; Cancel changes nothing.
                                         g_confirm_target = ConfirmTarget::ForgetRptr;
                                         snprintf(g_confirm_title, sizeof(g_confirm_title),

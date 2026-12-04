@@ -71,6 +71,9 @@ struct SettingRow {
   // are at the very end, so every existing initialiser keeps its meaning.
   SettingsValueFn read_hint = nullptr;
   SettingsFlagFn  read_dim = nullptr;
+  // S534 round T: a hint that also sees the ROW, for one MAP pack per row (which folder's area). At the very end
+  // for the same reason; wins over read_hint when set.
+  SettingsValueRowFn read_row_hint = nullptr;
 
   constexpr SettingRow() = default;
   constexpr SettingRow(SettingKind k, uint16_t i, const char* l, const char* v = "",

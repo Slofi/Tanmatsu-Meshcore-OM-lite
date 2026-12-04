@@ -15,6 +15,7 @@ STORE="$(mktemp /tmp/tm-store.XXXXXX)"
 HIST="$(mktemp /tmp/tm-history.XXXXXX)"
 LAYOUT="$(mktemp /tmp/tm-layout.XXXXXX)"
 MAP="$(mktemp /tmp/tm-map.XXXXXX)"
+MAPPACKS="$(mktemp /tmp/tm-map-packs.XXXXXX)"
 MAPZOOM="$(mktemp /tmp/tm-map-zoom.XXXXXX)"
 TXQ="$(mktemp /tmp/tm-txq.XXXXXX)"
 STATUSBAR="$(mktemp /tmp/tm-status-bar.XXXXXX)"
@@ -76,7 +77,7 @@ RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -239,6 +240,17 @@ g++ -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
     -lm \
     -o "$MAP"
 "$MAP"
+
+# S534 round T: any map pack on the card. Manifest parse (good / missing / broken / oversize), the first/last
+# record fallback, bounds parse/contains/overlap, the OWNER'S layout at every zoom 9..18 (slo, slo16, slo17 must
+# match packDirForZoom), a two-country try order with a bounds skip, the NVS OFF list (default all ON), the first
+# ON pack's start centre/min-zoom clamp and the T5 start rule, and the UTF-8 attribution cut.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_map_packs.cpp \
+    ../../core/map_packs.cpp ../../core/map_pack.cpp \
+    -lm \
+    -o "$MAPPACKS"
+"$MAPPACKS"
 
 # S531: HALF-STEP zoom on the Map. Ctrl +/- steps 0.5 (9..17 plus 9.5..16.5, never 17.5), plain +/- moves to the
 # next WHOLE level (14.5 + -> 15, 14.5 - -> 14); z14.5 is z15's projection times 1/sqrt2 within 1 px; the screen

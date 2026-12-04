@@ -82,11 +82,29 @@ constexpr uint8_t startPositionCycle(uint8_t position) {
 //   · My position asked for and one is stored              -> My position;
 //   · My position asked for but none is stored             -> Ljubljana (the ticket's fallback);
 //   · Ljubljana                                            -> Ljubljana.
-enum class StartCentre : uint8_t { Ljubljana = 0, SavedView = 1, MyPosition = 2 };
+enum class StartCentre : uint8_t { Ljubljana = 0, SavedView = 1, MyPosition = 2, PackBounds = 3 };
 
+// The three-choice rule above, kept with its exact pre-S534 meaning for the tests that pin it.
 constexpr StartCentre startCentreFor(uint8_t choice, bool my_set, bool saved_view_ok) {
     if (choice == kStartLast) return saved_view_ok ? StartCentre::SavedView : StartCentre::Ljubljana;
     if (choice == kStartMyPosition && my_set) return StartCentre::MyPosition;
+    return StartCentre::Ljubljana;
+}
+
+// S534 round T (T5): start where the maps are. When the stored choice would FALL BACK to Ljubljana (Last asked
+// for with nothing saved, or My position asked for with none stored) and an ON pack has known bounds, the start
+// CENTRE is that pack's centre. S535 T2 (F5): the ZOOM is never the pack's — see startZoomForPackFallback. An
+// EXPLICIT Ljubljana (stored 0) is never overridden: the user chose that place. A saved view and a stored My
+// position are also unchanged — only the fallback moves.
+constexpr StartCentre startCentreForMaps(uint8_t choice, bool my_set, bool saved_view_ok, bool pack_bounds_known) {
+    if (choice == kStartLast) {
+        if (saved_view_ok) return StartCentre::SavedView;
+        return pack_bounds_known ? StartCentre::PackBounds : StartCentre::Ljubljana;
+    }
+    if (choice == kStartMyPosition) {
+        if (my_set) return StartCentre::MyPosition;
+        return pack_bounds_known ? StartCentre::PackBounds : StartCentre::Ljubljana;
+    }
     return StartCentre::Ljubljana;
 }
 
@@ -100,6 +118,11 @@ constexpr int startZoomFromStored(uint32_t value, bool present) {
     if (!present || value < (uint32_t)kStartZoomMin || value > (uint32_t)kStartZoomMax) return kStartZoomDefault;
     return (int)value;
 }
+
+// S535 T2 (F5): the whole-level zoom the pack fallback start opens at. Round T took the pack's min zoom here (the
+// owner's would have been 9); Start zoom is the user's SAVED choice and a derived value must never override it.
+// The pack supplies only the centre, so this returns the Start zoom exactly as stored.
+constexpr int startZoomForPackFallback(int start_zoom) { return start_zoom; }
 
 // Enter: 12 -> 13 -> ... -> 17 -> 12. A value outside the range is normalised to the default first, never
 // turned into an edge the user did not choose.
