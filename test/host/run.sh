@@ -6,6 +6,17 @@
 set -eu
 cd "$(dirname "$0")"
 
+# S535 (Claude): the ESP-IDF FatFs uses dynamic buffers: f_open() allocates a FIL buffer ONLY when fp->buf is NULL,
+# and f_close() frees it. A stack `FIL f;` carries a garbage buf, which crashed v141 at boot (heap_caps_free assert).
+# Every FIL / FF_DIR object must be declared zero-initialised (`FIL f = {};`). This guard is the only test that can
+# see it: FatFs does not exist on the host.
+if bad=$(grep -rnE '\b(FIL|FF_DIR)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*;' ../../main ../../core); then
+    echo "FAIL fatfs-init guard: uninitialised FIL/FF_DIR (write = {}):"
+    echo "$bad"
+    exit 1
+fi
+echo "fatfs-init guard: ok"
+
 CXX="${CXX:-g++}"
 CC="${CC:-gcc}"
 CORE="$(mktemp /tmp/tm-core.XXXXXX)"

@@ -1233,7 +1233,7 @@ constexpr const char* kOffListKey = "mapoffpacks";
 bool readSmallFile(const char* path, char* out, size_t cap, size_t* got, uint64_t* fsize) {
     if (out == nullptr || cap == 0) return false;
     out[0] = '\0';
-    FIL f;
+    FIL f = {};   // S535: dyn-buffer FatFs allocates only when buf is NULL; f_close frees it
     if (f_open(&f, path, FA_READ) != FR_OK) return false;
     const uint64_t size = (uint64_t)f_size(&f);
     if (fsize != nullptr) *fsize = size;
@@ -1259,7 +1259,7 @@ char findMapsDrive() {
 
 // The zoom range of a pack with no manifest: the sorted index's first and last records.
 bool zoomRangeFromIndex(const char* path, int* min_z, int* max_z) {
-    FIL f;
+    FIL f = {};   // S535: see readSmallFile
     if (f_open(&f, path, FA_READ) != FR_OK) return false;
     const FSIZE_t size = f_size(&f);
     if (size < (FSIZE_t)om::map::kIdxRecordBytes) {
@@ -1360,7 +1360,7 @@ void discoverPacks() {
     }
     char root[16];
     snprintf(root, sizeof(root), "%c:/maps", drive);
-    FF_DIR  dir;
+    FF_DIR  dir = {};
     FILINFO info;
     if (f_opendir(&dir, root) != FR_OK) {
         ESP_LOGW(TAG, "map packs: cannot list %s", root);
