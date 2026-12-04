@@ -650,7 +650,8 @@ bool service() {
 
         if (g_summary_ms == 0 || (uint32_t)(now - g_summary_ms) >= 60000u) {
             g_summary_ms = now;
-            ESP_LOGI(TAG, "GPS summary: %s, fix age %u s", st, (unsigned)gps::fixAgeS(fix, now));
+            ESP_LOGI(TAG, "GPS summary: %s, used %u, in view %u, fix age %u s", st, (unsigned)fix.sats,
+                     (unsigned)fix.sats_view, (unsigned)gps::fixAgeS(fix, now));
         }
 
         const gps::ClockPlan plan = gps::clockPlan(fix, om::time_source::haveTime(),

@@ -188,7 +188,7 @@ void test_fix_sentences() {
     CHECK_EQ(fix.hdop_x10, 9);
     CHECK_EQ(fix.updated_ms, 1000u);
 
-    // GSA says 3D, GSV says 9 in view. Both update the same snapshot.
+    // GSA says 3D, GSV says 9 in view. S535 v145: in view is its OWN count; the GGA's 8 USED stays 8.
     CHECK_EQ(om::gps::applyNmea(fix, nmea("GPGSA,A,3,01,02,03,04,05,06,07,08,,,,,1.8,1.1,1.2").c_str(), 1100),
              true);
     CHECK_EQ(fix.fix_type, 3);
@@ -197,7 +197,8 @@ void test_fix_sentences() {
                                          .c_str(),
                                 1200),
              true);
-    CHECK_EQ(fix.sats, 9);
+    CHECK_EQ(fix.sats, 8);        // used, from the GGA (v144 overwrote it with 9)
+    CHECK_EQ(fix.sats_view, 9);   // in view, from the GSV
 
     // RMC with a real date and time. 1994-03-23 12:35:19 UTC.
     CHECK_EQ(om::gps::applyNmea(fix, nmea("GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W")
@@ -210,7 +211,7 @@ void test_fix_sentences() {
 
     char text[64];
     CHECK_STR(om::gps::statusText(text, sizeof(text), om::gps::Source::Uart, true, true, fix, 1400),
-              "3D fix, 9 sats, HDOP 1.1");
+              "3D fix, 8 used / 9 in view, HDOP 1.1");
 }
 
 void test_cold_start() {
@@ -305,13 +306,24 @@ void test_status_text() {
     CHECK_STR(om::gps::statusText(text, sizeof(text), om::gps::Source::Uart, false, false, fix, now),
               "UART pins not set");
     CHECK_STR(om::gps::statusText(text, sizeof(text), om::gps::Source::Uart, true, false, fix, now), "No data");
-    fix.sats = 5;
+    // S535 v145: nothing heard yet = the number 0, never a bare "No fix".
+    CHECK_STR(om::gps::statusText(text, sizeof(text), om::gps::Source::Uart, true, true, fix, now),
+              "No fix, 0 sats in view");
+    // The owner's GP-02 order every second: GSV per system, then a no-fix GGA with "00" used.
+    om::gps::applyNmea(fix, nmea("GPGSV,1,1,03,01,40,083,,02,17,308,,03,09,267,").c_str(), now);
+    om::gps::applyNmea(fix, nmea("BDGSV,1,1,02,06,40,083,,09,17,308,").c_str(), now);
+    om::gps::applyNmea(fix, nmea("GNGGA,,,,,,0,00,99.9,,,,,,").c_str(), now);
+    // ARMED (v144 shared one counter): the GGA's 00 wiped the in-view count -> "No fix".
     CHECK_STR(om::gps::statusText(text, sizeof(text), om::gps::Source::Uart, true, true, fix, now),
               "No fix, 5 sats in view");
+    // A new GPGSV cycle replaces only the GP count (3 -> 4); BeiDou's 2 stays: 6.
+    om::gps::applyNmea(fix, nmea("GPGSV,1,1,04,01,40,083,,02,17,308,,03,09,267,,04,05,120,").c_str(), now);
+    CHECK_EQ(fix.sats_view, 6);
+    CHECK_EQ(fix.sats, 0);
     om::gps::applyNmea(fix, nmea("GPGGA,123519,4807.038,N,01131.000,E,1,09,0.9,545.4,M,46.9,M,,").c_str(), now);
     om::gps::applyNmea(fix, nmea("GPGSA,A,3,01,02,03,04,05,06,07,08,09,10,11,12,1.8,1.1,1.2").c_str(), now);
     CHECK_STR(om::gps::statusText(text, sizeof(text), om::gps::Source::Usb, true, true, fix, now),
-              "3D fix, 9 sats, HDOP 1.1");
+              "3D fix, 9 used / 6 in view, HDOP 1.1");
 }
 
 void test_auto_baud() {

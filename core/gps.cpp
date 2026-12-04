@@ -11,12 +11,16 @@ namespace om {
 namespace gps {
 namespace {
 
-bool isTalker(const char* t) {
-    static const char* const kOk[] = {"GP", "GN", "GL", "GA", "BD", "GB", "QZ"};
-    for (size_t i = 0; i < sizeof(kOk) / sizeof(kOk[0]); ++i)
-        if (t[0] == kOk[i][0] && t[1] == kOk[i][1]) return true;
-    return false;
+const char* const kTalkers[] = {"GP", "GN", "GL", "GA", "BD", "GB", "QZ"};
+
+// The talker's slot in Fix::view_by_talker (same order as kTalkers), -1 for an unknown one.
+int talkerSlot(const char* t) {
+    for (size_t i = 0; i < sizeof(kTalkers) / sizeof(kTalkers[0]); ++i)
+        if (t[0] == kTalkers[i][0] && t[1] == kTalkers[i][1]) return (int)i;
+    return -1;
 }
+
+bool isTalker(const char* t) { return talkerSlot(t) >= 0; }
 
 int hexVal(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -360,7 +364,13 @@ bool applyNmea(Fix& fix, const char* line, uint32_t now_ms) {
         if (f.count < 4) return false;
         bool ok = false;
         const uint8_t sats = fieldU8(f.field[3], &ok);
-        if (ok) fix.sats = sats;
+        const int     slot = talkerSlot(f.talker);
+        if (ok && slot >= 0) {
+            fix.view_by_talker[slot] = sats;
+            unsigned sum = 0;
+            for (size_t i = 0; i < sizeof(fix.view_by_talker); ++i) sum += fix.view_by_talker[i];
+            fix.sats_view = (uint8_t)(sum > 255u ? 255u : sum);
+        }
         return true;
     }
     return false;
@@ -433,18 +443,16 @@ const char* statusText(char* out, size_t cap, Source transport, bool pins_set, b
         return out;
     }
     if (!fixFresh(fix, now_ms)) {
-        if (fix.sats > 0)
-            snprintf(out, cap, "No fix, %u sats in view", (unsigned)fix.sats);
-        else
-            snprintf(out, cap, "No fix");
+        // Always the number, 0 included: "No fix" alone could not tell "nothing heard" from "not counted".
+        snprintf(out, cap, "No fix, %u sats in view", (unsigned)fix.sats_view);
         return out;
     }
     const char* kind = fix.fix_type == 3 ? "3D fix" : (fix.fix_type == 2 ? "2D fix" : "Fix");
     if (fix.hdop_valid)
-        snprintf(out, cap, "%s, %u sats, HDOP %u.%u", kind, (unsigned)fix.sats, (unsigned)(fix.hdop_x10 / 10),
-                 (unsigned)(fix.hdop_x10 % 10));
+        snprintf(out, cap, "%s, %u used / %u in view, HDOP %u.%u", kind, (unsigned)fix.sats,
+                 (unsigned)fix.sats_view, (unsigned)(fix.hdop_x10 / 10), (unsigned)(fix.hdop_x10 % 10));
     else
-        snprintf(out, cap, "%s, %u sats", kind, (unsigned)fix.sats);
+        snprintf(out, cap, "%s, %u used / %u in view", kind, (unsigned)fix.sats, (unsigned)fix.sats_view);
     return out;
 }
 

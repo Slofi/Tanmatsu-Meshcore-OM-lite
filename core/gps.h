@@ -78,7 +78,11 @@ struct Fix {
     int32_t  lon_e6    = 0;
     uint8_t  quality   = 0;       // GGA field 6: 0 none, 1 GPS, 2 DGPS, ...
     uint8_t  fix_type  = 0;       // GSA field 2: 1 none, 2 2D, 3 3D
-    uint8_t  sats      = 0;       // GGA field 7, else GSV "sats in view"
+    uint8_t  sats      = 0;       // GGA field 7: satellites USED in the fix (0 without one)
+    // S535 v145 (Claude): satellites IN VIEW come from GSV, one count per talker (GP GN GL GA BD GB QZ), summed.
+    // v144 wrote both into `sats`, so the GGA "00" sent every second without a fix wiped the in-view count.
+    uint8_t  view_by_talker[7] = {};
+    uint8_t  sats_view = 0;
     bool     hdop_valid = false;
     uint16_t hdop_x10   = 0;      // 1.1 -> 11
     bool     rmc_status_a = false;
