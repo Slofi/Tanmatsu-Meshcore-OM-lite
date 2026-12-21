@@ -70,10 +70,15 @@ bool ppaProbe(ppa_client_handle_t client, const uint16_t* src, uint16_t* dst) {
 inline uint16_t blend565(uint16_t dst, uint16_t fg, uint8_t a) {
     if (a == 0) return dst;
     if (a == 255) return fg;
-    const uint32_t ia = 255 - a;
-    const uint32_t r  = (((fg >> 11) & 0x1F) * a + ((dst >> 11) & 0x1F) * ia) / 255;
-    const uint32_t g  = (((fg >> 5) & 0x3F) * a + ((dst >> 5) & 0x3F) * ia) / 255;
-    const uint32_t b  = ((fg & 0x1F) * a + (dst & 0x1F) * ia) / 255;
+    const uint32_t ia = 255u - a;
+    uint32_t r = (uint32_t)((fg >> 11) & 0x1F) * a + (uint32_t)((dst >> 11) & 0x1F) * ia;
+    uint32_t g = (uint32_t)((fg >> 5) & 0x3F) * a + (uint32_t)((dst >> 5) & 0x3F) * ia;
+    uint32_t b = (uint32_t)(fg & 0x1F) * a + (uint32_t)(dst & 0x1F) * ia;
+    // S551-E: exact /255 without a division: the 5/6-bit channel * 255 stays <= 16065, where
+    // (x + 1 + (x >> 8)) >> 8 is exactly floor(x / 255). Three multiplies + three shifts per blended pixel.
+    r = (r + 1u + (r >> 8)) >> 8;
+    g = (g + 1u + (g >> 8)) >> 8;
+    b = (b + 1u + (b >> 8)) >> 8;
     return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
@@ -238,7 +243,7 @@ void Screen::disc(int cx, int cy, int r, uint16_t c) {
     }
 }
 
-void Screen::ring(int cx, int cy, int r, int t, uint16_t c) {
+void Screen::ring(int cx, int cy, int r, int t, uint16_t c, uint8_t alpha) {
     const int r_out = r, r_in = r - t;
     for (int dy = -r_out; dy <= r_out; dy++) {
         for (int dx = -r_out; dx <= r_out; dx++) {
@@ -257,7 +262,7 @@ void Screen::ring(int cx, int cy, int r, int t, uint16_t c) {
             const int x = cx + dx, y = cy + dy;
             if ((unsigned)x >= (unsigned)w_ || (unsigned)y >= (unsigned)h_) continue;
             uint16_t& p = fb_[(size_t)y * w_ + x];
-            p           = blend565(p, c, (uint8_t)(cov * 255.0f));
+            p           = blend565(p, c, (uint8_t)(cov * (float)alpha));
         }
     }
 }
@@ -344,6 +349,103 @@ void Screen::line(int x0, int y0, int x1, int y1, uint16_t c, int cx0, int cy0, 
         const int e2 = err * 2;
         if (e2 > -ddy) { err -= ddy; x0 += sx; }
         if (e2 < ddx) { err += ddx; y0 += sy; }
+    }
+}
+
+// S551-E: the falling-star trace's own blended writes. They resolve against the pixel already in the frame
+// buffer (the decoded map tile), so the trail fades into the MAP, not toward a fixed colour like fade565().
+void Screen::blendPx(int x, int y, uint16_t c, uint8_t a) {
+    if (!fb_ || a == 0 || (unsigned)x >= (unsigned)w_ || (unsigned)y >= (unsigned)h_) return;
+    uint16_t& p = fb_[(size_t)y * w_ + x];
+    p           = blend565(p, c, a);
+}
+
+void Screen::lineBlend(int x0, int y0, int x1, int y1, uint16_t c, uint8_t a, int cx0, int cy0, int cx1, int cy1) {
+    if (!fb_ || a == 0 || cx1 <= cx0 || cy1 <= cy0) return;
+    if (cx0 < 0) cx0 = 0;
+    if (cy0 < 0) cy0 = 0;
+    if (cx1 > w_) cx1 = w_;
+    if (cy1 > h_) cy1 = h_;
+    if (cx1 <= cx0 || cy1 <= cy0) return;
+
+    enum : int { kLeft = 1, kRight = 2, kTop = 4, kBottom = 8 };
+    auto outcode = [&](int x, int y) {
+        int code = 0;
+        if (x < cx0) code |= kLeft;
+        else if (x >= cx1) code |= kRight;
+        if (y < cy0) code |= kTop;
+        else if (y >= cy1) code |= kBottom;
+        return code;
+    };
+    int             o0 = outcode(x0, y0);
+    int             o1 = outcode(x1, y1);
+    const long long dx = (long long)x1 - x0;
+    const long long dy = (long long)y1 - y0;
+    for (int guard = 0; guard < 32; ++guard) {
+        if ((o0 | o1) == 0) break;
+        if ((o0 & o1) != 0) return;
+        const int out = o0 != 0 ? o0 : o1;
+        long long x = 0, y = 0;
+        if (out & kTop) {
+            y = cy0;
+            x = dx == 0 ? x0 : (long long)x0 + (long long)(cy0 - y0) * dx / dy;
+        } else if (out & kBottom) {
+            y = cy1 - 1;
+            x = dx == 0 ? x0 : (long long)x0 + (long long)(cy1 - 1 - y0) * dx / dy;
+        } else if (out & kLeft) {
+            x = cx0;
+            y = dy == 0 ? y0 : (long long)y0 + (long long)(cx0 - x0) * dy / dx;
+        } else {
+            x = cx1 - 1;
+            y = dy == 0 ? y0 : (long long)y0 + (long long)(cx1 - 1 - x0) * dy / dx;
+        }
+        if (out == o0) {
+            x0 = (int)x;
+            y0 = (int)y;
+            o0 = outcode(x0, y0);
+        } else {
+            x1 = (int)x;
+            y1 = (int)y;
+            o1 = outcode(x1, y1);
+        }
+    }
+    if ((o0 | o1) != 0) return;
+
+    int       ddx = x1 > x0 ? x1 - x0 : x0 - x1;
+    int       ddy = y1 > y0 ? y1 - y0 : y0 - y1;
+    const int sx  = x0 < x1 ? 1 : -1;
+    const int sy  = y0 < y1 ? 1 : -1;
+    int       err = ddx - ddy;
+    for (;;) {
+        if ((unsigned)x0 < (unsigned)w_ && (unsigned)y0 < (unsigned)h_) {
+            uint16_t& p = fb_[(size_t)y0 * w_ + x0];
+            p           = blend565(p, c, a);
+        }
+        if (x0 == x1 && y0 == y1) break;
+        const int e2 = err * 2;
+        if (e2 > -ddy) { err -= ddy; x0 += sx; }
+        if (e2 < ddx) { err += ddx; y0 += sy; }
+    }
+}
+
+void Screen::discBlend(int cx, int cy, int r, uint16_t c, uint8_t a, int cx0, int cy0, int cx1, int cy1) {
+    if (!fb_ || a == 0 || r <= 0) return;
+    if (cx0 < 0) cx0 = 0;
+    if (cy0 < 0) cy0 = 0;
+    if (cx1 > w_) cx1 = w_;
+    if (cy1 > h_) cy1 = h_;
+    if (cx1 <= cx0 || cy1 <= cy0) return;
+    for (int dy = -r; dy <= r; dy++) {
+        const int y = cy + dy;
+        if (y < cy0 || y >= cy1) continue;
+        const int dx = (int)(sqrtf((float)(r * r - dy * dy)) + 0.5f);
+        int       x0 = cx - dx;
+        int       x1 = cx + dx + 1;
+        if (x0 < cx0) x0 = cx0;
+        if (x1 > cx1) x1 = cx1;
+        if (x1 <= x0) continue;
+        uint16_t* row = fb_ + (size_t)y * w_;
+        for (int x = x0; x < x1; ++x) row[x] = blend565(row[x], c, a);
     }
 }
 

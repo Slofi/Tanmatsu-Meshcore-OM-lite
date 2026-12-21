@@ -392,14 +392,9 @@ bool traceProjectScreen(int32_t lat_e6, int32_t lon_e6, int32_t* x, int32_t* y) 
     return true;
 }
 
-// RGB565 blended toward the void colour, for the fades (no alpha channel on this panel's draw calls).
-uint16_t fade565(uint16_t c, uint8_t alpha) {
-    const int vr = (kMapVoid >> 11) & 31, vg = (kMapVoid >> 5) & 63, vb = kMapVoid & 31;
-    const int r = (((c >> 11) & 31) * alpha + vr * (255 - alpha)) / 255;
-    const int g = (((c >> 5) & 63) * alpha + vg * (255 - alpha)) / 255;
-    const int b = ((c & 31) * alpha + vb * (255 - alpha)) / 255;
-    return (uint16_t)((r << 11) | (g << 5) | b);
-}
+// S551-E: true RGB565 blending into the map pixel happens in Screen (lineBlend / discBlend / ring's alpha /
+// blendPx), so the falling-star trail and guide fade into whatever tile is underneath instead of being pre-mixed
+// toward the void colour. The old fade565() helper is gone with the old solid-trail look.
 
 // Which fingerprints have already been queued: each packet animates ONCE.
 constexpr int kTraceSeenMax = 256;
@@ -546,49 +541,102 @@ void drawDottedSeg(Screen& s, int x0, int y0, int x1, int y1, uint16_t col, int*
     *phase = (*phase + n_full + 1) % kTraceDashPeriod;   // the leg's full count: later legs do not shift
 }
 
+// S551-E: the live guide. OM draws the whole route first as a dotted hint in the packet's own colour, weight
+// 2.5, opacity 0.7, dash '3 6' (main map), then runs the falling star on it. This is the '3 6' pattern with the
+// same step-space clip as drawDottedSeg, two pixels thick (offset across the line's major axis) and blended into
+// the tile at f.guideAlpha. The pinned path's bridged 3/3 dotted leg is untouched.
+bool inMapRect(int x, int y, int drawW) {
+    return x >= kMapAreaX && x < kMapAreaX + drawW && y >= kMapAreaY && y < kMapAreaY + kMapAreaH;
+}
+
+void drawGuideSeg(Screen& s, int x0, int y0, int x1, int y1, uint16_t col, uint8_t alpha, int* phase, int drawW) {
+    if (phase == nullptr || alpha == 0) return;
+    const int n_full = traceDashSteps(x0, y0, x1, y1);
+    int       ox = 0, oy = 1;
+    traceBoldOffset(x0, y0, x1, y1, &ox, &oy);
+    if (n_full <= 0) {
+        if (traceGuideDashLit(*phase)) {
+            for (int k = 0; k < kTraceGuideWidth; ++k) {
+                const int px = x0 + ox * k, py = y0 + oy * k;
+                if (inMapRect(px, py, drawW)) s.blendPx(px, py, col, alpha);
+            }
+        }
+        *phase = (*phase + n_full + 1) % kTraceGuideDashPeriod;
+        return;
+    }
+    const TraceStepSpan span = traceDashSpanInRect(x0, y0, x1, y1, kMapAreaX - 2, kMapAreaY - 2, drawW + 4,
+                                                   kMapAreaH + 4);
+    if (span.last >= span.first) {
+        const long long dx = (long long)x1 - x0, dy = (long long)y1 - y0;
+        for (int i = span.first; i <= span.last; ++i) {
+            if (!traceGuideDashLit(*phase + i)) continue;
+            const int x = (int)(x0 + dx * i / n_full);
+            const int y = (int)(y0 + dy * i / n_full);
+            for (int k = 0; k < kTraceGuideWidth; ++k) {
+                const int px = x + ox * k, py = y + oy * k;
+                if (inMapRect(px, py, drawW)) s.blendPx(px, py, col, alpha);
+            }
+        }
+    }
+    *phase = (*phase + n_full + 1) % kTraceGuideDashPeriod;
+}
+
+// One trail piece: a thick blended polyline. Width 1..5 px, drawn as parallel Bresenham lines offset across the
+// line's major axis (the same rule as drawSeg's bold 2 px), each pixel mixed with the map below it.
+void drawTracePiece(Screen& s, const TraceTrailPiece& p, uint16_t col, int drawW) {
+    if (p.alpha == 0 || p.count < 2 || p.width == 0) return;
+    const int w  = p.width;
+    const int k0 = (w & 1) ? -(w / 2) : (1 - w / 2);   // odd: symmetric; even: 0..1, -1..2, ...
+    const int k1 = w / 2;
+    for (int i = 0; i + 1 < (int)p.count; ++i) {
+        const TracePt a = p.pts[i], b = p.pts[i + 1];
+        int           ox = 0, oy = 1;
+        traceBoldOffset(a.x, a.y, b.x, b.y, &ox, &oy);
+        for (int m = k0; m <= k1; ++m) {
+            const int dx = ox * m, dy = oy * m;
+            s.lineBlend(a.x + dx, a.y + dy, b.x + dx, b.y + dy, col, p.alpha, kMapAreaX, kMapAreaY,
+                        kMapAreaX + drawW, kMapAreaY + kMapAreaH);
+        }
+    }
+}
+
 void drawTraceUnder(Screen& s, int drawW) {
     for (int i = 0; i < g_trace_frame_count; ++i) {
         const TraceAnimFrame& f = g_trace_frames[i];
         if (!f.live || f.direct || f.routeCount < 2) continue;
         const uint16_t col = typeColour(f.type);
-        // The not-yet-travelled route stays visible the whole time as a thin DOTTED 1 px line in the packet's
-        // colour, faded like v95's context line (110/255). After arrival the dotted line fades WITH the solid
-        // trail (both read f.tailAlpha), so the route does not vanish twice.
-        const uint8_t roa = f.tailAlpha > 0 ? (uint8_t)((110u * (unsigned)f.tailAlpha) / 255u) : 110u;
-        const uint16_t rc = fade565(col, roa);
-        int            phase = 0;
-        for (int k = 0; k + 1 < f.routeCount; ++k) {
-            drawDottedSeg(s, f.route[k].x, f.route[k].y, f.route[k + 1].x, f.route[k + 1].y, rc, &phase, drawW);
-        }
-        // The travelled part: a SOLID 2 px line from the route's start to the dot (S526 rA: the whole travelled
-        // polyline, not a 35 % tail), bold by the same across-major-axis rule as drawSeg.
-        if (f.tailCount >= 2 && f.tailAlpha > 0) {
-            const uint16_t tc = fade565(col, f.tailAlpha);
-            for (int k = 0; k + 1 < f.tailCount; ++k) {
-                int ox = 0, oy = 1;
-                traceBoldOffset(f.tail[k].x, f.tail[k].y, f.tail[k + 1].x, f.tail[k + 1].y, &ox, &oy);
-                s.line(f.tail[k].x, f.tail[k].y, f.tail[k + 1].x, f.tail[k + 1].y, tc, kMapAreaX, kMapAreaY,
-                       kMapAreaX + drawW, kMapAreaY + kMapAreaH);
-                s.line(f.tail[k].x + ox, f.tail[k].y + oy, f.tail[k + 1].x + ox, f.tail[k + 1].y + oy, tc,
-                       kMapAreaX, kMapAreaY, kMapAreaX + drawW, kMapAreaY + kMapAreaH);
+        // The whole-route dotted hint first (fades with the burn-out), then the 10 trail pieces tail -> head.
+        if (f.guideAlpha > 0) {
+            int phase = 0;
+            for (int k = 0; k + 1 < f.routeCount; ++k) {
+                drawGuideSeg(s, f.route[k].x, f.route[k].y, f.route[k + 1].x, f.route[k + 1].y, col, f.guideAlpha,
+                             &phase, drawW);
             }
+        }
+        for (int k = 0; k < f.pieceCount && k < kTraceTrailPieces; ++k) {
+            drawTracePiece(s, f.pieces[k], col, drawW);
         }
     }
 }
 
-// The dots and rings, drawn AFTER the markers and labels (L2 screen_map.cpp two-pass order).
-void drawTraceAbove(Screen& s) {
+// The head (colour glow under a white core) and direct rings, drawn AFTER the markers and labels (L2
+// screen_map.cpp two-pass order). Clipped to the MAP rect so a head at the edge never leaks over the status bar
+// or the HEARD panel.
+void drawTraceAbove(Screen& s, int drawW) {
     for (int i = 0; i < g_trace_frame_count; ++i) {
         const TraceAnimFrame& f = g_trace_frames[i];
         if (!f.live) continue;
         const uint16_t col = typeColour(f.type);
         if (f.direct) {
-            if (f.ringR > 0) s.ring(f.ring.x, f.ring.y, f.ringR, 2, fade565(col, f.ringAlpha));
-        } else if (f.hasDot) {
-            // 5 px dot with a 1 px dark outline: r2 colour inside r3 void.
-            const uint16_t dc = fade565(col, f.dotAlpha);
-            s.disc(f.dot.x, f.dot.y, 3, (uint16_t)kMapVoid);
-            s.disc(f.dot.x, f.dot.y, 2, dc);
+            if (f.ringR > 0 && f.ringAlpha > 0)
+                s.ring(f.ring.x, f.ring.y, f.ringR, 2, col, f.ringAlpha);
+        } else if (f.hasHead) {
+            if (f.glowAlpha > 0)
+                s.discBlend(f.head.x, f.head.y, kTraceGlowR, col, f.glowAlpha, kMapAreaX, kMapAreaY,
+                            kMapAreaX + drawW, kMapAreaY + kMapAreaH);
+            if (f.coreAlpha > 0)
+                s.discBlend(f.head.x, f.head.y, kTraceCoreR, (uint16_t)kWhite, f.coreAlpha, kMapAreaX, kMapAreaY,
+                            kMapAreaX + drawW, kMapAreaY + kMapAreaH);
         }
     }
 }
@@ -1045,7 +1093,7 @@ void drawMap(Screen& s, const MapView& v) {
                 }
             }
             // S525 r3: the dots and rings ABOVE markers and labels (L2's two-pass order).
-            drawTraceAbove(s);
+            drawTraceAbove(s, drawW);
             ms_step(g_map_split.overlay_us);
         }
 

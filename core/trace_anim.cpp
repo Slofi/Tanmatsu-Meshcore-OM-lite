@@ -28,10 +28,11 @@ int32_t isegLen(const TracePt& a, const TracePt& b) {
     return (int32_t)lround(sqrt(dx * dx + dy * dy));
 }
 
-// The route as pixels in THIS frame, with the cumulative geometry the tail/dot need.
+// The route as pixels in THIS frame, with the cumulative geometry the pieces/dot need.
 struct Geom {
     int     count = 0;
     int32_t total = 0;
+    double  exact = 0.0;   // unrounded length, for OM's speed/trail timing
     int32_t start[kTraceMaxPoints] = {};
     int32_t len[kTraceMaxPoints]   = {};
 };
@@ -39,14 +40,18 @@ struct Geom {
 void geomOf(const TracePt* pts, int count, Geom* g) {
     g->count = 0;
     g->total = 0;
+    g->exact = 0.0;
     if (pts == nullptr || count < 2) return;
     if (count > kTraceMaxPoints) count = kTraceMaxPoints;
     g->count = count;
     for (int i = 0; i < count - 1; ++i) {
         const int32_t l = isegLen(pts[i], pts[i + 1]);
+        const double  dx = (double)pts[i + 1].x - (double)pts[i].x;
+        const double  dy = (double)pts[i + 1].y - (double)pts[i].y;
         g->start[i] = g->total;
         g->len[i]   = l;
         g->total += l;
+        g->exact += sqrt(dx * dx + dy * dy);
     }
 }
 
@@ -240,9 +245,24 @@ int TraceEngine::sample(uint32_t now_ms, TraceProject project, TraceAnimFrame* o
         if (!slot.active) continue;
 
         TraceAnimFrame f;
-        f.fp   = r.fp;
-        f.kind = r.kind;
-        f.type = r.type;
+        f.fp         = r.fp;
+        f.kind       = r.kind;
+        f.type       = r.type;
+        f.live       = false;
+        f.direct     = false;
+        f.routeCount = 0;
+        f.guideAlpha = 0;
+        f.pieceCount = 0;
+        f.head       = TracePt{};
+        f.hasHead    = false;
+        f.coreAlpha  = 0;
+        f.glowAlpha  = 0;
+        f.durationMs = 0;
+        f.burnOutMs  = 0;
+        f.arrived    = false;
+        f.ring       = TracePt{};
+        f.ringR      = 0;
+        f.ringAlpha  = 0;
 
         // Project the GEO route through THIS frame's view: the pan/zoom fix. A point that cannot be placed makes
         // this frame draw nothing, but the clock keeps running (the route is not lost).
@@ -273,16 +293,22 @@ int TraceEngine::sample(uint32_t now_ms, TraceProject project, TraceAnimFrame* o
             continue;
         }
 
-        // max(420, legs * 420); every route here has at least one leg, so this is exact.
+        // S551-E: the falling-star schedule (OM S541, app.js:23160-23240).
+        //  · flight time = path's screen pixel length / 180 px/s, clamped 900..16000 ms;
+        //  · a route with no pixel length falls back to the old per-hop timing and 35 % trail;
+        //  · trail fraction = min(1, 320 px / path length), so a short path trails back to its sender;
+        //  · 200 ms of guide alone, then the head runs, then a 1600 ms burn-out while the trail slides in.
         const int      legs = r.count > 1 ? r.count - 1 : 1;
-        const uint32_t dur  = (uint32_t)legs * kTraceHopMs;
+        uint32_t       dur  = (uint32_t)legs * kTraceHopMs;
+        double         trailFrac = (double)kTraceTailPct / 100.0;
 
         if (!ok || r.count < 2) {
-            if (elapsed >= dur + kTraceFadeMs) {
+            if (elapsed >= kTraceGuideLeadMs + dur + kTraceFadeMs) {
                 slot.active = false;
                 continue;
             }
-            f.live = true;   // live, but no pixels this frame
+            f.durationMs = dur;
+            f.live       = true;   // live, but no pixels this frame
             out[written++] = f;
             continue;
         }
@@ -292,30 +318,77 @@ int TraceEngine::sample(uint32_t now_ms, TraceProject project, TraceAnimFrame* o
         f.routeCount = r.count;
         for (int k = 0; k < r.count; ++k) f.route[k] = px[k];
 
-        // S526 rA: the trail is the WHOLE travelled part, route start -> dot (the user's "leaving a bit thicker
-        // line behind it"). The pre-S526 35 % tail is no longer used: `from` is 0.0, one slice per frame.
-        if (elapsed <= dur) {
-            const double head = (double)elapsed / (double)dur;
-            f.tailCount  = slice(g, px, 0.0, head, f.tail, (int)(sizeof(f.tail) / sizeof(f.tail[0])));
-            f.tailAlpha  = 255;
-            f.hasDot     = pointAt(g, px, head, &f.dot);
-            f.dotAlpha   = 255;
-            f.live       = true;
+        if (g.exact > 0.0) {
+            const double ms = g.exact * 1000.0 / (double)kTraceSpeedPxS;
+            dur = (uint32_t)lround(ms);
+            if (dur < kTraceMinMs) dur = kTraceMinMs;
+            if (dur > kTraceMaxMs) dur = kTraceMaxMs;
+            trailFrac = (double)kTraceTrailPx / g.exact;
+            if (trailFrac > 1.0) trailFrac = 1.0;
+        }
+        f.durationMs = dur;
+
+        const uint32_t total = kTraceGuideLeadMs + dur + kTraceFadeMs;
+        if (elapsed >= total) {
+            slot.active = false;
+            continue;
+        }
+        f.live = true;
+
+        double   headF = 0.0;
+        double   backF = 0.0;
+        double   fade  = 1.0;
+        if (elapsed < kTraceGuideLeadMs) {
+            // The dotted guide shows alone first (OM MC_RX_GUIDE_LEAD_MS): no head, no trail.
+            f.guideAlpha = kTraceGuideAlpha;
             out[written++] = f;
             continue;
         }
 
-        const uint32_t into = elapsed - dur;
-        if (into >= kTraceFadeMs) {
-            slot.active = false;
-            continue;
+        const uint32_t run = elapsed - kTraceGuideLeadMs;
+        if (run <= dur) {
+            headF = dur > 0 ? (double)run / (double)dur : 1.0;
+            backF = headF > trailFrac ? headF - trailFrac : 0.0;
+        } else {
+            // Arrived: the head + glow fade out while the trail's back end keeps sliding INTO the
+            // target at the flight's own pace — like a meteor burning out (OM S541).
+            const uint32_t into = run - dur;
+            fade                = 1.0 - (double)into / (double)kTraceFadeMs;
+            f.arrived           = true;
+            f.burnOutMs         = (uint16_t)into;
+            headF               = 1.0;
+            backF               = 1.0 - trailFrac + (double)into / (double)dur;
+            if (backF < 0.0) backF = 0.0;
+            if (backF > 1.0) backF = 1.0;
         }
-        const double fade = (double)into / (double)kTraceFadeMs;
-        f.tailCount  = slice(g, px, 0.0, 1.0, f.tail, (int)(sizeof(f.tail) / sizeof(f.tail[0])));
-        f.tailAlpha  = (uint8_t)lround((1.0 - fade) * 255.0);
-        f.hasDot     = pointAt(g, px, 1.0, &f.dot);
-        f.dotAlpha   = (uint8_t)lround((1.0 - fade) * 255.0);
-        f.live       = true;
+
+        f.guideAlpha = (uint8_t)lround(fade * (double)kTraceGuideAlpha);
+        if (!f.arrived) {
+            f.coreAlpha = 255;
+            f.glowAlpha = kTraceGlowAlpha;
+        } else {
+            f.coreAlpha = (uint8_t)lround(fade * 255.0);
+            f.glowAlpha = (uint8_t)lround(fade * (double)kTraceGlowAlpha);
+        }
+        f.hasHead = pointAt(g, px, headF, &f.head);
+
+        // The visible trail [backF, headF] split into OM's 10 equal pieces, each sliced along the polyline
+        // (slice() keeps every hop vertex inside a piece, so a piece can bend across a hop).
+        const double lenF = headF - backF;
+        if (lenF > 0.0) {
+            f.pieceCount = kTraceTrailPieces;
+            for (int i = 0; i < kTraceTrailPieces; ++i) {
+                TraceTrailPiece& p = f.pieces[i];
+                const double t = kTraceTrailPieces > 1 ? (double)i / (double)(kTraceTrailPieces - 1) : 1.0;
+                int w = (int)lround(1.0 + 3.5 * t);   // OM: 1 -> 4.5 px
+                if (w < 1) w = 1;
+                p.width = (uint8_t)w;
+                p.alpha = (uint8_t)lround((0.05 + 0.9 * t) * fade * 255.0);   // OM: 0.05 -> 0.95
+                const double from = backF + lenF * (double)i / (double)kTraceTrailPieces;
+                const double to   = backF + lenF * (double)(i + 1) / (double)kTraceTrailPieces;
+                p.count           = (uint8_t)slice(g, px, from, to, p.pts, kTracePieceMaxPts);
+            }
+        }
         out[written++] = f;
     }
     return written;

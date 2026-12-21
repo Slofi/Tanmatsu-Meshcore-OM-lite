@@ -41,14 +41,21 @@ class Screen {
     void vline(int x, int y0, int y1, uint16_t c);
     void frame(int x, int y, int w, int h, int thickness, uint16_t c);
     void disc(int cx, int cy, int r, uint16_t c);
-    // Anti-aliased arc-free ring: coverage sampled 2x2 per pixel.
-    void ring(int cx, int cy, int r, int thickness, uint16_t c);
+    // Anti-aliased arc-free ring: coverage sampled 2x2 per pixel. S551-E: optional alpha lets the live trace's
+    // direct ring fade into the map instead of being pre-mixed toward the void colour.
+    void ring(int cx, int cy, int r, int thickness, uint16_t c, uint8_t alpha = 255);
     // Polygon outline (closed), 1-2 px: used for the triangle/diamond key sigils.
     void polyline(const int* xs, const int* ys, int n, int thickness, uint16_t c);
     // S524 r5: one clipped Bresenham segment. The 8-argument form clips to the MAP rect, so a path whose hop
     // lands off-screen is cut at the edge instead of leaking into the panel or the status bar.
     void line(int x0, int y0, int x1, int y1, uint16_t c);
     void line(int x0, int y0, int x1, int y1, uint16_t c, int cx0, int cy0, int cx1, int cy1);
+    // S551-E: the falling-star trace blends into the map pixel it covers (the panel has no alpha channel, so
+    // each write reads the frame buffer, mixes in RGB565 and stores it back). One pixel, a clipped Bresenham
+    // segment and a clipped filled disc; all three share blend565() with the ring's coverage blend.
+    void blendPx(int x, int y, uint16_t c, uint8_t a);
+    void lineBlend(int x0, int y0, int x1, int y1, uint16_t c, uint8_t a, int cx0, int cy0, int cx1, int cy1);
+    void discBlend(int cx, int cy, int r, uint16_t c, uint8_t a, int cx0, int cy0, int cx1, int cy1);
     // Alpha-blit a solid colour with an 8-bit coverage mask (w*h), for sigils and rounded plates.
     void maskBlend(int x, int y, int w, int h, const uint8_t* coverage, uint16_t c);
 
