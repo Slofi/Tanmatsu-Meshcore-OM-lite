@@ -408,21 +408,30 @@ def chat_status_icon(d, cx, cy, colour):
 
 
 def node_status_icon(d, cx, cy, colour):
-    """S516/EST-482: the status bar's node icon — a location pin (head with a hole, tapering point)."""
-    d.ellipse([cx - 5, cy - 8, cx + 5, cy + 2], fill=colour)
-    d.polygon([(cx - 4, cy - 2), (cx + 4, cy - 2), (cx, cy + 8)], fill=colour)
-    d.ellipse([cx - 2, cy - 5, cx + 2, cy - 1], fill=P['Bar'])
+    """S516/EST-482 + S550-C v148: the status bar's node icon — a triangle, the F2 (Nodes) key shape,
+    14 px tall (r = 6, 2 px stroke), so it sits in the 26 px bar like the previous icon."""
+    r = 6
+    d.polygon([(cx, cy - r), (cx + r, cy + r), (cx - r, cy + r)], outline=colour, width=2)
 
 
-def status_bar(d, clock='--:--', batt=0.97, gps=False, radio=True, notify=()):
-    """The L2's top bar, at 800 px: clock left; right: radio, (GPS only when present), battery, gear.
+def sat_status_icon(d, cx, cy, colour):
+    """S550-C v148: the status bar's GPS satellite — the same 17 x 17 strokes as drawGpsStatusIcon."""
+    d.rectangle([cx - 3, cy - 3, cx + 3, cy + 3], outline=colour, width=1)
+    d.rectangle([cx, cy, cx, cy], fill=colour)
+    d.rectangle([cx - 8, cy - 2, cx - 5, cy + 1], fill=colour)
+    d.rectangle([cx + 5, cy - 2, cx + 8, cy + 1], fill=colour)
+    d.line([(cx - 1, cy - 8), (cx - 1, cy - 6)], fill=colour)
+    d.line([(cx + 1, cy - 8), (cx + 1, cy - 6)], fill=colour)
 
-    No satellite appears on the Tanmatsu itself: it has no GPS. The slot is drawn only when an external
-    module is present, which is the L2's own rule for icons that are "on only when they are on".
 
-    S516/EST-482: two notification icons in FIXED slots next to the clock (centres 66 and 88), in the accent
-    colour: a chat bubble while a channel/DM is unread, a pin while a fresh node is unacked. Nothing else in
-    the bar moves when one appears or goes.
+def status_bar(d, clock='--:--', batt=0.97, gps=False, radio=True, notify=(), gps_text=None, gps_lit=False):
+    """The L2's top bar, at 800 px: clock left; right: radio, battery, gear.
+
+    S516/EST-482 + S550-C v148: two notification icons in FIXED slots next to the clock (centres 66 and 88), in
+    the accent colour: a chat bubble while a channel/DM is unread, a TRIANGLE (the F2 Nodes key shape, replacing
+    the previous icon) while a fresh node is unacked. The GPS satellite sits in its own fixed slot at x = 112; when
+    `gps_text` is non-empty its "<used>/<in view>" number is drawn 4 px right of it in the same colour (kAcc when
+    `gps_lit`, kDimmer otherwise). Nothing else in the bar moves when one appears or goes.
     """
     h = TM['status_h']
     d.rectangle([0, 0, TM['W'], h], fill=P['Bar'])
@@ -436,6 +445,12 @@ def status_bar(d, clock='--:--', batt=0.97, gps=False, radio=True, notify=()):
     if 'node' in notify:
         node_status_icon(d, TM['pad'] + 70, cy, P['Acc'])
 
+    if gps:
+        gps_ink = P['Acc'] if gps_lit else P['Dimmer']
+        sat_status_icon(d, 112, cy, gps_ink)
+        if gps_text:
+            text(d, (125, cy), gps_text, fm, gps_ink, anchor='lm')
+
     x = TM['W'] - TM['pad']
     gear(d, x - 7, cy, 7, P['Dim'])
     x -= 26
@@ -444,9 +459,6 @@ def status_bar(d, clock='--:--', batt=0.97, gps=False, radio=True, notify=()):
     x -= tw(fmg, '97%') + 8
     battery(d, x - 24, cy - 5, P['Dim'], P['Green'], batt)
     x -= 24 + 14
-    if gps:
-        text(d, (x, cy), 'GPS 1', fm, P['Dim'], anchor='rm')
-        x -= tw(fm, 'GPS 1') + 14
     if radio:
         text(d, (x, cy), '868', fm, P['Dim'], anchor='rm')
         d.ellipse([x - tw(fm, '868') - 14, cy - 3, x - tw(fm, '868') - 8, cy + 3], fill=P['Green'])
@@ -2850,9 +2862,27 @@ def hintbar_keys():
 
 # ---------------------------------------------------------- S516/EST-482: the top-bar icons and the other shots
 def topbar_notify(name='2026-11-20-topbar-notify.png'):
-    """The status bar with BOTH notification icons: the chat bubble (a channel/DM is unread) and the node pin
-    (a fresh node is unacked), in fixed slots after the clock. Nothing red, nothing shifting."""
+    """The status bar with BOTH notification icons: the chat bubble (a channel/DM is unread) and the node
+    triangle (a fresh node is unacked), in fixed slots after the clock. Nothing red, nothing shifting."""
     return menu(notify=('chat', 'node'), name=name)
+
+
+def _s550c_bar(name, gps_text, gps_lit):
+    """S550-C v148: just the 26 px bar strip (plus 14 px of page below) so the triangle and the GPS number
+    are legible at their real 800 px width."""
+    img, d = new_screen()
+    status_bar(d, clock='12:34', gps=True, gps_text=gps_text, gps_lit=gps_lit, notify=('node',))
+    return save(img.crop((0, 0, TM['W'], TM['status_h'] + 14)), name)
+
+
+def s550c_gps_fix():
+    """S550-C v148: node triangle visible and GPS "7/11" lit (a fresh 3D fix)."""
+    return _s550c_bar('S550-C-preview-gps-fix.png', '7/11', True)
+
+
+def s550c_gps_nofix():
+    """S550-C v148: node triangle visible and GPS "0/11" dim (no fix)."""
+    return _s550c_bar('S550-C-preview-gps-nofix.png', '0/11', False)
 
 
 def launcher_nosettings(name='2026-11-20-launcher-nosettings.png'):
@@ -3724,7 +3754,8 @@ RENDERERS = dict(chat_select=chat_select, chat_msg_menu=chat_msg_menu, chat_msg_
                  hintbar_keys=hintbar_keys, volume_popup=volume_popup,
                  topbar_notify=topbar_notify, launcher_nosettings=launcher_nosettings,
                  map_nohead=map_nohead, settings_wifi_hint=settings_wifi_hint,
-                 chat_mentions=chat_mentions, mention_picker=mention_picker)
+                 chat_mentions=chat_mentions, mention_picker=mention_picker,
+                 s550c_gps_fix=s550c_gps_fix, s550c_gps_nofix=s550c_gps_nofix)
 
 
 def main(argv):

@@ -33,8 +33,14 @@ struct HintItem {
 void drawStatusBar(Screen& s, const char* clock, int battery_pct, bool charging);
 
 // S535 round V: the GPS cell. Drawn while Position source != Off; dim = no data / no fix, lit = a fresh fix.
-// The callers only publish the two facts once per loop pass (main.cpp reads main/gps_link.cpp's snapshot).
-void statusBarGpsSet(bool visible, bool lit);
+// S550-C v148: `text` is the "<used>/<in view>" number (core/gps.h::headerSatsText), drawn right of the satellite
+// in the bar's Hint face and the icon's colour; empty = no data yet (icon only). The callers publish these facts
+// once per loop pass (main.cpp reads main/gps_link.cpp's snapshot).
+void statusBarGpsSet(bool visible, bool lit, const char* text);
+
+// True once after the GPS cell's visibility, lit state or number text CHANGED — the noticeNeedsRepaint() /
+// statusIconsNeedsRepaint() pattern, so the number updates on every page (the Map included) with no extra repaints.
+bool statusBarGpsNeedsRepaint();
 
 // Page-head band: title left, right-hand text right, and the line under it. Returns the y of the line.
 int drawPageHead(Screen& s, const char* title, const char* right_text);
@@ -132,7 +138,7 @@ bool volumePopupTick(uint32_t now_ms);
 
 // ------------------------------------------------------------ the status bar's notification icons (S516/EST-482)
 // Filip's ask moved the red hint-bar dots into the TOP bar: a chat icon while a channel or a DM has unread,
-// and a node (pin) icon while a fresh node is still unacked. NO red dots are drawn anywhere.
+// and a node (triangle, the F2 Nodes key shape) icon while a fresh node is still unacked. NO red dots anywhere.
 //
 // The CALLER supplies the data (main.cpp reads the store's own counters), exactly like the notice; drawStatusBar()
 // draws the icons, and every page (including the Launcher) already calls it. The icons use FIXED slots just

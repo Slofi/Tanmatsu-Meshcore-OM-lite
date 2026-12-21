@@ -469,6 +469,18 @@ const char* statusText(char* out, size_t cap, Source transport, bool pins_set, b
     return out;
 }
 
+const char* headerSatsText(const Fix& fix, bool have_data, uint32_t now_ms, char* out, size_t cap, bool* lit) {
+    const bool fresh = have_data && fixFresh(fix, now_ms);
+    if (lit != nullptr) *lit = fresh;
+    if (out == nullptr || cap == 0) return "";
+    if (!have_data) {
+        out[0] = '\0';
+        return out;
+    }
+    snprintf(out, cap, "%u/%u", (unsigned)fix.sats, (unsigned)fix.sats_view);
+    return out;
+}
+
 // ----------------------------------------------------------------------------------------------- auto baud
 void autoBaudBegin(AutoBaud& a, uint32_t now_ms) {
     a.enabled      = true;

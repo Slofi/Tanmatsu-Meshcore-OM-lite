@@ -402,6 +402,47 @@ void test_status_text() {
               "3D fix, 9 used / 6 in view, HDOP 1.1");
 }
 
+void test_header_sats_text() {
+    using om::gps::Fix;
+    char          text[8];
+    bool          lit = true;
+    Fix           fix;
+
+    // No data yet: no number (icon only) and never lit.
+    CHECK_STR(om::gps::headerSatsText(fix, false, 5000, text, sizeof(text), &lit), "");
+    CHECK_EQ(lit, false);
+
+    // In view but no fix: "0/11", dim.
+    fix.sats      = 0;
+    fix.sats_view = 11;
+    CHECK_STR(om::gps::headerSatsText(fix, true, 5000, text, sizeof(text), &lit), "0/11");
+    CHECK_EQ(lit, false);
+
+    // Fresh 3D fix 7/11: "7/11", lit.
+    fix.sats      = 7;
+    fix.sats_view = 11;
+    fix.fix_type  = 3;
+    fix.pos_valid = true;
+    fix.updated_ms = 4000;
+    CHECK_STR(om::gps::headerSatsText(fix, true, 5000, text, sizeof(text), &lit), "7/11");
+    CHECK_EQ(lit, true);
+    // Exactly kFixMaxAgeMs is still fresh; one ms past it is stale (same numbers, not lit).
+    CHECK_STR(om::gps::headerSatsText(fix, true, 4000 + om::gps::kFixMaxAgeMs, text, sizeof(text), &lit), "7/11");
+    CHECK_EQ(lit, true);
+    CHECK_STR(om::gps::headerSatsText(fix, true, 4001 + om::gps::kFixMaxAgeMs, text, sizeof(text), &lit), "7/11");
+    CHECK_EQ(lit, false);
+
+    // 99/99 fits the 8-byte buffer whole (no truncation).
+    fix.sats      = 99;
+    fix.sats_view = 99;
+    CHECK_STR(om::gps::headerSatsText(fix, true, 5000, text, sizeof(text), &lit), "99/99");
+    CHECK_EQ(lit, true);
+
+    // A null/zero buffer is safe and still reports the lit state.
+    CHECK_STR(om::gps::headerSatsText(fix, true, 5000, nullptr, 0, &lit), "");
+    CHECK_EQ(lit, true);
+}
+
 void test_auto_baud() {
     using om::gps::AutoBaudResult;
     om::gps::AutoBaud a;
@@ -501,6 +542,7 @@ int main() {
     test_cold_start();
     test_freshness_and_source();
     test_status_text();
+    test_header_sats_text();
     test_auto_baud();
     test_clock_rule();
 

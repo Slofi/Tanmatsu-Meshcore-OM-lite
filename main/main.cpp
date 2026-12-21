@@ -9207,12 +9207,17 @@ extern "C" void app_main(void) {
             }
             om::ui::statusIconsSet(mask);
             // S535 round V: the GPS cell is drawn while Source != Off; dim = no data/no fix, lit = a fresh fix.
+            // S550-C v148: the same snapshot also feeds the "<used>/<in view>" number right of the satellite
+            // (empty until any sentence has arrived).
             {
-                om::gps::Fix gfix;
-                bool        ghave = false;
+                om::gps::Fix  gfix;
+                bool          ghave = false;
                 om::gpslink::snapshot(&gfix, &ghave);
-                om::ui::statusBarGpsSet(om::gpslink::sourceOn(),
-                                        om::gps::fixFresh(gfix, (uint32_t)(esp_timer_get_time() / 1000)));
+                const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+                char           gps_sats[8];
+                bool           gps_lit = false;
+                om::gps::headerSatsText(gfix, ghave, now_ms, gps_sats, sizeof(gps_sats), &gps_lit);
+                om::ui::statusBarGpsSet(om::gpslink::sourceOn(), gps_lit, gps_sats);
             }
             // S515/EST-468 / S516/EST-477: the LED rule reads the SAME unread total as the Chat icon, plus the
             // battery facts the power LED emulates and whether our C6 link is up. The task polls these every
@@ -9221,8 +9226,9 @@ extern "C" void app_main(void) {
             om::led::publish(g_screen_power.off, core.router().current() == tm::Page::Settings, unread_all,
                              g_batt.battery_available, g_batt.battery_charging, om::radio::started());
             // A message arriving while the Map (or any page) is on screen raises this with no key press behind
-            // it, so the icon appears at the next 250 ms pass.
+            // it, so the icon appears at the next 250 ms pass. The GPS number/lit uses the same change-only rule.
             if (om::ui::statusIconsNeedsRepaint()) dirty = true;
+            if (om::ui::statusBarGpsNeedsRepaint()) dirty = true;
         }
         {
             const tm::Page pnow   = core.router().current();

@@ -218,6 +218,13 @@ const char* positionValueText(char* out, size_t cap, const Effective& eff, uint3
 const char* statusText(char* out, size_t cap, Source transport, bool pins_set, bool have_data, const Fix& fix,
                        uint32_t now_ms);
 
+// S550-C v148: the status bar's number next to the GPS satellite: "<used>/<in view>" (Fix::sats, GGA field 7,
+// and Fix::sats_view, the GSV sum). No data yet (have_data == false) -> empty string, so the bar shows the icon
+// only. `*lit` is true only for a FRESH fix (<= kFixMaxAgeMs): the caller colours both the icon and the number
+// from it. A stale fix still formats its numbers but is not lit. `out` is always NUL-terminated; returns `out`,
+// or "" for a null/zero buffer.
+const char* headerSatsText(const Fix& fix, bool have_data, uint32_t now_ms, char* out, size_t cap, bool* lit);
+
 // ----------------------------------------------------------------------------------------------- auto baud
 // Auto tries 9600, 38400, 115200, 4800, 57600 and keeps the first that gives 2 checksum-valid sentences within
 // 2 s. After 10 s of silence a locked port re-detects. Manual baud bypasses this entirely.

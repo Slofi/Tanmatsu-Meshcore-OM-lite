@@ -362,19 +362,13 @@ void drawChatStatusIcon(Screen& s, int cx, int cy, uint16_t c) {
     s.fillRect(cx + 2, cy - 2, 2, 2, (uint16_t)kBar);
 }
 
-// A location/node pin: the head is a disc with a hole, the point is a tapering triangle under it — the same
-// shape a map pin has, at 14 px tall so it sits inside the bar.
+// S550-C v148: a TRIANGLE, the same outline shape as the F2 (Nodes) key cap (drawSymbolSigil case 1), at r = 6
+// with a 2 px stroke: 14 px tall, the height of the previous icon, so it sits inside the 26 px bar.
 void drawNodeStatusIcon(Screen& s, int cx, int cy, uint16_t c) {
-    s.disc(cx, cy - 3, 5, c);
-    for (int i = 0; i <= 7; ++i) {
-        const int half = (7 - i) * 4 / 7;
-        if (half <= 0) {
-            s.px(cx, cy + i, c);
-        } else {
-            s.fillRect(cx - half, cy + i, 2 * half + 1, 1, c);
-        }
-    }
-    s.disc(cx, cy - 3, 2, (uint16_t)kBar);
+    const int r     = 6;
+    const int xs[3] = {cx, cx + r, cx - r};
+    const int ys[3] = {cy - r, cy + r, cy + r};
+    s.polyline(xs, ys, 3, 2, c);
 }
 
 // S526 rC: a DRAWN Wi-Fi signal (the hint font has no Wi-Fi glyph): a dot and up to three arcs, the way the
@@ -528,12 +522,35 @@ void drawChargeBolt(Screen& s, int x, int y, uint16_t c);   // S526 rE, defined 
 // S535 round V: set once per main-loop pass. Fixed slot 112 px, right of the two notification icons (66, 88):
 // one appearing or going never moves the clock, the radio, the battery or the gear. PLAN.md:123 said the cell is
 // not drawn while no module is present; an external GPS on CATT (or USB) IS the module now.
+// S550-C v148: the "<used>/<in view>" number sits 4 px right of the satellite's wing in the bar's Hint face,
+// coloured with the icon (kAcc fresh fix, kDimmer otherwise); empty until any sentence has arrived.
 bool g_gps_visible = false;
 bool g_gps_lit     = false;
+char g_gps_text[8] = {0};
 
-void statusBarGpsSet(bool visible, bool lit) {
+constexpr int kStatusGpsCx    = 112;
+constexpr int kStatusGpsGap   = 4;
+constexpr int kStatusGpsTextX = kStatusGpsCx + 9 + kStatusGpsGap;   // icon right edge cx+8, then 4 px of air
+
+void statusBarGpsSet(bool visible, bool lit, const char* text) {
     g_gps_visible = visible;
-    g_gps_lit     = lit;
+    g_gps_lit     = visible && lit;
+    if (visible && text != nullptr)
+        snprintf(g_gps_text, sizeof(g_gps_text), "%s", text);
+    else
+        g_gps_text[0] = '\0';
+}
+
+bool statusBarGpsNeedsRepaint() {
+    static bool seen_visible = false;
+    static bool seen_lit     = false;
+    static char seen_text[sizeof(g_gps_text)] = {0};
+    if (seen_visible == g_gps_visible && seen_lit == g_gps_lit && strcmp(seen_text, g_gps_text) == 0)
+        return false;
+    seen_visible = g_gps_visible;
+    seen_lit     = g_gps_lit;
+    snprintf(seen_text, sizeof(seen_text), "%s", g_gps_text);
+    return true;   // one repaint per CHANGE, so the number cannot cost a frame per loop pass
 }
 
 // A 13 x 13 satellite: a square body, one wing left and one right, and a dot in the body. The hint face has no
@@ -559,7 +576,13 @@ void drawStatusBar(Screen& s, const char* clock, int battery_pct, bool charging)
     if ((g_status_icons & kStatusIconChat) != 0) drawChatStatusIcon(s, kStatusIconCx0, icon_cy, kAcc);
     if ((g_status_icons & kStatusIconNode) != 0)
         drawNodeStatusIcon(s, kStatusIconCx0 + kStatusIconPitch, icon_cy, kAcc);
-    if (g_gps_visible) drawGpsStatusIcon(s, 112, icon_cy, g_gps_lit ? (uint16_t)kAcc : (uint16_t)kDimmer);
+    if (g_gps_visible) {
+        const uint16_t gps_ink = g_gps_lit ? (uint16_t)kAcc : (uint16_t)kDimmer;
+        drawGpsStatusIcon(s, kStatusGpsCx, icon_cy, gps_ink);
+        if (g_gps_text[0] != '\0')
+            drawText(s, Face::Hint, kStatusGpsTextX, textBaseline(s, Face::Hint, 0, kTmStatusH), g_gps_text,
+                     gps_ink);
+    }
 
     int right = W - kTmPad;
     // S526 rC (Filip): the "o" gear placeholder is gone, and so is its 26 px slot. The right end of the bar
