@@ -199,6 +199,19 @@ bool parseNmea(const char* line, NmeaFields* out) {
     return true;
 }
 
+bool isPcas06Answer(const NmeaFields& f) {
+    if (strcmp(f.type, "TXT") != 0) return false;
+    if (strcmp(f.talker, "GP") != 0 && strcmp(f.talker, "GN") != 0) return false;
+    if (f.count <= 4 || f.field[4].p == nullptr || f.field[4].n < 3) return false;
+    return memcmp(f.field[4].p, "SW=", 3) == 0;
+}
+
+bool isPcas06Answer(const char* line) {
+    NmeaFields f;
+    if (!parseNmea(line, &f)) return false;
+    return isPcas06Answer(f);
+}
+
 bool parseCoordinate(const Field& value, char hemi, bool is_lat, int32_t* out_e6) {
     if (out_e6 == nullptr || value.p == nullptr || value.n == 0) return false;
     if (is_lat) {

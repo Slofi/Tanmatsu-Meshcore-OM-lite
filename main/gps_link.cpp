@@ -100,8 +100,8 @@ void loadSettings() {
     uint32_t u32 = 0;
     if (nvs_get_u8(h, "src", &u8) == ESP_OK && u8 <= 2) g_settings.source = u8;
     if (nvs_get_u8(h, "pos", &u8) == ESP_OK && u8 <= 1) g_settings.pos_choice = u8;
-    if (nvs_get_u8(h, "urx", &u8) == ESP_OK && gps::cattGpioAllowed(u8)) g_settings.rx_gpio = u8;
-    if (nvs_get_u8(h, "utx", &u8) == ESP_OK && gps::cattGpioAllowed(u8)) g_settings.tx_gpio = u8;
+    if (nvs_get_u8(h, "urx", &u8) == ESP_OK && gps::gpsGpioAllowed(u8)) g_settings.rx_gpio = u8;
+    if (nvs_get_u8(h, "utx", &u8) == ESP_OK && gps::gpsGpioAllowed(u8)) g_settings.tx_gpio = u8;
     if (nvs_get_u32(h, "baud", &u32) == ESP_OK && baudAllowed(u32)) g_settings.baud = u32;
     if (nvs_get_u32(h, "clk", &u32) == ESP_OK) g_last_clock_epoch = u32;
     nvs_close(h);
@@ -127,12 +127,59 @@ void feedLine(const char* line) {
 }
 
 // ---------------------------------------------------------------------------------------------------- UART1
+// S550: one CASIC query proves the TX wire. Sent once when the baud is known (fixed at start, or the first
+// auto-baud lock); ONLY the firmware answer ($GPTXT/$GNTXT whose text field starts with "SW=") within 3 s
+// proves it. Unsolicited TXT lines (antenna status, the power-up banner) are counted, never taken as the
+// answer and never end the window. The check never blocks or delays the NMEA parsing, and no other bytes are
+// ever written.
+constexpr char     kPcas06Query[]    = "$PCAS06,0*1B\r\n";   // AT6558R: query firmware/product info
+constexpr uint32_t kPcas06WindowMs   = 3000u;
+
 void uartTask(void* arg) {
     (void)arg;
     gps::LineAssembler asm_;
     gps::AutoBaud      ab;
     const bool         auto_baud = g_settings.baud == 0;
     bool baud_logged = false;
+    bool proof_sent = false;
+    bool proof_done = false;
+    uint32_t proof_ms = 0;
+    unsigned other_txt_count = 0;
+    char     last_other_txt[41] = {};
+
+    auto copyTxtText = [](const gps::NmeaFields& nf, char* out, size_t cap) {
+        if (out == nullptr || cap == 0) return;
+        out[0] = '\0';
+        if (nf.count <= 4 || nf.field[4].p == nullptr) return;
+        size_t len = nf.field[4].n;
+        if (len > cap - 1) len = cap - 1;
+        memcpy(out, nf.field[4].p, len);
+        out[len] = '\0';
+    };
+    auto sendPcas06 = [&]() {
+        if (proof_sent) return;
+        proof_sent = true;
+        proof_ms = nowMs();
+        (void)uart_write_bytes(kUartPort, kPcas06Query, strlen(kPcas06Query));
+    };
+    auto checkPcas06Answer = [&](const char* line) {
+        if (!proof_sent || proof_done) return;
+        if ((uint32_t)(nowMs() - proof_ms) >= kPcas06WindowMs) return;
+        gps::NmeaFields nf;
+        if (!gps::parseNmea(line, &nf)) return;
+        if (strcmp(nf.type, "TXT") != 0) return;
+        if (gps::isPcas06Answer(nf)) {
+            char text[61] = {};
+            copyTxtText(nf, text, sizeof(text));
+            proof_done = true;
+            ESP_LOGI(TAG, "TX wire OK: module answered PCAS06: %s", text);
+            return;
+        }
+        // Unsolicited TXT (antenna status, power-up banner): count it, keep waiting for the SW= answer.
+        ++other_txt_count;
+        copyTxtText(nf, last_other_txt, sizeof(last_other_txt));
+    };
+
     if (auto_baud) {
         gps::autoBaudBegin(ab, nowMs());
         ESP_LOGI(TAG, "UART1 on RX GPIO%u / TX GPIO%u: Auto baud (tries 9600, 38400, 115200, 4800, 57600)",
@@ -140,6 +187,7 @@ void uartTask(void* arg) {
     } else {
         ESP_LOGI(TAG, "UART1 on RX GPIO%u / TX GPIO%u: %u baud", (unsigned)g_settings.rx_gpio,
                  (unsigned)g_settings.tx_gpio, (unsigned)g_settings.baud);
+        sendPcas06();
     }
     uint32_t last_tick = nowMs();
     while (!g_task_stop) {
@@ -151,6 +199,7 @@ void uartTask(void* arg) {
                 const int r = gps::assemblerFeed(asm_, buf[i], line, sizeof(line));
                 if (r != 1) continue;
                 const bool ok = gps::nmeaChecksumOk(line);
+                if (ok) checkPcas06Answer(line);
                 if (auto_baud) {
                     if (gps::autoBaudSentence(ab, ok, nowMs()) == gps::AutoBaudResult::Retune) {
                         uart_set_baudrate(kUartPort, gps::autoBaudCandidate(ab));
@@ -164,12 +213,20 @@ void uartTask(void* arg) {
                         baud_logged = true;
                         ESP_LOGI(TAG, "UART1 auto baud: %u found (2 valid NMEA sentences)",
                                  (unsigned)ab.baud);
+                        sendPcas06();
                     }
                 }
                 feedLine(line);
             }
         }
         const uint32_t t = nowMs();
+        if (proof_sent && !proof_done && (uint32_t)(t - proof_ms) >= kPcas06WindowMs) {
+            proof_done = true;
+            ESP_LOGI(TAG,
+                     "no answer to PCAS06 in 3 s (TX wire, or the module does not answer this query); "
+                     "other TXT lines seen: %u, last: %s",
+                     other_txt_count, other_txt_count ? last_other_txt : "(none)");
+        }
         if (auto_baud && (uint32_t)(t - last_tick) >= 100u) {
             last_tick = t;
             if (gps::autoBaudTick(ab, t) == gps::AutoBaudResult::Retune) {
@@ -464,7 +521,7 @@ void startTransport() {
 
 // ----------------------------------------------------------------------------------------------------- public
 bool pinsSet() {
-    return gps::cattGpioAllowed(g_settings.rx_gpio) && gps::cattGpioAllowed(g_settings.tx_gpio) &&
+    return gps::gpsGpioAllowed(g_settings.rx_gpio) && gps::gpsGpioAllowed(g_settings.tx_gpio) &&
            g_settings.rx_gpio != g_settings.tx_gpio;
 }
 
@@ -475,7 +532,7 @@ void begin() {
     loadSettings();
     resetSnapshot();
     ESP_LOGI(TAG, "settings: source %s, position %s, RX GPIO%u, TX GPIO%u, baud %s",
-             g_settings.source == 0 ? "Off" : (g_settings.source == 1 ? "UART (CATT)" : "USB"),
+             g_settings.source == 0 ? "Off" : (g_settings.source == 1 ? "UART" : "USB"),
              g_settings.pos_choice == 0 ? "Picked" : "GPS", (unsigned)g_settings.rx_gpio,
              (unsigned)g_settings.tx_gpio,
              g_settings.baud == 0 ? "Auto" : "");
@@ -549,8 +606,8 @@ const char* lastClockSetText(char* out, size_t cap) {
 }
 
 const char* pinLabelForGpio(uint8_t gpio, char* out, size_t cap) {
-    for (int i = 0; i < gps::kCattPinCount; ++i)
-        if (gps::kCattPins[i].gpio == gpio) return gps::cattPinLabel(i, out, cap);
+    for (int i = 0; i < gps::kGpsPinCount; ++i)
+        if (gps::kGpsPins[i].gpio == gpio) return gps::gpsPinLabel(i, out, cap);
     snprintf(out, cap, "not set");
     return out;
 }
@@ -569,28 +626,36 @@ bool setSource(uint8_t source) {
     if (source == g_settings.source) return true;
     if (!nvsWriteU8("src", source)) return false;
     g_settings.source = source;
-    ESP_LOGI(TAG, "GPS source -> %s", source == 0 ? "Off" : (source == 1 ? "UART (CATT)" : "USB"));
+    ESP_LOGI(TAG, "GPS source -> %s", source == 0 ? "Off" : (source == 1 ? "UART" : "USB"));
     if (!stopTransport()) return false;
     startTransport();
     return true;
 }
 
+static const char* pinConnectorForGpio(uint8_t gpio) {
+    for (int i = 0; i < gps::kGpsPinCount; ++i)
+        if (gps::kGpsPins[i].gpio == gpio) return gps::kGpsPins[i].connector;
+    return "?";
+}
+
 bool setRxPin(uint8_t gpio) {
-    if (!gps::cattGpioAllowed(gpio) || gpio == g_settings.tx_gpio) return false;
+    if (!gps::gpsGpioAllowed(gpio) || gpio == g_settings.tx_gpio) return false;
     if (gpio == g_settings.rx_gpio) return true;
     if (!nvsWriteU8("urx", gpio)) return false;
     g_settings.rx_gpio = gpio;
-    ESP_LOGI(TAG, "UART RX -> GPIO%u (CATT pin; the GPS's TX wire)", (unsigned)gpio);
+    ESP_LOGI(TAG, "UART RX -> GPIO%u (%s pin; the GPS's TX wire)", (unsigned)gpio,
+             pinConnectorForGpio(gpio));
     restart();
     return true;
 }
 
 bool setTxPin(uint8_t gpio) {
-    if (!gps::cattGpioAllowed(gpio) || gpio == g_settings.rx_gpio) return false;
+    if (!gps::gpsGpioAllowed(gpio) || gpio == g_settings.rx_gpio) return false;
     if (gpio == g_settings.tx_gpio) return true;
     if (!nvsWriteU8("utx", gpio)) return false;
     g_settings.tx_gpio = gpio;
-    ESP_LOGI(TAG, "UART TX -> GPIO%u (CATT pin; the GPS's RX wire)", (unsigned)gpio);
+    ESP_LOGI(TAG, "UART TX -> GPIO%u (%s pin; the GPS's RX wire)", (unsigned)gpio,
+             pinConnectorForGpio(gpio));
     restart();
     return true;
 }

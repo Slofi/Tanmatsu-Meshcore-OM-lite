@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// S535 round V: an EXTERNAL GPS (CATT UART or USB VCP) as My position's second source and as a clock.
+// S535 round V: an EXTERNAL GPS (CATT/EXP UART or USB VCP) as My position's second source and as a clock.
 //
 // The Tanmatsu has no GPS inside (Nicolai: "GPS = external module"; WadaMesh shows none). This file is the PURE
 // half: NMEA-0183 line assembly, checksum, GGA / RMC / GSA / GSV, coordinate conversion, the auto-baud decision,
@@ -63,6 +63,15 @@ struct NmeaFields {
 // more than 32 fields. A leading '$' is required; CR/LF is optional.
 bool parseNmea(const char* line, NmeaFields* out);
 
+// The AT6558R/ATGM336H family answers $PCAS06,0 with a firmware line whose text field (field[4]) starts with
+// "SW=", e.g. "$GPTXT,01,01,02,SW=URANUS5,V5.3.0.0". Other checksum-valid TXT lines are UNSOLICITED: antenna
+// status ("$GPTXT,01,01,01,ANTENNA OPEN"), the power-up banner (MA=/HW=/IC=/SW=/MO=). Taking any TXT as the
+// answer would report "TX wire OK" from an antenna line with the TX wire cut, and would hide the real answer.
+// True ONLY for a checksum-valid $GPTXT or $GNTXT whose field[4] starts with "SW=". The const char* overload
+// parses and validates the checksum itself, so a bad checksum is false.
+bool isPcas06Answer(const NmeaFields& f);
+bool isPcas06Answer(const char* line);
+
 // "4807.038" + 'N' -> 48117300 (48.1173 deg). Empty/blank, a wrong hemisphere, a missing decimal part, out of
 // range, or a coordinate that would be exactly 0,0 returns false: empty fields are NO DATA, never 0,0.
 bool parseCoordinate(const Field& value, char hemi, bool is_lat, int32_t* out_e6);
@@ -107,46 +116,72 @@ inline uint32_t fixAgeS(const Fix& f, uint32_t now_ms) {
     return (uint32_t)(now_ms - f.updated_ms) / 1000u;
 }
 
-// ---------------------------------------------------------------------------------------------- CATT pins
-// The CATT connector (official external-add-on-port pinout + catt.pdf; matches badge-bsp tanmatsu_hardware.h):
-// a 2x7 2.54 mm socket on the LEFT side. Only these pins may carry the GPS UART. Pin 6 (GPIO34) is NEVER offered:
-// it is both a P4 strapping pin (esp-idf-v6.0.2 gpio/esp32p4.inc:302, GPIO34-38) and the JTAG DETECT pin.
-// Pins 3/4 (GPIO12/13) are the I2C pair and carry launcher add-on detection at startup, so they are offered but
-// marked "CATT I2C". Pins 7..10 are normal GPIOs for us (JTAG only while DETECT is low, and they are not used by
-// this app today). CATT pin 1/14 is +3.3 V, 2/11/12 is GND; there is no 5 V and the 3.3 V budget is <= 1 A.
-struct CattPin {
-    uint8_t pin;    // the number printed on the connector
-    uint8_t gpio;   // the P4 GPIO
-    bool    i2c;    // pins 3/4: the CATT I2C pair
+// ------------------------------------------------------------------------------------------- GPS UART pins
+// Two connectors may carry the GPS UART:
+//
+// CATT (external add-on port: official external-add-on-port pinout + catt.pdf; matches badge-bsp
+// tanmatsu_hardware.h): a 2x7 2.54 mm socket on the LEFT side. Pin 6 (GPIO34) is NEVER offered: it is both a P4
+// strapping pin (esp-idf-v6.0.2 gpio/esp32p4.inc:302, GPIO34-38) and the JTAG DETECT pin. Pins 3/4 (GPIO12/13)
+// are the I2C pair and carry launcher add-on detection at startup, so they are offered but marked "CATT I2C".
+// Pins 7..10 are normal GPIOs for us (JTAG only while DETECT is low, and they are not used by this app today).
+// CATT pin 1/14 is +3.3 V, 2/11/12 is GND; there is no 5 V and the 3.3 V budget is <= 1 A.
+//
+// EXP (internal add-on port, vendor PCB part J7, a 2x18 socket): pin table from
+// docs.tanmatsu.cloud/hardware/connectors/internal-add-on-port, nets confirmed in
+// Nicolai-Electronics/tanmatsu-hardware tanmatsu.kicad_pcb:
+//     EXP pin 19 = E8  = GPIO54    EXP pin 20 = E9  = GPIO49    EXP pin 21 = E10 = GPIO53
+//     EXP pin 23 = E11 = GPIO52    EXP pin 25 = E12 = GPIO51    EXP pin 27 = E13 = GPIO50
+// The docs list E8-E13 as "no restrictions"; ONLY these six are offered on EXP. Never offered: E0 (GPIO36, in the
+// P4 strapping range GPIO34-38), EXP pins 26/28 (GPIO37/38, boot console + strapping), pins 22/24 (GPIO26/27,
+// USB PHY), E3-E6 (need the SD LDO), E2 / I2S / I3C (shared with camera, audio, QWIIC), E1 and E7.
+// The badge-bsp tanmatsu target was checked: it does not use GPIO49-54.
+//
+// The owner's new wiring (Filip, S550): GPS TX wire -> EXP pin 19 (GPIO54) = our UART RX; GPS RX wire ->
+// EXP pin 20 (GPIO49) = our UART TX; baud Auto. A stored mcgps urx/utx still wins if it is a valid entry; an
+// invalid stored value falls back to these defaults. GPIO34 is not in the table, so it can never be selected.
+struct GpsPin {
+    const char* connector;   // "CATT" or "EXP"
+    uint8_t     pin;         // the number printed on the connector
+    uint8_t     gpio;        // the P4 GPIO
+    bool        i2c;         // CATT pins 3/4 only: the CATT I2C pair
+    const char* net;         // EXP net label ("E8".."E13"); "" for CATT
 };
 
-inline constexpr CattPin kCattPins[] = {
-    {3, 12, true}, {4, 13, true}, {5, 15, false}, {7, 4, false},
-    {8, 5, false}, {9, 2, false},  {10, 3, false},
+inline constexpr GpsPin kGpsPins[] = {
+    // The seven existing CATT entries, unchanged.
+    {"CATT", 3, 12, true, ""},  {"CATT", 4, 13, true, ""}, {"CATT", 5, 15, false, ""},
+    {"CATT", 7, 4, false, ""},  {"CATT", 8, 5, false, ""}, {"CATT", 9, 2, false, ""},
+    {"CATT", 10, 3, false, ""},
+    // The six EXP entries (E8-E13, "no restrictions").
+    {"EXP", 19, 54, false, "E8"},  {"EXP", 20, 49, false, "E9"},  {"EXP", 21, 53, false, "E10"},
+    {"EXP", 23, 52, false, "E11"}, {"EXP", 25, 51, false, "E12"}, {"EXP", 27, 50, false, "E13"},
 };
-inline constexpr int kCattPinCount = (int)(sizeof(kCattPins) / sizeof(kCattPins[0]));
+inline constexpr int kGpsPinCount = (int)(sizeof(kGpsPins) / sizeof(kGpsPins[0]));
 
-// The owner's wiring (Claude's defaults): RX = CATT pin 5 (GPIO15, the GPS's TX wire), TX = CATT pin 7
-// (GPIO4, the GPS's RX wire), baud Auto. GPIO34 is not in the table, so it can never be selected.
-inline constexpr uint8_t kCattDefaultRxGpio = 15;
-inline constexpr uint8_t kCattDefaultTxGpio = 4;
+inline constexpr uint8_t kGpsDefaultRxGpio = 54;   // EXP pin 19 (E8), the GPS's TX wire
+inline constexpr uint8_t kGpsDefaultTxGpio = 49;   // EXP pin 20 (E9), the GPS's RX wire
 
-constexpr bool cattGpioAllowed(uint32_t gpio) {
-    for (int i = 0; i < kCattPinCount; ++i)
-        if (kCattPins[i].gpio == gpio) return true;
+constexpr bool gpsGpioAllowed(uint32_t gpio) {
+    for (int i = 0; i < kGpsPinCount; ++i)
+        if (kGpsPins[i].gpio == gpio) return true;
     return false;
 }
 
-// Every choice row's label: "Pin 5 · GPIO15" / "Pin 3 · GPIO12 (CATT I2C)".
-inline const char* cattPinLabel(int index, char* out, size_t cap) {
+// Every choice row's label: "CATT 5 · GPIO15", "CATT 3 · GPIO12 (CATT I2C)", "EXP 19 · GPIO54 (E8)".
+inline const char* gpsPinLabel(int index, char* out, size_t cap) {
     if (out == nullptr || cap == 0) return "";
-    if (index < 0 || index >= kCattPinCount) {
+    if (index < 0 || index >= kGpsPinCount) {
         snprintf(out, cap, "not set");
         return out;
     }
-    const CattPin& p = kCattPins[index];
-    snprintf(out, cap, "Pin %u \xC2\xB7 GPIO%u%s", (unsigned)p.pin, (unsigned)p.gpio,
-             p.i2c ? " (CATT I2C)" : "");
+    const GpsPin& p = kGpsPins[index];
+    if (p.i2c)
+        snprintf(out, cap, "%s %u \xC2\xB7 GPIO%u (%s I2C)", p.connector, (unsigned)p.pin, (unsigned)p.gpio,
+                 p.connector);
+    else if (p.net != nullptr && p.net[0] != '\0')
+        snprintf(out, cap, "%s %u \xC2\xB7 GPIO%u (%s)", p.connector, (unsigned)p.pin, (unsigned)p.gpio, p.net);
+    else
+        snprintf(out, cap, "%s %u \xC2\xB7 GPIO%u", p.connector, (unsigned)p.pin, (unsigned)p.gpio);
     return out;
 }
 

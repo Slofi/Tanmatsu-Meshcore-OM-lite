@@ -774,7 +774,9 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
 # RMC, GSA, GSV, every accepted talker), ddmm.mmmm -> degrees, empty fields = no data (never 0,0), a cold start,
 # a bad checksum, a truncated line, the overflow guard, auto-baud's exact try order + 2 s window + 10 s
 # re-detect, fix freshness, Filip's position-source fallback, and the clock rule (unset / 2 s / 3 s / 60 s /
-# RMC V / bad date). ARMED: an empty GGA must stay NO POSITION (got pos_valid=0, want 0).
+# RMC V / bad date). S550: the PCAS06 answer helper accepts ONLY a checksum-valid $GPTXT/$GNTXT whose text
+# starts with "SW=" — an antenna TXT, a $GPGGA and a bad checksum are all false. ARMED: an empty GGA must stay
+# NO POSITION (got pos_valid=0, want 0).
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
     test_gps.cpp \
     ../../core/gps.cpp ../../core/clock.cpp \

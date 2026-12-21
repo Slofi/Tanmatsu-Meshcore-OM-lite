@@ -65,7 +65,7 @@ extern "C" {
 #include "sd_history.h"          // step 5: chat history on the card
 #include <unistd.h>
 #include "map_link.h"            // step 6: the map pack on the card
-#include "gps_link.h"            // S535 round V: external GPS (CATT UART / USB), effective My position
+#include "gps_link.h"            // S535 round V: external GPS (UART on CATT/EXP, or USB), effective My position
 #include "map_page.h"            // step 6: the Map page
 #include "map_focus.h"           // S524 r8: the Map focus/key routing (pure, host-tested)
 #include "rx_menu.h"             // S524 r8: the transmission menu / hop list / Details sheet text
@@ -833,8 +833,9 @@ const char* radioPickRowHint(tm::Core&, const tm::SettingRow& row) {
 }
 
 // S535 round V: the SAME shared pop-up, for the four GPS choice rows and MAP › Position source. The values are
-// the ticket's: Source Off / UART (CATT) / USB; Picked / GPS; the seven CATT pins (pin 6 is never in the table);
-// and Auto / the five fixed rates. Auto is FIRST here; the detector's own try order is core/gps.h.
+// Source Off / UART / USB; Picked / GPS; the 13 offered pins (7 CATT + 6 EXP; CATT pin 6/GPIO34 and the
+// strapping/USB/SD/shared EXP pins are never in the table); and Auto / the five fixed rates. Auto is FIRST here;
+// the detector's own try order is core/gps.h.
 constexpr uint32_t kGpsBaudChoices[] = {0, 4800, 9600, 38400, 57600, 115200};
 constexpr int      kGpsBaudChoiceCount = (int)(sizeof(kGpsBaudChoices) / sizeof(kGpsBaudChoices[0]));
 
@@ -843,7 +844,7 @@ int gpsPickCount(RadioPickKind k) {
         case RadioPickKind::GpsPosition: return 2;
         case RadioPickKind::GpsSource:   return 3;
         case RadioPickKind::GpsRx:
-        case RadioPickKind::GpsTx:       return om::gps::kCattPinCount;
+        case RadioPickKind::GpsTx:       return om::gps::kGpsPinCount;
         case RadioPickKind::GpsBaud:     return kGpsBaudChoiceCount;
         default:                         return 0;
     }
@@ -855,12 +856,12 @@ int gpsPickCurrent(RadioPickKind k) {
         case RadioPickKind::GpsPosition: return g.pos_choice ? 1 : 0;
         case RadioPickKind::GpsSource:   return (int)g.source;
         case RadioPickKind::GpsRx:
-            for (int i = 0; i < om::gps::kCattPinCount; ++i)
-                if (om::gps::kCattPins[i].gpio == g.rx_gpio) return i;
+            for (int i = 0; i < om::gps::kGpsPinCount; ++i)
+                if (om::gps::kGpsPins[i].gpio == g.rx_gpio) return i;
             return -1;
         case RadioPickKind::GpsTx:
-            for (int i = 0; i < om::gps::kCattPinCount; ++i)
-                if (om::gps::kCattPins[i].gpio == g.tx_gpio) return i;
+            for (int i = 0; i < om::gps::kGpsPinCount; ++i)
+                if (om::gps::kGpsPins[i].gpio == g.tx_gpio) return i;
             return -1;
         case RadioPickKind::GpsBaud:
             for (int i = 0; i < kGpsBaudChoiceCount; ++i)
@@ -885,9 +886,9 @@ const char* gpsPickLabel(RadioPickKind k, int i, char* out, size_t cap) {
     switch (k) {
         case RadioPickKind::GpsPosition: return i == 1 ? "GPS" : "Picked";
         case RadioPickKind::GpsSource:
-            return i == 0 ? "Off" : (i == 1 ? "UART (CATT)" : "USB");
+            return i == 0 ? "Off" : (i == 1 ? "UART" : "USB");
         case RadioPickKind::GpsRx:
-        case RadioPickKind::GpsTx: return om::gps::cattPinLabel(i, out, cap);
+        case RadioPickKind::GpsTx: return om::gps::gpsPinLabel(i, out, cap);
         case RadioPickKind::GpsBaud:
             if (i == 0) return "Auto";
             snprintf(out, cap, "%u", (unsigned)kGpsBaudChoices[i]);
@@ -901,14 +902,14 @@ const char* gpsPickHint(RadioPickKind k, int i) {
         case RadioPickKind::GpsPosition:
             return i == 1 ? "fresh fix; falls back to picked" : "stored on this device (default)";
         case RadioPickKind::GpsSource:
-            return i == 0 ? "nothing initialised" : (i == 1 ? "UART1 on the CATT pins" : "host + VCP; power only here");
+            return i == 0 ? "nothing initialised" : (i == 1 ? "UART1 on the chosen pins" : "host + VCP; power only here");
         case RadioPickKind::GpsRx:
-            if (i >= 0 && i < om::gps::kCattPinCount && om::gps::kCattPins[i].i2c)
-                return "CATT I2C";
-            return "normal GPIO; pin 6 never offered";
         case RadioPickKind::GpsTx:
-            if (i >= 0 && i < om::gps::kCattPinCount && om::gps::kCattPins[i].i2c)
-                return "CATT I2C";
+            if (i >= 0 && i < om::gps::kGpsPinCount) {
+                const om::gps::GpsPin& p = om::gps::kGpsPins[i];
+                if (p.i2c) return "CATT I2C";
+                if (strcmp(p.connector, "EXP") == 0) return "EXP pin, no restrictions";
+            }
             return "normal GPIO; pin 6 never offered";
         case RadioPickKind::GpsBaud:
             return i == 0 ? "tries 9600, 38400, 115200, 4800, 57600" : "fixed rate";
@@ -924,8 +925,8 @@ void buildGpsPickRows() {
     g_radio_pick_count = 0;
     const int n      = gpsPickCount(g_radio_pick_kind);
     const int cur    = gpsPickCurrent(g_radio_pick_kind);
-    static char labels[8][40];
-    for (int i = 0; i < n && i < 8; ++i) {
+    static char labels[om::gps::kGpsPinCount][40];
+    for (int i = 0; i < n && i < om::gps::kGpsPinCount; ++i) {
         tm::SettingRow r;
         r.kind           = tm::SettingKind::Action;
         r.id             = (uint16_t)i;
@@ -941,11 +942,11 @@ bool gpsPickApply(RadioPickKind k, int i) {
         case RadioPickKind::GpsPosition: return om::gpslink::setPositionChoice(i == 1);
         case RadioPickKind::GpsSource:   return om::gpslink::setSource((uint8_t)i);
         case RadioPickKind::GpsRx:
-            if (i < 0 || i >= om::gps::kCattPinCount) return false;
-            return om::gpslink::setRxPin(om::gps::kCattPins[i].gpio);
+            if (i < 0 || i >= om::gps::kGpsPinCount) return false;
+            return om::gpslink::setRxPin(om::gps::kGpsPins[i].gpio);
         case RadioPickKind::GpsTx:
-            if (i < 0 || i >= om::gps::kCattPinCount) return false;
-            return om::gpslink::setTxPin(om::gps::kCattPins[i].gpio);
+            if (i < 0 || i >= om::gps::kGpsPinCount) return false;
+            return om::gpslink::setTxPin(om::gps::kGpsPins[i].gpio);
         case RadioPickKind::GpsBaud:
             if (i < 0 || i >= kGpsBaudChoiceCount) return false;
             return om::gpslink::setBaud(kGpsBaudChoices[i]);
@@ -1612,7 +1613,7 @@ int buildMapRows() {
 // RADIO rows (radioPickKindForRow above); the four info rows read the live snapshot, never a stored copy.
 const char* gpsSourceValue(tm::Core&) {
     const uint8_t src = om::gpslink::settings().source;
-    return src == 0 ? "Off" : (src == 1 ? "UART (CATT)" : "USB");
+    return src == 0 ? "Off" : (src == 1 ? "UART" : "USB");
 }
 
 const char* gpsRxValue(tm::Core&) {
@@ -2528,7 +2529,8 @@ extern "C" void app_main(void) {
     // with the software decoder, which is the one whose pixels were checked on the glass in S503.
     if (g_sd_mounted) om::maplink::verifyDecoders(46.15, 14.99);
     // S535 round V: the external GPS. Source Off (the default) initialises nothing: no UART driver, no USB host,
-    // no port power. UART starts UART1 on the stored CATT pins; USB starts the host and the port's boost supply.
+    // no port power. UART starts UART1 on the stored GPS pins (CATT or EXP); USB starts the host and the port's
+    // boost supply.
     drawStartScreen("Starting the GPS...");
     om::gpslink::begin();
 
@@ -6985,7 +6987,7 @@ extern "C" void app_main(void) {
                                     if (!ok) {
                                         om::ui::noticeSet(g_radio_pick_kind == RadioPickKind::GpsRx ||
                                                                   g_radio_pick_kind == RadioPickKind::GpsTx
-                                                              ? "RX and TX must be different CATT pins"
+                                                              ? "RX and TX must be different pins"
                                                               : "GPS setting not saved",
                                                           3000);
                                     }

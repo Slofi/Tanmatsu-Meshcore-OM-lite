@@ -134,27 +134,103 @@ void test_coordinates() {
     CHECK_EQ(om::gps::parseCoordinate(field("18100.000"), 'E', false, &e6), false);
 }
 
-void test_catt_pins() {
-    // Pin 6 (GPIO34) is BOTH a P4 strapping pin and JTAG DETECT: it must never be offered.
-    CHECK_EQ(om::gps::cattGpioAllowed(34), false);
-    CHECK_EQ(om::gps::kCattPinCount, 7);
-    // The owner's wiring: RX CATT pin 5 = GPIO15, TX CATT pin 7 = GPIO4.
-    CHECK_EQ(om::gps::cattGpioAllowed(15), true);
-    CHECK_EQ(om::gps::cattGpioAllowed(4), true);
-    CHECK_EQ(om::gps::kCattDefaultRxGpio, 15);
-    CHECK_EQ(om::gps::kCattDefaultTxGpio, 4);
-    // Every offered pin, and only those.
-    bool seen[41] = {};
-    for (int i = 0; i < om::gps::kCattPinCount; ++i) {
-        CHECK_EQ(om::gps::kCattPins[i].pin == 6, false);
-        CHECK_EQ(om::gps::cattGpioAllowed(om::gps::kCattPins[i].gpio), true);
-        seen[om::gps::kCattPins[i].gpio] = true;
+void test_gps_pins() {
+    // The owner's new wiring: RX = EXP pin 19 (GPIO54, the GPS's TX wire), TX = EXP pin 20 (GPIO49, GPS RX).
+    CHECK_EQ(om::gps::kGpsDefaultRxGpio, 54);
+    CHECK_EQ(om::gps::kGpsDefaultTxGpio, 49);
+
+    // Strapping/console/USB-PHY pins must never be offered.
+    static const uint8_t kNever[] = {34, 36, 37, 38, 26, 27};
+    for (uint8_t g : kNever) CHECK_EQ(om::gps::gpsGpioAllowed(g), false);
+
+    // 7 CATT entries + 6 EXP entries (E8-E13), exactly the offered UART pins.
+    CHECK_EQ(om::gps::kGpsPinCount, 13);
+
+    // All 7 CATT and 6 EXP GPIOs are offered.
+    static const uint8_t kAllowed[] = {12, 13, 15, 4, 5, 2, 3, 54, 49, 53, 52, 51, 50};
+    for (uint8_t g : kAllowed) CHECK_EQ(om::gps::gpsGpioAllowed(g), true);
+
+    // Every table entry is offered, unique, and on CATT or EXP; only CATT 3/4 are I2C.
+    bool seen[55] = {};
+    int  catt = 0, exp = 0;
+    for (int i = 0; i < om::gps::kGpsPinCount; ++i) {
+        const om::gps::GpsPin& p = om::gps::kGpsPins[i];
+        CHECK_EQ(om::gps::gpsGpioAllowed(p.gpio), true);
+        CHECK_EQ(seen[p.gpio], false);
+        seen[p.gpio] = true;
+        if (strcmp(p.connector, "CATT") == 0) {
+            ++catt;
+            CHECK_EQ(p.pin == 6, false);
+            CHECK_EQ(p.i2c, p.pin == 3 || p.pin == 4);
+        } else {
+            CHECK_STR(p.connector, "EXP");
+            ++exp;
+            CHECK_EQ(p.i2c, false);
+        }
     }
-    CHECK_EQ(seen[12] && seen[13] && seen[15] && seen[4] && seen[5] && seen[2] && seen[3], true);
+    CHECK_EQ(catt, 7);
+    CHECK_EQ(exp, 6);
+    // Every allowed GPIO is in the table and no other GPIO is.
     CHECK_EQ(seen[34], false);
+    for (int g = 0; g < 55; ++g) CHECK_EQ(seen[g], om::gps::gpsGpioAllowed(g));
+
+    // The six EXP facts (pin / GPIO / net).
+    static const struct {
+        uint8_t     pin, gpio;
+        const char* net;
+    } kExp[] = {
+        {19, 54, "E8"}, {20, 49, "E9"},  {21, 53, "E10"},
+        {23, 52, "E11"}, {25, 51, "E12"}, {27, 50, "E13"},
+    };
+    for (int i = 0; i < 6; ++i) {
+        const om::gps::GpsPin& p = om::gps::kGpsPins[7 + i];
+        CHECK_STR(p.connector, "EXP");
+        CHECK_EQ(p.pin, kExp[i].pin);
+        CHECK_EQ(p.gpio, kExp[i].gpio);
+        CHECK_STR(p.net, kExp[i].net);
+    }
+
+    // Labels exactly as the picker shows them.
     char label[40];
-    CHECK_STR(om::gps::cattPinLabel(2, label, sizeof(label)), "Pin 5 \xC2\xB7 GPIO15");
-    CHECK_STR(om::gps::cattPinLabel(0, label, sizeof(label)), "Pin 3 \xC2\xB7 GPIO12 (CATT I2C)");
+    CHECK_STR(om::gps::gpsPinLabel(2, label, sizeof(label)), "CATT 5 \xC2\xB7 GPIO15");
+    CHECK_STR(om::gps::gpsPinLabel(0, label, sizeof(label)), "CATT 3 \xC2\xB7 GPIO12 (CATT I2C)");
+    CHECK_STR(om::gps::gpsPinLabel(7, label, sizeof(label)), "EXP 19 \xC2\xB7 GPIO54 (E8)");
+}
+
+void test_pcas06_answer() {
+    // S550 review: $PCAS06,0 is answered by the firmware line whose text starts with "SW=". Every other
+    // checksum-valid TXT (antenna status, the power-up banner) is unsolicited and must NOT prove the TX wire.
+    // Checksums are computed by nmea(), never typed by hand.
+    const std::string sw = nmea("GPTXT,01,01,02,SW=URANUS5,V5.3.0.0");
+    const std::string antenna = nmea("GPTXT,01,01,01,ANTENNA OPEN");
+    const std::string gn = nmea("GNTXT,01,01,02,SW=URANUS5,V5.3.0.0");
+    const std::string gga = nmea("GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,");
+
+    om::gps::NmeaFields f{};
+    CHECK_EQ(om::gps::parseNmea(sw.c_str(), &f), true);
+    CHECK_EQ(om::gps::isPcas06Answer(f), true);
+    CHECK_EQ(om::gps::isPcas06Answer(sw.c_str()), true);
+
+    CHECK_EQ(om::gps::parseNmea(antenna.c_str(), &f), true);
+    // ARMED: a helper that accepts any TXT returns true here; the antenna line is NOT the PCAS06 answer.
+    CHECK_EQ(om::gps::isPcas06Answer(f), false);
+    CHECK_EQ(om::gps::isPcas06Answer(antenna.c_str()), false);
+
+    CHECK_EQ(om::gps::parseNmea(gn.c_str(), &f), true);
+    CHECK_EQ(om::gps::isPcas06Answer(f), true);
+    CHECK_EQ(om::gps::isPcas06Answer(gn.c_str()), true);
+
+    CHECK_EQ(om::gps::parseNmea(gga.c_str(), &f), true);
+    CHECK_EQ(om::gps::isPcas06Answer(f), false);
+    CHECK_EQ(om::gps::isPcas06Answer(gga.c_str()), false);
+
+    // A corrupted checksum on the real answer is refused.
+    std::string bad = sw;
+    const size_t star = bad.rfind('*');
+    bad[star + 1] = bad[star + 1] == '0' ? '1' : '0';
+    CHECK_EQ(om::gps::nmeaChecksumOk(bad.c_str()), false);
+    CHECK_EQ(om::gps::parseNmea(bad.c_str(), &f), false);
+    CHECK_EQ(om::gps::isPcas06Answer(bad.c_str()), false);
 }
 
 void test_talkers() {
@@ -418,7 +494,8 @@ int main() {
     test_assembler();
     test_checksum();
     test_coordinates();
-    test_catt_pins();
+    test_gps_pins();
+    test_pcas06_answer();
     test_talkers();
     test_fix_sentences();
     test_cold_start();

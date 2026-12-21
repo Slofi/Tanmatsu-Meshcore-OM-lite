@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
-// S535 round V: the EXTERNAL GPS as a device: NVS settings, UART1 on CATT pins, the USB host/VCP port, one parser
-// feeding one mutex-protected snapshot, and the clock path. The RULES live in core/gps.h (host-tested).
+// S535 round V: the EXTERNAL GPS as a device: NVS settings, UART1 on the chosen CATT/EXP pins, the USB host/VCP
+// port, one parser feeding one mutex-protected snapshot, and the clock path. The RULES live in core/gps.h
+// (host-tested).
 //
 // Source Off = NOTHING initialised: no UART driver, no USB host, no port power. Source UART = UART1 on the chosen
-// CATT pins with an RX ring buffer and one small GPS task. Source USB = the ESP-IDF USB host + CDC-ACM + the
-// CP210x/CH34x/FTDI VCP drivers, with the port's boost supply ON only while USB is the source (battery).
+// pins (7 CATT + 6 EXP, see core/gps.h) with an RX ring buffer and one small GPS task. Source USB = the ESP-IDF
+// USB host + CDC-ACM + the CP210x/CH34x/FTDI VCP drivers, with the port's boost supply ON only while USB is the
+// source (battery).
 #pragma once
 
 #include <stddef.h>
@@ -19,8 +21,8 @@ namespace gpslink {
 // NVS namespace "mcgps". Every key, with its type and default:
 //   src  u8  default 0        Off / UART / USB
 //   pos  u8  default 0        Picked / GPS (Map > Position source)
-//   urx  u8  default 15       CATT RX GPIO (the GPS's TX wire); owner default = CATT pin 5
-//   utx  u8  default 4        CATT TX GPIO (the GPS's RX wire); owner default = CATT pin 7
+//   urx  u8  default 54       GPS UART RX GPIO (the GPS's TX wire); owner default = EXP pin 19 (E8, GPIO54)
+//   utx  u8  default 49       GPS UART TX GPIO (the GPS's RX wire); owner default = EXP pin 20 (E9, GPIO49)
 //   baud u32 default 0        Auto; otherwise 4800/9600/38400/57600/115200
 //   clk  u32 default 0        epoch of the last clock set from GPS (0 = never)
 inline constexpr const char* kNvsNamespace = "mcgps";
@@ -28,8 +30,8 @@ inline constexpr const char* kNvsNamespace = "mcgps";
 struct Settings {
     uint8_t  pos_choice = 0;   // 0 Picked, 1 GPS
     uint8_t  source     = 0;   // gps::Source
-    uint8_t  rx_gpio    = gps::kCattDefaultRxGpio;
-    uint8_t  tx_gpio    = gps::kCattDefaultTxGpio;
+    uint8_t  rx_gpio    = gps::kGpsDefaultRxGpio;
+    uint8_t  tx_gpio    = gps::kGpsDefaultTxGpio;
     uint32_t baud       = 0;   // 0 = Auto
 };
 
@@ -70,7 +72,7 @@ const char* positionText(char* out, size_t cap);
 // The last clock set from GPS as local HH:MM:SS, or "never".
 const char* lastClockSetText(char* out, size_t cap);
 
-// One pin's row label ("Pin 5 · GPIO15"), for Settings. Index 0..kCattPinCount-1.
+// One pin's row label ("CATT 5 · GPIO15", "EXP 19 · GPIO54 (E8)"), for Settings. Index 0..kGpsPinCount-1.
 const char* pinLabelForGpio(uint8_t gpio, char* out, size_t cap);
 
 }  // namespace gpslink
