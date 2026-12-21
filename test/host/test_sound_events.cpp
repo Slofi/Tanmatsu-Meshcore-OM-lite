@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-// Host tests for S514/EST-450 + S528 round D: the event -> L2 default mapping, Boot Off on this device,
-// Mention (appended, the L2's Chime Bright), the 400 ms rate gate (time passed in, 32-bit wrap pinned),
-// the echo/duplicate/restored refusal, the v1->v2 settings migration and the v2 round trip, the L2's
-// kRedirect rule for a retired/unknown id, and which event an incoming chat line chooses.
+// Host tests for S514/EST-450 + S528 round D + S551-G: the event -> L2 default mapping, Boot Off on this
+// device, Mention (appended, the L2's Chime Bright), the 400 ms rate gate (time passed in, 32-bit wrap
+// pinned), the echo/duplicate/restored refusal, the v1->v2->v3 settings migrations and the v3 round
+// trip, the L2's kRedirect rule for a retired/unknown id, which event an incoming chat line chooses, and
+// the welcome sound's gate (master, volume 0, Welcome switch, and NOT DND-exempt).
 //
 // The synth itself is NOT retested here: the L2's `firmware/test/host/test_est369.cpp` already pins
 // every waveform, edge at zero and headroom, and it compiles the same sound_synth.cpp this suite links.
@@ -59,6 +60,7 @@ void test_event_defaults() {
   const SoundSettings s = tm::soundcfg::defaultSettings();
   CHECK(s.master);                                       // Sound On, the ticket's default
   CHECK(s.even_out);                                     // S528 rD: "Even out volumes" defaults On
+  CHECK(s.welcome);                                      // S551-G: "Welcome sound" defaults On (L2's welc)
   CHECK_EQ(s.volume, 60);                                // the L2's own default (sound_events.cpp)
   CHECK_EQ(s.volume, tm::soundcfg::kDefaultVolume);
 
@@ -130,26 +132,48 @@ void test_never_for_echo_duplicate_restored() {
                                   true));
 }
 
+// S551-G: the Tanmatsu-only welcome sound follows the same sound settings and is NOT DND-exempt.
+void test_welcome_policy() {
+  printf("test  welcome gate: master, volume 0, Welcome switch, and DND silences it\n");
+  SoundSettings s = tm::soundcfg::defaultSettings();
+  CHECK(tm::soundcfg::shouldPlayWelcome(s, false));
+  CHECK(!tm::soundcfg::shouldPlayWelcome(s, true));   // NOT dnd-exempt: DND silences it
+  s.master = false;
+  CHECK(!tm::soundcfg::shouldPlayWelcome(s, false));
+  s = tm::soundcfg::defaultSettings();
+  s.volume = 0;
+  CHECK(!tm::soundcfg::shouldPlayWelcome(s, false));
+  s = tm::soundcfg::defaultSettings();
+  s.welcome = false;
+  CHECK(!tm::soundcfg::shouldPlayWelcome(s, false));
+  // Other sounds have real DND exemptions (Error/LowBattery); the welcome has none.
+  CHECK(om::sound::dndExempt(om::sound::Event::Error));
+  CHECK(!om::sound::dndExempt(om::sound::Event::Message));
+}
+
 void test_settings_round_trip() {
-  printf("test  v2 settings round trip, volume clamp, short/long/wrong-version refusal\n");
+  printf("test  v3 settings round trip, volume clamp, short/long/wrong-version refusal\n");
   SoundSettings a = tm::soundcfg::defaultSettings();
   a.master        = false;
   a.volume        = 30;
   a.even_out      = false;   // S528 rD: must survive the round trip
+  a.welcome       = false;   // S551-G: must survive the round trip
   tm::soundcfg::setChoice(a, Event::Message, om::sound::libraryId(3));   // a current id
   tm::soundcfg::setChoice(a, Event::NewNode, om::sound::kSoundOff);
 
   uint8_t buf[32];
   CHECK_EQ(tm::soundcfg::encodeSettings(a, buf, sizeof(buf)), tm::soundcfg::kSettingsBytes);
-  CHECK_EQ(tm::soundcfg::kSettingsBytes, 11);   // v2: version + master + volume + even_out + seven ids
-  CHECK_EQ(buf[0], 2);
+  CHECK_EQ(tm::soundcfg::kSettingsBytes, 12);   // v3: version + master + volume + even_out + welcome + ids
+  CHECK_EQ(buf[0], 3);
   CHECK_EQ(buf[3], 0);   // even_out off
+  CHECK_EQ(buf[4], 0);   // welcome off
 
   SoundSettings b;
   CHECK(tm::soundcfg::decodeSettings(buf, tm::soundcfg::kSettingsBytes, &b));
   CHECK_EQ(b.master, a.master);
   CHECK_EQ(b.volume, 30);
   CHECK_EQ(b.even_out, false);
+  CHECK_EQ(b.welcome, false);
   for (int i = 0; i < tm::soundcfg::kEventCount; ++i) CHECK_EQ(b.ids[i], a.ids[i]);
 
   // A buffer one byte short is not written at all.
@@ -175,10 +199,10 @@ void test_settings_round_trip() {
   CHECK_EQ(b.volume, 100);
 }
 
-// S528 rD: the critical migration. A v1 nine-byte save [1][master][volume][6 ids] must decode with EVERY
-// stored value kept, and the two new fields take their defaults; the next encode is v2.
+// S528 rD + S551-G: the critical migration. A v1 nine-byte save [1][master][volume][6 ids] must decode with
+// EVERY stored value kept, and the newer fields take their defaults; the next encode is v3.
 void test_v1_migration() {
-  printf("test  v1 9-byte blob -> all values kept, Mention + even_out defaults, encode as v2\n");
+  printf("test  v1 9-byte blob -> all values kept, Mention + even_out + welcome defaults, encode as v3\n");
   CHECK_EQ(tm::soundcfg::kSettingsBytesV1, 9);
   const uint8_t v1[9] = {
       1,     // version
@@ -207,54 +231,109 @@ void test_v1_migration() {
   CHECK_EQ(out.ids[(int)Event::Mention], om::sound::defaultSound(om::sound::Event::Mention));
   CHECK_EQ(out.ids[(int)Event::Mention], 69);
   CHECK(out.even_out);
+  CHECK(out.welcome);
 
-  // The next save is v2 and carries all of it.
-  uint8_t v2[16];
-  CHECK_EQ(tm::soundcfg::encodeSettings(out, v2, sizeof(v2)), 11);
-  CHECK_EQ(v2[0], 2);
-  CHECK_EQ(v2[1], 0);
-  CHECK_EQ(v2[2], 77);
-  CHECK_EQ(v2[3], 1);
-  CHECK_EQ(v2[4 + (int)Event::Message], 65);
-  CHECK_EQ(v2[4 + (int)Event::Mention], 69);
+  // The next save is v3 and carries all of it (v1 had no even_out or welcome field).
+  uint8_t v3[16];
+  CHECK_EQ(tm::soundcfg::encodeSettings(out, v3, sizeof(v3)), 12);
+  CHECK_EQ(v3[0], 3);
+  CHECK_EQ(v3[1], 0);
+  CHECK_EQ(v3[2], 77);
+  CHECK_EQ(v3[3], 1);
+  CHECK_EQ(v3[4], 1);
+  CHECK_EQ(v3[5 + (int)Event::Message], 65);
+  CHECK_EQ(v3[5 + (int)Event::Mention], 69);
 
   SoundSettings back;
-  CHECK(tm::soundcfg::decodeSettings(v2, tm::soundcfg::kSettingsBytes, &back));
+  CHECK(tm::soundcfg::decodeSettings(v3, tm::soundcfg::kSettingsBytes, &back));
   CHECK_EQ(back.master, out.master);
   CHECK_EQ(back.volume, out.volume);
   CHECK_EQ(back.even_out, out.even_out);
+  CHECK_EQ(back.welcome, out.welcome);
   for (int i = 0; i < tm::soundcfg::kEventCount; ++i) CHECK_EQ(back.ids[i], out.ids[i]);
 }
 
-// S528 rD: a wrong length or an unknown version is still refused, and `out` is untouched on failure.
+// S551-G: a v2 eleven-byte save [2][master][volume][even_out][7 ids] keeps every stored value and gets
+// Welcome = On (default), then re-encodes as v3.
+void test_v2_migration() {
+  printf("test  v2 11-byte blob -> all values kept, welcome defaults On, encode as v3\n");
+  CHECK_EQ(tm::soundcfg::kSettingsBytesV2, 11);
+  const uint8_t v2[11] = {
+      2,     // version
+      0,     // master Off
+      44,    // volume 44
+      0,     // even_out Off
+      0xFF,  // Boot = Off
+      65,    // Message = Soft Hi
+      68,    // Dm = Wood Warm
+      56,    // Sent = Soft Tick
+      77,    // Error = Bell Fall
+      70,    // NewNode = Soft Lo
+      69,    // Mention = Chime Bright
+  };
+  SoundSettings out;
+  CHECK(tm::soundcfg::decodeSettings(v2, sizeof(v2), &out));
+  CHECK_EQ(out.master, false);
+  CHECK_EQ(out.volume, 44);
+  CHECK_EQ(out.even_out, false);
+  CHECK(out.welcome);   // new in v3: default On
+  CHECK_EQ(out.ids[(int)Event::Boot], om::sound::kSoundOff);
+  CHECK_EQ(out.ids[(int)Event::Message], 65);
+  CHECK_EQ(out.ids[(int)Event::Dm], 68);
+  CHECK_EQ(out.ids[(int)Event::Sent], 56);
+  CHECK_EQ(out.ids[(int)Event::Error], 77);
+  CHECK_EQ(out.ids[(int)Event::NewNode], 70);
+  CHECK_EQ(out.ids[(int)Event::Mention], 69);
+
+  uint8_t v3[16];
+  CHECK_EQ(tm::soundcfg::encodeSettings(out, v3, sizeof(v3)), 12);
+  CHECK_EQ(v3[0], 3);
+  CHECK_EQ(v3[1], 0);
+  CHECK_EQ(v3[2], 44);
+  CHECK_EQ(v3[3], 0);
+  CHECK_EQ(v3[4], 1);   // welcome On
+  SoundSettings back;
+  CHECK(tm::soundcfg::decodeSettings(v3, tm::soundcfg::kSettingsBytes, &back));
+  CHECK_EQ(back.master, out.master);
+  CHECK_EQ(back.volume, out.volume);
+  CHECK_EQ(back.even_out, out.even_out);
+  CHECK_EQ(back.welcome, out.welcome);
+  for (int i = 0; i < tm::soundcfg::kEventCount; ++i) CHECK_EQ(back.ids[i], out.ids[i]);
+}
+
+// S528 rD + S551-G: a wrong length or an unknown version is still refused, and `out` is untouched on failure.
 void test_bad_blobs_refused() {
-  printf("test  wrong length / unknown version refused; v1 length with v2 version refused\n");
-  uint8_t v2[16];
+  printf("test  wrong length / unknown version refused; every version only accepts its own length\n");
+  uint8_t v3[16];
   SoundSettings src = tm::soundcfg::defaultSettings();
-  CHECK_EQ(tm::soundcfg::encodeSettings(src, v2, sizeof(v2)), 11);
+  CHECK_EQ(tm::soundcfg::encodeSettings(src, v3, sizeof(v3)), 12);
 
   SoundSettings out = tm::soundcfg::defaultSettings();
   const SoundSettings before = out;
   CHECK(!tm::soundcfg::decodeSettings(nullptr, 0, &out));
-  CHECK(!tm::soundcfg::decodeSettings(v2, 0, &out));
-  CHECK(!tm::soundcfg::decodeSettings(v2, 8, &out));
-  CHECK(!tm::soundcfg::decodeSettings(v2, 10, &out));
-  CHECK(!tm::soundcfg::decodeSettings(v2, 12, &out));
+  CHECK(!tm::soundcfg::decodeSettings(v3, 0, &out));
+  CHECK(!tm::soundcfg::decodeSettings(v3, 8, &out));
+  CHECK(!tm::soundcfg::decodeSettings(v3, 10, &out));
+  CHECK(!tm::soundcfg::decodeSettings(v3, 11, &out));   // a v3 header with a v2 length
+  CHECK(!tm::soundcfg::decodeSettings(v3, 13, &out));
 
   uint8_t bad[16];
-  memcpy(bad, v2, 11);
+  memcpy(bad, v3, 12);
   bad[0] = 0;
-  CHECK(!tm::soundcfg::decodeSettings(bad, 11, &out));
-  bad[0] = 3;
-  CHECK(!tm::soundcfg::decodeSettings(bad, 11, &out));
-  bad[0] = 1;   // a v1 header with a v2 length
-  CHECK(!tm::soundcfg::decodeSettings(bad, 11, &out));
+  CHECK(!tm::soundcfg::decodeSettings(bad, 12, &out));
+  bad[0] = 4;
+  CHECK(!tm::soundcfg::decodeSettings(bad, 12, &out));
+  bad[0] = 1;   // a v1 header with a v3 length
+  CHECK(!tm::soundcfg::decodeSettings(bad, 12, &out));
+  bad[0] = 2;   // a v2 header with a v3 length
+  CHECK(!tm::soundcfg::decodeSettings(bad, 12, &out));
   bad[0] = 2;   // a v2 header with a v1 length
   CHECK(!tm::soundcfg::decodeSettings(bad, 9, &out));
 
   CHECK_EQ(out.master, before.master);
   CHECK_EQ(out.volume, before.volume);
   CHECK_EQ(out.even_out, before.even_out);
+  CHECK_EQ(out.welcome, before.welcome);
   for (int i = 0; i < tm::soundcfg::kEventCount; ++i) CHECK_EQ(out.ids[i], before.ids[i]);
 }
 
@@ -310,7 +389,7 @@ void test_unknown_id_redirect() {
   SoundSettings enc = tm::soundcfg::defaultSettings();
   uint8_t buf[tm::soundcfg::kSettingsBytes];
   tm::soundcfg::encodeSettings(enc, buf, sizeof(buf));
-  buf[4 + (int)Event::Message] = 200;
+  buf[5 + (int)Event::Message] = 200;
   SoundSettings loaded;
   CHECK(tm::soundcfg::decodeSettings(buf, sizeof(buf), &loaded));
   CHECK_EQ(loaded.ids[(int)Event::Message], tm::soundcfg::defaultSoundFor(Event::Message));
@@ -371,8 +450,10 @@ int main() {
   test_volume_curve();
   test_rate_gate();
   test_never_for_echo_duplicate_restored();
+  test_welcome_policy();
   test_settings_round_trip();
   test_v1_migration();
+  test_v2_migration();
   test_bad_blobs_refused();
   test_mention_choice();
   test_unknown_id_redirect();

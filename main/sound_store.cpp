@@ -57,13 +57,15 @@ bool begin() {
     }
     s_opened = true;
 
-    // S528 rD: a v1 nine-byte save is accepted by decodeSettings and only migrates IN MEMORY here. This
-    // function does not write NVS (it is a read at boot); the next setter's writeAll() encodes v2.
+    // S528 rD + S551-G: a v1 nine-byte or v2 eleven-byte save is accepted by decodeSettings and only
+    // migrates IN MEMORY here. This function does not write NVS (it is a read at boot); the next setter's
+    // writeAll() encodes v3.
     uint8_t buf[tm::soundcfg::kSettingsBytes];
     size_t  len = sizeof(buf);
     r = nvs_get_blob(s_nvs, kKey, buf, &len);
     if (r == ESP_ERR_NVS_NOT_FOUND) {
-        ESP_LOGI(TAG, "no stored settings: Sound On, volume %u, Boot Off", (unsigned)s_settings.volume);
+        ESP_LOGI(TAG, "no stored settings: Sound On, volume %u, welcome On, Boot Off",
+                 (unsigned)s_settings.volume);
         return true;
     }
     if (r != ESP_OK) {
@@ -76,10 +78,11 @@ bool begin() {
         return true;
     }
     s_settings = loaded;
-    ESP_LOGI(TAG, "settings loaded (v%u %u B): master=%s volume=%u even=%s msg=%u dm=%u mention=%u "
-                  "sent=%u err=%u newn=%u boot=%u",
+    ESP_LOGI(TAG, "settings loaded (v%u %u B): master=%s volume=%u even=%s welcome=%s msg=%u dm=%u "
+                  "mention=%u sent=%u err=%u newn=%u boot=%u",
              (unsigned)buf[0], (unsigned)len, s_settings.master ? "on" : "off",
              (unsigned)s_settings.volume, s_settings.even_out ? "on" : "off",
+             s_settings.welcome ? "on" : "off",
              (unsigned)s_settings.ids[(int)tm::soundcfg::Event::Message],
              (unsigned)s_settings.ids[(int)tm::soundcfg::Event::Dm],
              (unsigned)s_settings.ids[(int)tm::soundcfg::Event::Mention],
@@ -118,6 +121,17 @@ bool setVolume(uint8_t volume) {
 bool setEvenOut(bool on) {
     tm::soundcfg::SoundSettings next = s_settings;
     next.even_out                    = on;
+    if (!writeAll(next)) return false;
+    s_settings = next;
+    s_volume_save.clear();   // the blob just written holds any live volume change too
+    return true;
+}
+
+// S551-G: "Welcome sound". Writes the whole v3 blob; a v1/v2 save loaded at boot migrates on this first
+// real change (there is no boot-time rewrite).
+bool setWelcome(bool on) {
+    tm::soundcfg::SoundSettings next = s_settings;
+    next.welcome                     = on;
     if (!writeAll(next)) return false;
     s_settings = next;
     s_volume_save.clear();   // the blob just written holds any live volume change too
