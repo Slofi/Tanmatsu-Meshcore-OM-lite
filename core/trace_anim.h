@@ -5,8 +5,12 @@
 // zoom during an animation moves the dot with the map instead of leaving it on a cached pixel. Resolving the
 // row's hashes into positioned contacts happens ONCE, when the route is queued (traceBuildRoute).
 //
-// Timings are OM's/L2's: 420 ms per leg (at least 420), the tail is the last 35 % of the route behind the dot,
-// then a 900 ms fade of dot + tail; a direct packet (0 hops) is a ring 3 -> 26 px over 1400 ms, fading.
+// S551-E: the FALLING STAR (OverMesh S541, static/js/app.js around 23150-23420). The head runs the route at one
+// on-screen speed (180 px/s, clamped 900..16000 ms); behind it hangs a long trail capped at 320 screen px, split into
+// 10 pieces that fade 0.05 -> 0.95 and widen 1 -> 4.5 px from tail to head. A faint dotted guide (OM: 70 %, weight
+// 2.5, dash 3 6, packet colour) shows alone for a 200 ms lead, then the head (white core + colour glow) runs on it.
+// On arrival the head + glow + trail burn out over 1600 ms while the trail's back end keeps sliding into the target.
+// A direct packet (0 hops) is still a ring 3 -> 26 px over 1400 ms, fading.
 //
 // Hop order (verified in the vendored MeshCore, Mesh.cpp:344-350): every forwarding repeater APPENDS its own hash
 // at the end of the path, so path[0] is the repeater nearest the SENDER and the last hash is nearest us. The dot
@@ -29,11 +33,24 @@ namespace ui {
 
 constexpr int      kTraceMaxPoints   = 12;    // sender + 8 hops + us, with room to spare
 constexpr int      kTraceMaxHops     = 8;     // MeshCore's own path limit
-constexpr uint32_t kTraceHopMs       = 550;   // S526 rA: 420 -> 550 ms per hop (user: "a little bit slower")
-constexpr uint32_t kTraceFadeMs      = 900;
+constexpr uint32_t kTraceSpeedPxS    = 180;   // S551-E (OM S541): one speed for every route, screen px/s
+constexpr uint32_t kTraceMinMs       = 900;   // a very short path still reads as movement
+constexpr uint32_t kTraceMaxMs       = 16000; // a path across a zoomed-in screen does not crawl forever
+constexpr uint32_t kTraceTrailPx     = 320;   // longest trail behind the head, in screen pixels
+constexpr int      kTraceTrailPieces = 10;    // OM MC_RX_TRAIL_PIECES: faint/thin tail -> bright/thick head
+constexpr uint32_t kTraceHopMs       = 550;   // fallback ONLY when a route has no pixel length (S526: 550 ms/hop)
+constexpr uint32_t kTraceGuideLeadMs = 200;   // the dotted guide shows first, then the head starts
+constexpr uint32_t kTraceFadeMs      = 1600;  // S551-E (OM): burn-out once the head arrives; the trail slides in
 constexpr uint32_t kTraceDirectMs    = 1400;
-constexpr uint16_t kTraceTailPct     = 35;    // used by the pre-S526 tail; the live trail is now the WHOLE travelled part
-constexpr int      kTraceDashOn      = 3;     // S526 rA: 3 px on, 3 px off, the route's dotted 1 px line
+constexpr uint16_t kTraceTailPct     = 35;    // fallback trail fraction (0.35) when the path has no pixel length
+constexpr uint8_t  kTraceGuideAlpha  = 179;   // OM MC_RX_GUIDE_OP 0.7 (178.5 -> 179 of 255)
+constexpr uint8_t  kTraceGlowAlpha   = 89;    // OM MC_RX_GLOW_OP 0.35 (89.25 -> 89 of 255)
+constexpr int16_t  kTraceGlowR       = 9;     // OM glow circleMarker radius 9
+constexpr int16_t  kTraceCoreR       = 3;     // OM radius 3.5 px -> Screen::disc r=3 (7 px across)
+constexpr int      kTraceGuideDashOn = 3;     // OM dashArray '3 6' (main map)
+constexpr int      kTraceGuideDashPeriod = 9;
+constexpr int      kTraceGuideWidth  = 2;     // OM weight 2.5 -> 2 px on this panel
+constexpr int      kTraceDashOn      = 3;     // S526 rA: pinned bridged legs: 3 px on, 3 px off, 1 px
 constexpr int      kTraceDashPeriod  = 6;
 constexpr int16_t  kTraceRingStartR  = 3;
 constexpr int16_t  kTraceRingMaxR    = 26;
@@ -111,26 +128,46 @@ bool tracePrepareRoute(const mc::ContactStore& store, const mc::RxRow& row, bool
 // the clock running).
 typedef bool (*TraceProject)(int32_t lat_e6, int32_t lon_e6, int32_t* x, int32_t* y);
 
+// One trail piece: its own slice of the polyline (including every hop vertex inside the slice), and its style.
+// The outer pieces are the faint, thin tail end; the last piece is the bright, thick head end (OM S541).
+constexpr int kTracePieceMaxPts = kTraceMaxPoints + 1;
+
+// Deliberately POD (no default member initialisers): the page's g_trace_frames[8] is ~11 KB now, and a
+// default-initialised global with constructors would live in .data (flash) instead of .bss. TraceEngine::sample
+// writes every field the caller reads; unused piece slots are never looked at.
+struct TraceTrailPiece {
+    TracePt pts[kTracePieceMaxPts];
+    uint8_t count;
+    uint8_t alpha;   // 0..255, already multiplied by the burn-out fade
+    uint8_t width;   // screen px: 1 at the tail .. 5 at the head (OM 1 .. 4.5)
+};
+
 // One route's drawing for ONE frame, valid only for the view it was sampled in.
 struct TraceAnimFrame {
-    uint32_t fp        = 0;
-    uint8_t  kind      = 0;
-    uint8_t  type      = 0;    // S526 rA: typeColour(f.type), carried from the row
-    bool     live      = false;   // something is animating
-    bool     direct    = false;   // a ring, no line
-    TracePt  route[kTraceMaxPoints] = {};
-    int      routeCount = 0;
-    TracePt  dot        = {};
-    bool     hasDot     = false;
-    uint8_t  dotAlpha   = 0;
-    // S526 rA: the TRAVELLED part, route start -> dot (the whole route while it fades). The old 35 % tail is
-    // gone: the solid trail now starts where the packet started.
-    TracePt  tail[kTraceMaxPoints + 1] = {};
-    int      tailCount  = 0;
-    uint8_t  tailAlpha  = 0;
-    TracePt  ring       = {};
-    int16_t  ringR      = 0;
-    uint8_t  ringAlpha  = 0;
+    uint32_t fp;
+    uint8_t  kind;
+    uint8_t  type;       // S526 rA: typeColour(f.type), carried from the row
+    bool     live;       // something is animating
+    bool     direct;     // a ring, no line
+    TracePt  route[kTraceMaxPoints];
+    int      routeCount;
+    // S551-E: the whole-route dotted hint. OM draws it in the packet's colour, 0.7 opacity, and it fades WITH
+    // the burn-out. Zero = no guide (projection failed or the burn-out is over).
+    uint8_t  guideAlpha;
+    // S551-E: the falling-star trail. 0 pieces during the guide lead and when the trail has collapsed.
+    TraceTrailPiece pieces[kTraceTrailPieces];
+    int      pieceCount;
+    // S551-E: the head. `hasHead` is false during the 200 ms lead (the guide is alone, as in OM).
+    TracePt  head;
+    bool     hasHead;
+    uint8_t  coreAlpha;  // white core; 255 in flight, fades to 0 during the burn-out
+    uint8_t  glowAlpha;  // colour glow; kTraceGlowAlpha in flight, fades during the burn-out
+    uint32_t durationMs; // flight time from the path's pixel length (or the hop fallback)
+    uint16_t burnOutMs;  // ms into the 1600 ms burn-out (0 while in flight or during the lead)
+    bool     arrived;
+    TracePt  ring;
+    int16_t  ringR;
+    uint8_t  ringAlpha;
 };
 
 // Up to 8 routes in flight, a bounded pending queue, each packet animates ONCE (the caller keys by `fp`). Routes
@@ -190,6 +227,13 @@ inline bool traceDashLit(int phase) {
     int p = phase % kTraceDashPeriod;
     if (p < 0) p += kTraceDashPeriod;
     return p < kTraceDashOn;
+}
+
+// S551-E: the live trace's guide uses OM's '3 6' dash (period 9), unlike the pinned path's 3/3 bridged legs.
+inline bool traceGuideDashLit(int phase) {
+    int p = phase % kTraceGuideDashPeriod;
+    if (p < 0) p += kTraceGuideDashPeriod;
+    return p < kTraceGuideDashOn;
 }
 
 // S528 round F (U4): clip a segment to the half-open rect [rx, rx+rw) x [ry, ry+rh) BEFORE stepping it.

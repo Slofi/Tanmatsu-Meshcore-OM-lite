@@ -3395,6 +3395,118 @@ MAP_NODES_Z14 = [
 ]
 
 
+def map_trace():
+    """S551-E: the Map with a live FALLING-STAR trace mid-flight over a 3-hop path.
+
+    Mirrors core/trace_anim.h / OverMesh S541: the whole route is a dotted guide in the packet's colour
+    (2 px, 0.7 opacity, 3-on / 6-off), the head runs at 180 px/s with a white core (r 3 -> 7 px across) over a
+    colour glow (r 9, 0.35), and behind it hangs a 320 px trail split into 10 pieces fading 0.05 -> 0.95 and
+    widening 1 -> 4.5 px from tail to head. The head is placed at 62 % of a 3-hop TEST-A1 -> ROOM-Test ->
+    RPT-Jug -> RPT-Sever route, so the tail crosses the first hop. Invented fixture (rule 9)."""
+    img, d, area = _map_base(16)
+    mx0, my0, mx1, my1 = area
+
+    def pt(fx, fy):
+        return (mx0 + (mx1 - mx0) * fx, my0 + (my1 - my0) * fy)
+
+    route = [pt(0.33, 0.34), pt(0.46, 0.14), pt(0.66, 0.46), pt(0.22, 0.70)]
+    # GRP_TXT's colour from core/type_colour.h (#a855f7). One packet colour for guide, trail and glow.
+    rgb = (0xA8, 0x55, 0xF7)
+
+    def lround(x):
+        return int(x + 0.5)
+
+    segs = []
+    total = 0.0
+    for a, b in zip(route, route[1:]):
+        ln = ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
+        segs.append((a, b, ln, total))
+        total += ln
+
+    def point_at(dist):
+        dist = max(0.0, min(total, dist))
+        for a, b, ln, start in segs:
+            if dist <= start + ln or (a, b, ln, start) == segs[-1]:
+                t = (dist - start) / ln if ln > 0 else 0.0
+                return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+        return route[-1]
+
+    def slice_pts(d0, d1):
+        out = [point_at(d0)]
+        for a, b, ln, start in segs:
+            end = start + ln
+            if d0 < end < d1:
+                out.append(b)
+        out.append(point_at(d1))
+        return out
+
+    def composite(overlay):
+        nonlocal img, d
+        img = Image.alpha_composite(img.convert('RGBA'), overlay).convert('RGB')
+        d = ImageDraw.Draw(img)
+
+    # 1. The guide: whole route, packet colour, 2 px, 0.7 opacity (179/255), dash 3 on / 6 off.
+    ov = Image.new('RGBA', img.size, (0, 0, 0, 0))
+    gd = ImageDraw.Draw(ov)
+    phase = 0
+    guide_fill = rgb + (179,)
+    for a, b, _ln, _start in segs:
+        n = max(abs(lround(b[0] - a[0])), abs(lround(b[1] - a[1])))
+        if n <= 0:
+            if phase % 9 < 3:
+                gd.ellipse([a[0] - 1, a[1] - 1, a[0] + 1, a[1] + 1], fill=guide_fill)
+            phase = (phase + 1) % 9
+            continue
+        prev = None
+        for i in range(n + 1):
+            if (phase + i) % 9 < 3:
+                x = a[0] + (b[0] - a[0]) * i / n
+                y = a[1] + (b[1] - a[1]) * i / n
+                if prev is not None:
+                    gd.line([prev, (x, y)], fill=guide_fill, width=2)
+                else:
+                    gd.ellipse([x - 1, y - 1, x + 1, y + 1], fill=guide_fill)
+                prev = (x, y)
+            else:
+                prev = None
+        phase = (phase + n + 1) % 9
+    composite(ov)
+
+    # 2. The 10 trail pieces from back to head: opacity 0.05 -> 0.95, width 1 -> 4.5 px (rounded as on device).
+    head_d = total * 0.62
+    back_d = max(0.0, head_d - 320.0)
+    trail_len = head_d - back_d
+    for i in range(10):
+        t = i / 9.0
+        alpha = lround((0.05 + 0.9 * t) * 255.0)
+        width = max(1, lround(1.0 + 3.5 * t))
+        d0 = back_d + trail_len * i / 10.0
+        d1 = back_d + trail_len * (i + 1) / 10.0
+        if d1 <= d0:
+            continue
+        pts = slice_pts(d0, d1)
+        ov = Image.new('RGBA', img.size, (0, 0, 0, 0))
+        ImageDraw.Draw(ov).line(pts, fill=rgb + (alpha,), width=width, joint='curve')
+        composite(ov)
+
+    # Markers/labels sit above the guide + trail (the page's two-pass order).
+    _map_markers(d, area, MAP_NODES_Z14, labels=True, highlight='TEST-A1')
+
+    # 3. The head: colour glow (r 9, 0.35) under the white core (7 px across), above markers and labels.
+    hx, hy = point_at(head_d)
+    ov = Image.new('RGBA', img.size, (0, 0, 0, 0))
+    hd = ImageDraw.Draw(ov)
+    hd.ellipse([hx - 9, hy - 9, hx + 9, hy + 9], fill=rgb + (89,))
+    hd.ellipse([hx - 3, hy - 3, hx + 3, hy + 3], fill=(255, 255, 255, 255))
+    composite(ov)
+
+    text(d, (area[0] + 12, area[3] - 26), 'Esri, HERE, Garmin, OSM', font(FONT_MONO, TM['f_label']), P['Dim'])
+    _map_z_plate(d, area, 16)
+    hint_bar(d, 'map', [('dpad', 'pan'), ('+/-', 'zoom'), ('t', 'traces'), ('l', 'names'),
+                        ('d', 'heard'), ('c', 'centre')])
+    return save(img, 'S551-E-trace.png')
+
+
 # --------------------------------------------------- selecting a message + its menu + Info (S515/EST-469)
 # One INVENTED thread for the three shots (public-repo rule 9): every name and line of text is a fixture.
 SELECT_THREAD = [
@@ -4103,7 +4215,7 @@ RENDERERS = dict(chat_select=chat_select, chat_msg_menu=chat_msg_menu, chat_msg_
                  settings_sound_picker=settings_sound_picker, popup_msg=popup_msg,
                  hintbar_keys=hintbar_keys, volume_popup=volume_popup,
                  topbar_notify=topbar_notify, launcher_nosettings=launcher_nosettings,
-                 map_nohead=map_nohead, settings_wifi_hint=settings_wifi_hint,
+                 map_nohead=map_nohead, map_trace=map_trace, settings_wifi_hint=settings_wifi_hint,
                  chat_mentions=chat_mentions, mention_picker=mention_picker,
                  splash=splash,
                  s550c_gps_fix=s550c_gps_fix, s550c_gps_nofix=s550c_gps_nofix)

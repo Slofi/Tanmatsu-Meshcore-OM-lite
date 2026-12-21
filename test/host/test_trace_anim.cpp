@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // S525 round 3: the live trace model, the screen-point invariant and the two viewport fixes. Every timing here is
-// driven by explicit milliseconds, so the 420/900/1400 values and the 35 % tail are pinned, not eyeballed.
+// driven by explicit milliseconds. S551-E pins the falling-star schedule (OM S541): 180 px/s clamped 900..16000 ms,
+// the 320 px trail cap, 10 pieces fading 0.05 -> 0.95 and widening 1 -> 4.5 px, the 200 ms guide lead, the 1600 ms
+// burn-out with the trail sliding into the target, and the direct 1400 ms ring.
 #include <math.h>
 #include <set>
 #include <utility>
@@ -242,48 +244,265 @@ void testAnimation() {
 
     om::ui::TraceAnimFrame f[om::ui::kTraceInFlightMax];
 
-    // t = start: the dot is at the sender, the tail is zero-length at the start.
+    // S551-E (OM S541): the dotted guide shows alone for 200 ms. 100 px is below 180 px/s * 0.9 s, so the
+    // flight time clamps to kTraceMinMs = 900 ms; the trail fraction is min(1, 320/100) = 1 (whole path).
     CHECK_EQ(e.sample(1000, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
     CHECK_EQ(e.inFlight(), 1);
-    CHECK(f[0].hasDot);
-    CHECK_EQ(f[0].dot.x, 0);
-    CHECK_EQ(f[0].dotAlpha, 255);
+    CHECK(f[0].live);
+    CHECK_EQ(f[0].durationMs, om::ui::kTraceMinMs);
+    CHECK_EQ(f[0].guideAlpha, om::ui::kTraceGuideAlpha);
+    CHECK(!f[0].hasHead);
+    CHECK_EQ(f[0].pieceCount, 0);
+    CHECK_EQ(f[0].routeCount, 2);
+    CHECK(!f[0].arrived);
 
-    // Halfway through the single leg (275 ms of S526's 550 ms hop): x = 50.
-    CHECK_EQ(e.sample(1275, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
-    CHECK_EQ(f[0].dot.x, 50);
-    // S526 rA: the trail is the WHOLE travelled part (route start -> dot), so at halfway it starts at x 0.
-    CHECK(f[0].tailCount >= 2);
-    CHECK_EQ(f[0].tail[0].x, 0);
-    CHECK_EQ(f[0].tail[0].y, 0);
-    CHECK_EQ(f[0].tailAlpha, 255);
+    // Still the guide alone one ms before the lead ends.
+    CHECK_EQ(e.sample(1199, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK(!f[0].hasHead);
+    CHECK_EQ(f[0].guideAlpha, om::ui::kTraceGuideAlpha);
 
-    // PAN the view by +100 px between two samples at the SAME animation time: the dot must move with the map.
+    // The lead ends at +200 ms: the head lights at the sender, the trail is still zero-length.
+    CHECK_EQ(e.sample(1200, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK(f[0].hasHead);
+    CHECK_EQ(f[0].head.x, 0);
+    CHECK_EQ(f[0].head.y, 0);
+    CHECK_EQ(f[0].coreAlpha, 255);
+    CHECK_EQ(f[0].glowAlpha, om::ui::kTraceGlowAlpha);
+    CHECK_EQ(f[0].pieceCount, 0);
+
+    // Halfway through the 900 ms flight (run = 450 ms): head x = 50. The trail is the whole travelled path
+    // (trailFrac = 1), split into OM's 10 pieces: faint/thin at x 0 -> bright/thick at x 50.
+    CHECK_EQ(e.sample(1200 + 450, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK_EQ(f[0].head.x, 50);
+    CHECK_EQ(f[0].pieceCount, om::ui::kTraceTrailPieces);
+    CHECK_EQ(f[0].pieces[0].pts[0].x, 0);
+    CHECK_EQ(f[0].pieces[0].pts[0].y, 0);
+    CHECK_EQ(f[0].pieces[9].pts[f[0].pieces[9].count - 1].x, 50);
+    CHECK_EQ(f[0].pieces[0].width, 1);
+    CHECK_EQ(f[0].pieces[9].width, 5);
+    for (int i = 0; i + 1 < f[0].pieceCount; ++i) {
+        CHECK(f[0].pieces[i].alpha > 0);
+        CHECK(f[0].pieces[i].alpha < f[0].pieces[i + 1].alpha);       // opacity monotone tail -> head
+        CHECK(f[0].pieces[i].width <= f[0].pieces[i + 1].width);      // width monotone tail -> head
+        CHECK_EQ(f[0].pieces[i + 1].pts[0].x, f[0].pieces[i].pts[f[0].pieces[i].count - 1].x);
+        CHECK_EQ(f[0].pieces[i + 1].pts[0].y, f[0].pieces[i].pts[f[0].pieces[i].count - 1].y);
+    }
+
+    // PAN the view by +100 px between two samples at the SAME animation time: the head and trail move with the map.
     g_pan_x = 100;
-    CHECK_EQ(e.sample(1275, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
-    CHECK_EQ(f[0].dot.x, 150);   // 50 on the route + 100 pan
+    CHECK_EQ(e.sample(1200 + 450, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK_EQ(f[0].head.x, 150);   // 50 on the route + 100 pan
+    CHECK_EQ(f[0].pieces[9].pts[f[0].pieces[9].count - 1].x, 150);
     g_pan_x = 0;
 
-    // Arrival: the dot is at the end, then the 900 ms fade.
-    CHECK_EQ(e.sample(1550, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
-    CHECK_EQ(f[0].dot.x, 100);
-    CHECK_EQ(f[0].dotAlpha, 255);
-    CHECK_EQ(e.sample(1550 + 450, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
-    CHECK(f[0].dotAlpha < 255 && f[0].dotAlpha > 0);
-    CHECK(f[0].tailAlpha < 255 && f[0].tailAlpha > 0);
-    CHECK_EQ(f[0].tail[0].x, 0);   // the faded trail is the WHOLE route, from its start
-    // 900 ms after arrival the route is retired and costs nothing.
-    CHECK_EQ(e.sample(1550 + 900, projectLatLon, f, om::ui::kTraceInFlightMax), 0);
+    // Arrival at lead + 900 ms: the head is at the target, still full-strength; the trail covers the whole path.
+    CHECK_EQ(e.sample(2100, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK_EQ(f[0].head.x, 100);
+    CHECK_EQ(f[0].coreAlpha, 255);
+    CHECK_EQ(f[0].glowAlpha, om::ui::kTraceGlowAlpha);
+    CHECK(!f[0].arrived);
+    CHECK_EQ(f[0].burnOutMs, 0);
+    CHECK_EQ(f[0].pieceCount, om::ui::kTraceTrailPieces);
+    CHECK_EQ(f[0].pieces[0].pts[0].x, 0);
+    CHECK_EQ(f[0].pieces[9].pts[f[0].pieces[9].count - 1].x, 100);
+
+    // Burn-out, 800 ms in: the head stays AT the target and every layer fades (1600 ms total); the trail's
+    // back end slides toward the target at the flight's pace (800/900 of the path on a trailFrac=1 route).
+    CHECK_EQ(e.sample(2100 + 800, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK(f[0].arrived);
+    CHECK_EQ(f[0].burnOutMs, 800);
+    CHECK_EQ(f[0].head.x, 100);
+    CHECK_EQ(f[0].coreAlpha, 128);
+    CHECK_EQ(f[0].glowAlpha, 45);
+    CHECK_EQ(f[0].guideAlpha, 90);
+    CHECK_EQ(f[0].pieceCount, om::ui::kTraceTrailPieces);
+    CHECK_EQ(f[0].pieces[0].pts[0].x, 89);   // lround(0.8889 * 100)
+    CHECK_EQ(f[0].pieces[9].pts[f[0].pieces[9].count - 1].x, 100);
+    CHECK(f[0].pieces[9].alpha < 242);
+
+    // 1600 ms after arrival the route is retired and costs nothing.
+    CHECK_EQ(e.sample(2100 + 1600, projectLatLon, f, om::ui::kTraceInFlightMax), 0);
     CHECK(!e.busy());
 
-    // A projection that fails draws nothing but does not lose the route (it runs out and retires).
+    // A projection that fails draws nothing but does not lose the route (it runs out and retires): fallback
+    // duration = one 550 ms hop, plus the 200 ms lead and the 1600 ms burn-out.
     om::ui::TraceEngine e2;
     CHECK(e2.push(r));
     CHECK_EQ(e2.sample(1000, projectFail, f, om::ui::kTraceInFlightMax), 1);
     CHECK(f[0].live);
     CHECK_EQ(f[0].routeCount, 0);
-    CHECK(!f[0].hasDot);
-    CHECK_EQ(e2.sample(1000 + 550 + 900, projectFail, f, om::ui::kTraceInFlightMax), 0);
+    CHECK(!f[0].hasHead);
+    CHECK_EQ(f[0].durationMs, om::ui::kTraceHopMs);
+    CHECK_EQ(e2.sample(1000 + 200 + 550 + 1600, projectFail, f, om::ui::kTraceInFlightMax), 0);
+}
+
+// S551-E: the falling-star geometry across hops, the 320 px trail cap, and the 10-piece monotone styling.
+void testFallingStarGeometry() {
+    g_pan_x = 0;
+    g_pan_y = 0;
+    // A 3-hop route, axis-aligned so every point can be checked exactly:
+    //   (0,0) -> (100,0) -> (100,200) -> (200,200), total 400 px.
+    om::ui::TraceRoute r;
+    r.count  = 4;
+    r.hops   = 3;
+    r.fp     = 7;
+    r.kind   = (uint8_t)om::mc::RxKind::Msg;
+    r.direct = false;
+    r.pts[0] = {0, 0};
+    r.pts[1] = {0, 100000};
+    r.pts[2] = {200000, 100000};
+    r.pts[3] = {200000, 200000};
+    r.start_ms = 0;
+
+    om::ui::TraceEngine e;
+    CHECK(e.push(r));
+    om::ui::TraceAnimFrame f[om::ui::kTraceInFlightMax];
+
+    // 400 px at 180 px/s = 2222 ms (rounded); the trail cap is 320/400 = 0.8 of the route.
+    CHECK_EQ(e.sample(0, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK_EQ(f[0].durationMs, 2222);
+    CHECK_EQ(f[0].routeCount, 4);
+    CHECK_EQ(f[0].guideAlpha, om::ui::kTraceGuideAlpha);
+    CHECK_EQ(f[0].pieceCount, 0);
+
+    // Halfway (1111 ms of flight): head at 200 px along the path = halfway up the long vertical leg (100,100).
+    CHECK_EQ(e.sample(200 + 1111, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK_EQ(f[0].head.x, 100);
+    CHECK_EQ(f[0].head.y, 100);
+    CHECK_EQ(f[0].pieceCount, om::ui::kTraceTrailPieces);
+    CHECK_EQ(f[0].pieces[0].pts[0].x, 0);   // trailFrac 0.8 covers the 200 travelled px from the sender
+    CHECK_EQ(f[0].pieces[0].pts[0].y, 0);
+    {
+        const om::ui::TracePt last = f[0].pieces[9].pts[f[0].pieces[9].count - 1];
+        CHECK_EQ(last.x, f[0].head.x);
+        CHECK_EQ(last.y, f[0].head.y);
+    }
+    // Every piece stays on the polyline (axis-aligned legs) and the pieces join end to end.
+    for (int i = 0; i < f[0].pieceCount; ++i) {
+        const om::ui::TraceTrailPiece& p = f[0].pieces[i];
+        CHECK(p.count >= 2);
+        if (i > 0) {
+            const om::ui::TraceTrailPiece& q = f[0].pieces[i - 1];
+            CHECK_EQ(p.pts[0].x, q.pts[q.count - 1].x);
+            CHECK_EQ(p.pts[0].y, q.pts[q.count - 1].y);
+        }
+        for (int k = 0; k < (int)p.count; ++k) {
+            const bool on = (p.pts[k].y == 0 && p.pts[k].x >= 0 && p.pts[k].x <= 100) ||
+                            (p.pts[k].x == 100 && p.pts[k].y >= 0 && p.pts[k].y <= 200) ||
+                            (p.pts[k].y == 200 && p.pts[k].x >= 100 && p.pts[k].x <= 200);
+            CHECK(on);
+            if (k > 0) CHECK(p.pts[k].x == p.pts[k - 1].x || p.pts[k].y == p.pts[k - 1].y);
+        }
+    }
+
+    // Arrival (lead 200 + 2222): the 320 px cap leaves the tail starting 80 px along the first leg (x = 80).
+    CHECK_EQ(e.sample(200 + 2222, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK_EQ(f[0].head.x, 200);
+    CHECK_EQ(f[0].head.y, 200);
+    CHECK_EQ(f[0].pieces[0].pts[0].x, 80);
+    CHECK_EQ(f[0].pieces[0].pts[0].y, 0);
+    CHECK(!f[0].arrived);
+
+    // Both intermediate hop vertices are INSIDE the trail and must appear in the pieces (slice keeps vertices).
+    bool sawHop1 = false, sawHop2 = false;
+    for (int i = 0; i < f[0].pieceCount; ++i) {
+        for (int k = 0; k < (int)f[0].pieces[i].count; ++k) {
+            if (f[0].pieces[i].pts[k].x == 100 && f[0].pieces[i].pts[k].y == 0) sawHop1 = true;
+            if (f[0].pieces[i].pts[k].x == 100 && f[0].pieces[i].pts[k].y == 200) sawHop2 = true;
+        }
+    }
+    CHECK(sawHop1);
+    CHECK(sawHop2);
+    // Piece styling is monotone tail -> head (alpha strictly, width nondecreasing) and spans OM's range.
+    CHECK_EQ(f[0].pieces[0].width, 1);
+    CHECK_EQ(f[0].pieces[9].width, 5);
+    CHECK_EQ(f[0].pieces[0].alpha, 13);    // 0.05 * 255
+    CHECK_EQ(f[0].pieces[9].alpha, 242);   // 0.95 * 255
+    for (int i = 0; i + 1 < f[0].pieceCount; ++i) {
+        CHECK(f[0].pieces[i].alpha < f[0].pieces[i + 1].alpha);
+        CHECK(f[0].pieces[i].width <= f[0].pieces[i + 1].width);
+    }
+
+    // Burn-out ends AT the target: sample just before the 1600 ms burn-out finishes, then it retires.
+    CHECK_EQ(e.sample(200 + 2222 + 1599, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+    CHECK(f[0].arrived);
+    CHECK_EQ(f[0].burnOutMs, 1599);
+    CHECK_EQ(f[0].head.x, 200);
+    CHECK_EQ(f[0].head.y, 200);
+    CHECK_EQ(e.sample(200 + 2222 + 1600, projectLatLon, f, om::ui::kTraceInFlightMax), 0);
+    CHECK(!e.busy());
+}
+
+// S551-E: the 320 px cap is a cap (not the whole path) on a long route, and the shortest route collapses its
+// trail into the target during the burn-out while the head/glow keep fading to 1600 ms.
+void testTrailCapAndBurnOut() {
+    g_pan_x = 0;
+    g_pan_y = 0;
+    // Long straight route: 1000 px. Duration 5556 ms; at halfway the head is x 500 and the trail's tail x 180.
+    {
+        om::ui::TraceRoute r;
+        r.count  = 2;
+        r.hops   = 1;
+        r.fp     = 21;
+        r.direct = false;
+        r.pts[0] = {0, 0};
+        r.pts[1] = {0, 1000000};   // x = 1000
+        om::ui::TraceEngine e;
+        CHECK(e.push(r));
+        om::ui::TraceAnimFrame f[om::ui::kTraceInFlightMax];
+        CHECK_EQ(e.sample(0, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+        CHECK_EQ(f[0].durationMs, 5556);
+        // Early: head at 10 % (x 100); the trail cannot be 320 yet, so it reaches back to the sender.
+        CHECK_EQ(e.sample(200 + 556, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+        CHECK_EQ(f[0].head.x, 100);
+        CHECK_EQ(f[0].pieces[0].pts[0].x, 0);
+        // Halfway: head 500, tail exactly 320 px behind it (180).
+        CHECK_EQ(e.sample(200 + 2778, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+        CHECK_EQ(f[0].head.x, 500);
+        CHECK_EQ(f[0].pieces[0].pts[0].x, 500 - om::ui::kTraceTrailPx);
+        // Arrival: cap still 320 px.
+        CHECK_EQ(e.sample(200 + 5556, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+        CHECK_EQ(f[0].head.x, 1000);
+        CHECK_EQ(f[0].pieces[0].pts[0].x, 1000 - om::ui::kTraceTrailPx);
+    }
+    // Very long route: 4000 px would be 22222 ms, clamped to kTraceMaxMs.
+    {
+        om::ui::TraceRoute r;
+        r.count  = 2;
+        r.hops   = 1;
+        r.fp     = 22;
+        r.direct = false;
+        r.pts[0] = {0, 0};
+        r.pts[1] = {0, 4000000};
+        om::ui::TraceEngine e;
+        CHECK(e.push(r));
+        om::ui::TraceAnimFrame f[om::ui::kTraceInFlightMax];
+        CHECK_EQ(e.sample(0, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+        CHECK_EQ(f[0].durationMs, om::ui::kTraceMaxMs);
+    }
+    // Short route: 100 px, duration clamped 900 ms, trailFrac 1. 950 ms into the burn-out the trail has slid
+    // all the way into the target (0 pieces) while the head is still fading; at 1600 ms it retires.
+    {
+        om::ui::TraceRoute r;
+        r.count  = 2;
+        r.hops   = 1;
+        r.fp     = 23;
+        r.direct = false;
+        r.pts[0] = {0, 0};
+        r.pts[1] = {0, 100000};
+        om::ui::TraceEngine e;
+        CHECK(e.push(r));
+        om::ui::TraceAnimFrame f[om::ui::kTraceInFlightMax];
+        CHECK_EQ(e.sample(200 + 900 + 950, projectLatLon, f, om::ui::kTraceInFlightMax), 1);
+        CHECK(f[0].arrived);
+        CHECK_EQ(f[0].burnOutMs, 950);
+        CHECK_EQ(f[0].head.x, 100);
+        CHECK_EQ(f[0].pieceCount, 0);   // trail collapsed into the target
+        CHECK(f[0].coreAlpha > 0 && f[0].coreAlpha < 255);
+        CHECK(f[0].glowAlpha > 0 && f[0].glowAlpha < om::ui::kTraceGlowAlpha);
+        CHECK_EQ(e.sample(200 + 900 + 1600, projectLatLon, f, om::ui::kTraceInFlightMax), 0);
+        CHECK(!e.busy());
+    }
 }
 
 void testDirectRing() {
@@ -438,6 +657,14 @@ void testBoldOffset() {
     CHECK(!om::ui::traceDashLit(3));
     CHECK(!om::ui::traceDashLit(5));
     CHECK(om::ui::traceDashLit(6));
+    // S551-E: the live trace's guide is OM's 3-on / 6-off dash (period 9), separate from the pinned path's 3/3.
+    CHECK(om::ui::traceGuideDashLit(0));
+    CHECK(om::ui::traceGuideDashLit(2));
+    CHECK(!om::ui::traceGuideDashLit(3));
+    CHECK(!om::ui::traceGuideDashLit(8));
+    CHECK(om::ui::traceGuideDashLit(9));
+    CHECK(om::ui::traceGuideDashLit(-9));    // -9 % 9 == 0 -> lit (phase is always non-negative in the caller)
+    CHECK(!om::ui::traceGuideDashLit(-6));   // -6 -> 3 -> off
     CHECK_EQ(om::ui::traceDashSteps(0, 0, 100, 0), 100);
     CHECK_EQ(om::ui::traceDashSteps(0, 0, 0, 100), 100);
     CHECK_EQ(om::ui::traceDashSteps(10, 10, 13, 14), 4);
@@ -673,6 +900,8 @@ int main() {
     testSavedView();
     testRouteOrderAndSkip();
     testAnimation();
+    testFallingStarGeometry();
+    testTrailCapAndBurnOut();
     testDirectRing();
     testConcurrencyCap();
     testRouteEndsAtMe();

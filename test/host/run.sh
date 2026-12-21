@@ -762,7 +762,8 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
 # equals its hop dot's centre; v90's raw view-local y was 0 where this wants 26), the panel re-anchor (+100 open,
 # -100 close, at the real widths), the saved view's width (an old 800 record unchanged; a 600 wide record restored
 # at 800 keeps the CENTRE: got 1100 before, want 1000), the sender -> hop order with an unpositioned hop SKIPPED,
-# the 420/35 %/900 timings, the direct 3 -> 26 px ring over 1400 ms, re-projection after a pan, and the 8-route cap.
+# S551-E's falling-star timings (180 px/s clamped 900..16000 ms, 320 px trail cap, 10 pieces, 200 ms lead, 1600 ms
+# burn-out), the direct 3 -> 26 px ring over 1400 ms, re-projection after a pan, and the 8-route cap.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
     test_trace_anim.cpp \
     ../../core/trace_anim.cpp ../../core/rx_path.cpp ../../core/chat_meta.cpp \
