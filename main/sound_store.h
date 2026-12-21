@@ -27,6 +27,9 @@ bool setVolume(uint8_t volume);
 // S528 rD: "Even out volumes". Stored in the v2 blob (a v1 save decodes with it ON); Off means the
 // rendered samples go to I2S exactly as renderSound() produced them.
 bool setEvenOut(bool on);
+// S551-G: "Welcome sound". Stored in the v3 blob (v1/v2 saves decode with it ON); Off silences the
+// Tanmatsu-only "Space Dawn" welcome at the end of the boot splash.
+bool setWelcome(bool on);
 bool setChoice(tm::soundcfg::Event ev, uint8_t id);
 
 // S516/EST-478: the volume keys change the LIVE value on every press but write NVS at most once, after

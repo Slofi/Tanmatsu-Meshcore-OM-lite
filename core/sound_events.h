@@ -120,12 +120,13 @@ inline const char* choiceName(uint8_t id) {
 }
 
 // --------------------------------------------------------------------------------------------- settings
-// What the device stores: a master switch, a volume 0..100, the "Even out volumes" switch, and one
-// library id per event.
+// What the device stores: a master switch, a volume 0..100, the "Even out volumes" switch, the
+// "Welcome sound" switch (S551-G), and one library id per event.
 struct SoundSettings {
   bool    master = true;            // the ticket's default: Sound On
   uint8_t volume = kDefaultVolume;  // the L2's 60
   bool    even_out = true;          // S528 rD: lift quiet sounds toward -11 dBFS, default On
+  bool    welcome = true;           // S551-G: "Welcome sound", default On (the L2's `welc`)
   uint8_t ids[kEventCount] = {0};
 };
 
@@ -136,10 +137,17 @@ constexpr uint8_t kSettingsVersionV1 = 1;
 constexpr int     kEventCountV1      = 6;
 constexpr size_t  kSettingsBytesV1   = 3 + (size_t)kEventCountV1;   // 9
 
-// v2: [version=2][master][volume][even_out][ids ...] = 4 + 7 = 11 bytes.
-constexpr uint8_t kSettingsVersion = 2;
-constexpr size_t  kSettingsBytes   = 4 + (size_t)kEventCount;
-static_assert(kSettingsBytes == 11, "v2 is 11 bytes: version, master, volume, even_out, seven ids");
+// v2 (S528 rD): [version=2][master][volume][even_out][ids ...] = 4 + 7 = 11 bytes. Kept READ-ONLY for
+// migration: a v2 save decodes with welcome = On (the v3 default).
+constexpr uint8_t kSettingsVersionV2 = 2;
+constexpr size_t  kSettingsBytesV2   = 4 + (size_t)kEventCount;
+static_assert(kSettingsBytesV2 == 11, "v2 is 11 bytes: version, master, volume, even_out, seven ids");
+
+// v3 (S551-G) appends the Welcome sound switch: [version=3][master][volume][even_out][welcome][ids ...]
+// = 5 + 7 = 12 bytes. Appending keeps v1 and v2 saves readable without resetting anything.
+constexpr uint8_t kSettingsVersion = 3;
+constexpr size_t  kSettingsBytes   = 5 + (size_t)kEventCount;
+static_assert(kSettingsBytes == 12, "v3 is 12 bytes: version, master, volume, even_out, welcome, seven ids");
 // The v1 migration's direct index copy is only correct while Mention stays APPENDED.
 static_assert((int)Event::Mention == kEventCountV1, "Mention must remain the event after the six v1 events");
 
@@ -157,7 +165,7 @@ inline void setChoice(SoundSettings& s, Event ev, uint8_t id) {
   s.ids[i] = resolveStoredSound(ev, id);
 }
 
-// Encode into a caller's buffer. Always v2. Returns the number of bytes, or 0 when the buffer is too small.
+// Encode into a caller's buffer. Always v3. Returns the number of bytes, or 0 when the buffer is too small.
 inline size_t encodeSettings(const SoundSettings& s, uint8_t* out, size_t cap) {
   if (out == nullptr || cap < kSettingsBytes) return 0;
   uint8_t volume = s.volume > 100 ? 100 : s.volume;
@@ -165,15 +173,16 @@ inline size_t encodeSettings(const SoundSettings& s, uint8_t* out, size_t cap) {
   out[1] = s.master ? 1 : 0;
   out[2] = volume;
   out[3] = s.even_out ? 1 : 0;
-  for (int i = 0; i < kEventCount; ++i) out[4 + i] = s.ids[i];
+  out[4] = s.welcome ? 1 : 0;
+  for (int i = 0; i < kEventCount; ++i) out[5 + i] = s.ids[i];
   return kSettingsBytes;
 }
 
-// Decode what the device stored. BOTH versions are accepted: a v1 nine-byte save keeps master, volume and
-// all six old ids, and gets the NEW fields' defaults (Mention = the L2's Chime Bright, even_out = On).
+// Decode what the device stored. v1, v2 and v3 are accepted: an older save keeps every stored value and
+// gets the newer fields' defaults (Mention = the L2's Chime Bright, even_out = On, welcome = On).
 // A wrong length or an unknown version is refused (the caller then keeps the defaults). `out` is only
 // written on success, so a corrupt blob can never half-apply. Nothing is written back here: the next real
-// save re-encodes as v2 (main/sound_store.cpp::begin reads only; every setter writes the whole blob).
+// save re-encodes as v3 (main/sound_store.cpp::begin reads only; every setter writes the whole blob).
 inline bool decodeSettings(const uint8_t* in, size_t len, SoundSettings* out) {
   if (in == nullptr || out == nullptr) return false;
   SoundSettings s = defaultSettings();
@@ -182,8 +191,18 @@ inline bool decodeSettings(const uint8_t* in, size_t len, SoundSettings* out) {
     s.master = in[1] != 0;
     s.volume = in[2] > 100 ? 100 : in[2];
     // The v1 indices are the same six first events; resolveStoredSound keeps every stored value and the
-    // L2's retired-id rule. Mention (index 6) and even_out keep defaultSettings()'s values.
+    // L2's retired-id rule. Mention (index 6), even_out and welcome keep defaultSettings()'s values.
     for (int i = 0; i < kEventCountV1; ++i) s.ids[i] = resolveStoredSound((Event)i, in[3 + i]);
+    *out = s;
+    return true;
+  }
+  if (in[0] == kSettingsVersionV2) {
+    if (len != kSettingsBytesV2) return false;
+    s.master = in[1] != 0;
+    s.volume = in[2] > 100 ? 100 : in[2];
+    s.even_out = in[3] != 0;
+    for (int i = 0; i < kEventCount; ++i) s.ids[i] = resolveStoredSound((Event)i, in[4 + i]);
+    // welcome keeps defaultSettings()'s On.
     *out = s;
     return true;
   }
@@ -192,7 +211,8 @@ inline bool decodeSettings(const uint8_t* in, size_t len, SoundSettings* out) {
   s.master = in[1] != 0;
   s.volume = in[2] > 100 ? 100 : in[2];
   s.even_out = in[3] != 0;
-  for (int i = 0; i < kEventCount; ++i) s.ids[i] = resolveStoredSound((Event)i, in[4 + i]);
+  s.welcome = in[4] != 0;
+  for (int i = 0; i < kEventCount; ++i) s.ids[i] = resolveStoredSound((Event)i, in[5 + i]);
   *out = s;
   return true;
 }
@@ -234,6 +254,16 @@ inline bool shouldPlay(const SoundSettings& s, Event ev, bool own_echo, bool dup
   if (!s.master) return false;
   if (ev == Event::NewNode && !notice_enabled) return false;
   return choiceAudible(s, ev);
+}
+
+// S551-G: the Tanmatsu-only welcome sound ("Space Dawn") follows the same sound settings as every other
+// sound: master On, not Muted (volume 0), the Welcome sound switch On, and it is NOT dnd-exempt — when a
+// Do not disturb mode exists, welcome is silenced like Message/Dm. (This build has no DND state of its
+// own; the parameter pins the rule host-side and gives a future DND flag one place to land.)
+inline bool shouldPlayWelcome(const SoundSettings& s, bool dnd) {
+  if (!s.master || s.volume == 0 || !s.welcome) return false;
+  if (dnd) return false;   // welcome is NOT dnd-exempt
+  return true;
 }
 
 // S528 rD: which sound a chat line asks for. Only an INCOMING line can mention us; our own line returns

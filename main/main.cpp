@@ -570,6 +570,7 @@ enum : uint16_t {
     kSetRowSoundMaster = 10,
     kSetRowSoundVolume,
     kSetRowSoundEvenOut,   // S528 rD: stored in the v2 sound blob, default On
+    kSetRowSoundWelcome,   // S551-G: stored in the v3 sound blob, default On
     kSetRowSoundEventBase = 20,
     // S516/EST-477: the LED section. Power/Radio are switches; the message LED is the system's LED 3, so
     // its row is the COLOUR (the old "Message LED 1-6" picker is gone).
@@ -1132,6 +1133,10 @@ const char* gsetSoundVolume(tm::Core&) {
 const char* gsetSoundEvenOut(tm::Core&) {
     return om::soundstore::settings().even_out ? "On" : "Off";
 }
+// S551-G: "Welcome sound" (the L2's own row wording), stored in the v3 blob, default On.
+const char* gsetSoundWelcome(tm::Core&) {
+    return om::soundstore::settings().welcome ? "On" : "Off";
+}
 const char* gsetSoundChoiceValue(tm::Core&, const tm::SettingRow& row) {
     const int ev = (int)row.id - (int)kSetRowSoundEventBase;
     if (ev < 0 || ev >= tm::soundcfg::kEventCount) return "";
@@ -1149,14 +1154,22 @@ void generalToggleSound(tm::Core&, const tm::SettingRow&) {
         ESP_LOGI(TAG, "settings: sound master -> %s", on ? "on" : "off");
     }
 }
-// S528 rD: flip the flag and save the whole v2 blob. This is also the v1->v2 migration write if the save
-// came from an older build; the next play reads the new value from the live store.
+// S528 rD: flip the flag and save the whole blob (v3 now). This is also an older-blob migration write if
+// the save came from an older build; the next play reads the new value from the live store.
 void generalToggleSoundEvenOut(tm::Core&, const tm::SettingRow&) {
     const bool next = !om::soundstore::settings().even_out;
     if (!om::soundstore::setEvenOut(next))
         om::ui::noticeSet("Sound setting not saved", 3000);
     else
         ESP_LOGI(TAG, "settings: even out volumes -> %s", next ? "on" : "off");
+}
+// S551-G: same immediate-toggle style as the other Sound rows (no confirm sheet on toggles here).
+void generalToggleSoundWelcome(tm::Core&, const tm::SettingRow&) {
+    const bool next = !om::soundstore::settings().welcome;
+    if (!om::soundstore::setWelcome(next))
+        om::ui::noticeSet("Sound setting not saved", 3000);
+    else
+        ESP_LOGI(TAG, "settings: welcome sound -> %s", next ? "on" : "off");
 }
 void generalCycleSoundVolume(tm::Core&, const tm::SettingRow&) {
     const uint8_t next = tm::soundcfg::nextVolume(om::soundstore::settings().volume);
@@ -1294,6 +1307,9 @@ static const tm::SettingRow kGeneralSoundRows[] = {
     // S528 rD: default On. Off is the exact renderSound() bytes, so the device can A/B the new lift.
     {tm::SettingKind::Toggle, kSetRowSoundEvenOut, "Even out volumes", "", gsetSoundEvenOut,
      generalToggleSoundEvenOut},
+    // S551-G: the L2's own "Welcome sound" wording, default On; the Boot event row below stays as it is.
+    {tm::SettingKind::Toggle, kSetRowSoundWelcome, "Welcome sound", "", gsetSoundWelcome,
+     generalToggleSoundWelcome},
     {tm::SettingKind::SubPage, (uint16_t)(kSetRowSoundEventBase + (int)tm::soundcfg::Event::Message),
      "Message", "", tm::RowValueFn(gsetSoundChoiceValue), nullptr},
     {tm::SettingKind::SubPage, (uint16_t)(kSetRowSoundEventBase + (int)tm::soundcfg::Event::Dm),

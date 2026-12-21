@@ -24,6 +24,7 @@ extern "C" {
 }
 
 #include "boot_splash_logic.h"
+#include "audio_out.h"    // S551-G: the Tanmatsu-only welcome, queued when the splash finishes
 #include "chrome.h"
 #include "font.h"
 #include "launcher_page.h"
@@ -276,6 +277,10 @@ void finish() {
              (unsigned long)s_worstUs, (unsigned long)shown);
     s_finished = true;
     s_live = false;
+    // S551-G: the splash is over — the first real page (or the first-start preset picker) is about to be
+    // drawn. Queue the Tanmatsu-only "Space Dawn" welcome here; playWelcome() is queue-only and checks
+    // audioout::ready() itself, so a missing audio path logs one skip line and never delays the page.
+    audioout::playWelcome();
 }
 
 }  // namespace bootsplash

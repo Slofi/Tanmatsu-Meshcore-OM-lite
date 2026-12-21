@@ -59,6 +59,13 @@ bool volumeTick(uint8_t percent);
 // or a full queue): the caller waits exactly that long plus the amp settle and then powers off.
 uint32_t playShutdown();
 
+// S551-G: the Tanmatsu-only "Space Dawn" welcome, pre-rendered once at begin() into its own PSRAM buffer
+// and queued when the boot splash ends (normal start, or the first-start preset picker). Bypasses the
+// 400 ms notification gate (a once-per-boot cue), but follows the Sound master switch, volume 0 and the
+// Welcome sound switch, and is NOT DND-exempt. Returns false and logs one line if audio is not ready
+// (never waits for it), the setting is off, the phrase was not pre-rendered, or the queue is full.
+bool playWelcome();
+
 uint32_t playedCount();
 uint32_t droppedCount();
 

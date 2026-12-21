@@ -28,7 +28,8 @@
 #include "freertos/task.h"
 
 #include "sound_store.h"
-#include "sound_gain.h"   // S528 rD: the Tanmatsu-only "Even out volumes" lift
+#include "sound_gain.h"       // S528 rD: the Tanmatsu-only "Even out volumes" lift
+#include "welcome_sound.h"    // S551-G: the Tanmatsu-only "Space Dawn" welcome renderer
 
 // bsp/audio.h does not declare the initializer (the BSP's own device init declares it in its .c);
 // forward-declaring it is what lets us use it as the one fallback when the BSP's handle is missing.
@@ -72,6 +73,13 @@ constexpr uint8_t kPrerenderedEvent = 0xFF;
 int16_t*          s_shutBuf = nullptr;
 int               s_shutN   = 0;
 int               s_shutPeak = 0;   // S526 rB: the pre-rendered buffer's real peak (the play log used to say 0)
+// S551-G: the Tanmatsu-only welcome, pre-rendered ONCE at begin() into its own PSRAM buffer (s_buf is the
+// audio task's scratch for library sounds and s_shutBuf holds the goodbye). A second request byte plays
+// this ready buffer through the same queue and skips the per-play render, exactly like the shutdown path.
+constexpr uint8_t kWelcomeEvent = 0xFE;
+int16_t*          s_welcomeBuf  = nullptr;
+int               s_welcomeN    = 0;
+int               s_welcomePeak = 0;
 
 uint32_t nowMs() { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -80,8 +88,9 @@ bool enqueue(uint8_t sound, uint8_t event) {
   const PlayRequest req{sound, event};
   if (xQueueSend(s_queue, &req, 0) != pdTRUE) {
     ++s_dropped;
-    ESP_LOGW(TAG, "queue full, dropped %s sound %u (%lu dropped)",
-             tm::soundcfg::eventKey((tm::soundcfg::Event)event), (unsigned)sound,
+    const char* what = (event == kWelcomeEvent) ? "welcome"
+                                                 : tm::soundcfg::eventKey((tm::soundcfg::Event)event);
+    ESP_LOGW(TAG, "queue full, dropped %s sound %u (%lu dropped)", what, (unsigned)sound,
              (unsigned long)s_dropped);
     return false;
   }
@@ -142,7 +151,15 @@ void audioTask(void*) {
   for (;;) {
     if (xQueueReceive(s_queue, &req, portMAX_DELAY) != pdTRUE) continue;
     const uint8_t soundId = req.sound;
-    if (!om::sound::validSound(soundId)) continue;
+    const bool    welcome = (req.event == kWelcomeEvent);
+    if (welcome) {
+      if (s_welcomeBuf == nullptr || s_welcomeN <= 0) {
+        ESP_LOGW(TAG, "welcome sound skipped: not pre-rendered");
+        continue;
+      }
+    } else if (!om::sound::validSound(soundId)) {
+      continue;
+    }
     // S525 r4: the shutdown phrase only. These four lines (dequeued, amp on, first write returned, last write
     // returned) say whether the phrase started before the CH32 cut (~550 ms after the hold). Behaviour is
     // unchanged: logging only.
@@ -154,12 +171,19 @@ void audioTask(void*) {
 
     om::sound::RenderInfo info{};
     const int64_t renderStart = esp_timer_get_time();
-    const bool    pre = (req.event == kPrerenderedEvent && s_shutBuf != nullptr && s_shutN > 0);
-    const int16_t* src = pre ? s_shutBuf : s_buf;
-    const int n = pre ? s_shutN : om::sound::renderSound(soundId, s_buf, s_bufSamples, &info);
-    if (pre) {
+    const bool    preShut = (shutDiag && s_shutBuf != nullptr && s_shutN > 0);
+    const bool    preWelc = (welcome && s_welcomeBuf != nullptr && s_welcomeN > 0);
+    const bool    pre     = preShut || preWelc;
+    const int16_t* src    = preShut ? s_shutBuf : preWelc ? s_welcomeBuf : s_buf;
+    const int n = preShut ? s_shutN
+                          : preWelc ? s_welcomeN
+                                    : om::sound::renderSound(soundId, s_buf, s_bufSamples, &info);
+    if (preShut) {
       info.samples = s_shutN;
       info.peak    = s_shutPeak;   // S526 rB: the real peak of the pre-rendered buffer, not the unused RenderInfo's 0
+    } else if (preWelc) {
+      info.samples = s_welcomeN;
+      info.peak    = s_welcomePeak;
     }
     const int64_t renderUs = esp_timer_get_time() - renderStart;
     if (n <= 0) {
@@ -196,11 +220,14 @@ void audioTask(void*) {
     bsp_audio_set_amplifier(false);
 
     ++s_played;
+    const char* what = preShut ? "shutdown"
+                       : preWelc ? "welcome"
+                                 : tm::soundcfg::eventKey((tm::soundcfg::Event)req.event);
+    const char* name = preWelc ? "Space Dawn"
+                       : (om::sound::soundName(soundId) != nullptr ? om::sound::soundName(soundId) : "?");
     ESP_LOGI(TAG, "play %s sound=%u \"%s\" samples=%d peak=%d even_q15=%lu render_us=%lld stack=%u",
-             pre ? "shutdown" : tm::soundcfg::eventKey((tm::soundcfg::Event)req.event), (unsigned)soundId,
-             om::sound::soundName(soundId) != nullptr ? om::sound::soundName(soundId) : "?",
-             info.samples, info.peak, (unsigned long)evenGainQ, (long long)renderUs,
-             (unsigned)(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t)));
+             what, (unsigned)soundId, name, info.samples, info.peak, (unsigned long)evenGainQ,
+             (long long)renderUs, (unsigned)(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t)));
   }
 }
 
@@ -302,6 +329,30 @@ bool begin() {
     ESP_LOGI(TAG, "shutdown phrase %s (%d samples, peak %d)", s_shutN > 0 ? "pre-rendered" : "NOT pre-rendered",
              s_shutN, s_shutPeak);
   }
+  // S551-G: the Tanmatsu-only welcome "Space Dawn", rendered ONCE here into its own PSRAM buffer. s_buf is
+  // the audio task's scratch for library sounds, so it cannot also hold this; s_shutBuf is the goodbye.
+  // A refused PSRAM allocation is one log line and playWelcome() skips; nothing blocks the first page.
+  {
+    const int cap = om::welcome::kSamples;
+    s_welcomeBuf = (int16_t*)heap_caps_malloc((size_t)cap * sizeof(int16_t),
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_welcomeBuf != nullptr) {
+      s_welcomeN = om::welcome::render(s_welcomeBuf, cap);
+      if (s_welcomeN <= 0) {
+        heap_caps_free(s_welcomeBuf);
+        s_welcomeBuf = nullptr;
+        s_welcomeN   = 0;
+      }
+    }
+    s_welcomePeak = 0;
+    for (int i = 0; i < s_welcomeN; ++i) {
+      const int v = s_welcomeBuf[i] < 0 ? -(int)s_welcomeBuf[i] : (int)s_welcomeBuf[i];
+      if (v > s_welcomePeak) s_welcomePeak = v;
+    }
+    ESP_LOGI(TAG, "welcome phrase %s (%d samples, peak %d, %d ms)",
+             s_welcomeN > 0 ? "pre-rendered" : "NOT pre-rendered", s_welcomeN, s_welcomePeak,
+             om::welcome::kTotalMs);
+  }
   s_lastPlayMs = nowMs() - tm::soundcfg::kSoundMinGapMs;
   s_ready      = true;
   ESP_LOGI(TAG, "audio up: %u Hz, %d samples (%u B) in %s, queue %d, volume %u", (unsigned)om::sound::kRate,
@@ -375,6 +426,34 @@ uint32_t playShutdown() {
   ESP_LOGI(TAG, "shutdown sound queued: sound=%u \"%s\" %lu ms", (unsigned)id,
            om::sound::soundName(id) != nullptr ? om::sound::soundName(id) : "?", (unsigned long)ms);
   return ms;
+}
+
+// S551-G: the Tanmatsu-only welcome, queued when the boot splash ends. No 400 ms notification gate (a
+// once-per-boot cue, not a burst), but the Sound master switch, volume 0 and the Welcome sound switch are
+// all applied through core/sound_events.h::shouldPlayWelcome(). The device has no DND state today, so the
+// DND argument is false here; shouldPlayWelcome() pins that welcome is NOT dnd-exempt when DND lands.
+bool playWelcome() {
+  if (!s_ready) {
+    ESP_LOGW(TAG, "welcome sound skipped: audio not ready");
+    return false;
+  }
+  const tm::soundcfg::SoundSettings& st = om::soundstore::settings();
+  if (!tm::soundcfg::shouldPlayWelcome(st, false)) {
+    const char* why = !st.master      ? "Sound off"
+                      : st.volume == 0 ? "volume 0"
+                      : !st.welcome    ? "Welcome off"
+                                       : "DND";
+    ESP_LOGI(TAG, "welcome sound skipped (%s)", why);
+    return false;
+  }
+  if (s_welcomeBuf == nullptr || s_welcomeN <= 0) {
+    ESP_LOGW(TAG, "welcome sound skipped: not pre-rendered");
+    return false;
+  }
+  if (!enqueue(0, kWelcomeEvent)) return false;
+  ESP_LOGI(TAG, "welcome sound queued: \"Space Dawn\" %d ms (%d samples)", om::welcome::kTotalMs,
+           s_welcomeN);
+  return true;
 }
 
 uint32_t playedCount() { return s_played; }
