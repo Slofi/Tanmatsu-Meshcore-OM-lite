@@ -23,7 +23,7 @@ constexpr int kRptrRowH = 58;
 
 struct RptrView {
     // chrome
-    const char* clock = "--:--";
+    const char* clock = "--:--:--";
     int         battery_pct = -1;
     bool        charging = false;
 

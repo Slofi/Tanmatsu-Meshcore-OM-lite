@@ -34,7 +34,8 @@ constexpr int kSetSubBodyH   = tm::settingsListBodyHeight(kTmH, kTmHintH, kTmSta
 
 struct SettingsView {
   // Chrome (the caller fills these from the app's one sources).
-  char clock[8] = "--:--";
+  // S551-F: "HH:MM:SS" or "--:--:--", 9 bytes incl. NUL; 12 leaves room.
+  char clock[12] = "--:--:--";
   int  battery_pct = -1;
   bool charging = false;
 

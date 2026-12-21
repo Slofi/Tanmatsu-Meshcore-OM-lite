@@ -344,11 +344,12 @@ bool volumePopupTick(uint32_t now_ms) {
 // ---- S516/EST-482: the status bar's two notification icons ------------------------------
 namespace {
 
-// Fixed slots after the clock: the clock starts at kTmPad and the widest one ("23:14") is 32 px on the real
-// hint face, so it ends at 50. The first slot's centre is 66 (9 px of air after the widest clock) and the
-// second is 22 px further right. Neither position depends on what is shown, so an icon appearing or going
-// moves nothing else in the bar.
-constexpr int kStatusIconCx0 = kTmPad + 48;
+// Fixed slots after the clock. S551-F: the status bar clock now shows seconds ("HH:MM:SS"), and on the real
+// hint face (sans_hint11) every digit is 7 px and each colon 4 px, so the widest reading ("23:59:59" / any
+// six digits) is 50 px and ends at 68. The first slot's centre is 84: the chat icon spans cx-7..cx+7, so
+// its left edge is 77, leaving 9 px of air after the widest clock. The second slot is 22 px further right.
+// Neither position depends on what is shown, so an icon appearing or going moves nothing else in the bar.
+constexpr int kStatusIconCx0 = kTmPad + 66;   // 84
 constexpr int kStatusIconPitch = 22;
 
 // A speech bubble: a rounded 15x11 body with a tail at the lower left, and two bar-coloured dots so it reads
@@ -519,16 +520,18 @@ void drawCardPlate(Screen& s, int x, int y, int w, int h, int radius, int thickn
 
 void drawChargeBolt(Screen& s, int x, int y, uint16_t c);   // S526 rE, defined below drawStatusBar
 
-// S535 round V: set once per main-loop pass. Fixed slot 112 px, right of the two notification icons (66, 88):
+// S535 round V: set once per main-loop pass. Fixed slot 130 px, right of the two notification icons (84, 106):
 // one appearing or going never moves the clock, the radio, the battery or the gear. PLAN.md:123 said the cell is
 // not drawn while no module is present; an external GPS on CATT (or USB) IS the module now.
 // S550-C v148: the "<used>/<in view>" number sits 4 px right of the satellite's wing in the bar's Hint face,
 // coloured with the icon (kAcc fresh fix, kDimmer otherwise); empty until any sentence has arrived.
+// S551-F: shifted right by 18 px with the rest of the fixed slots, keeping the same 9 px / 4 px spacing after
+// the wider HH:MM:SS clock.
 bool g_gps_visible = false;
 bool g_gps_lit     = false;
 char g_gps_text[8] = {0};
 
-constexpr int kStatusGpsCx    = 112;
+constexpr int kStatusGpsCx    = 130;
 constexpr int kStatusGpsGap   = 4;
 constexpr int kStatusGpsTextX = kStatusGpsCx + 9 + kStatusGpsGap;   // icon right edge cx+8, then 4 px of air
 

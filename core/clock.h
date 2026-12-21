@@ -49,6 +49,14 @@ struct Start {
 
 bool plausible(uint32_t epoch);
 
+// S551-F: the status-bar clock's text. "HH:MM:SS" (24-hour, zero-padded) when a time is known, or
+// "--:--:--" (the old "--:--" extended by two seconds digits) when it is not. The buffer needs 9 bytes
+// for either form (8 characters + NUL). Out-of-range fields and a short buffer return false and clear
+// `out` when there is room; it never writes past `cap`.
+constexpr size_t kClockTextBytes = 9;
+inline constexpr char kClockNoTime[] = "--:--:--";
+bool formatClockText(char* out, size_t cap, bool have_time, int hour, int minute, int second);
+
 // Which time to believe at boot. Both the RTC and the stored value mean "this was true at some moment in the
 // past", so the true current time is >= both: the LATER one is the better estimate. The RTC wins a tie because
 // it is the clock that kept running.

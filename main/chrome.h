@@ -141,9 +141,9 @@ bool volumePopupTick(uint32_t now_ms);
 // and a node (triangle, the F2 Nodes key shape) icon while a fresh node is still unacked. NO red dots anywhere.
 //
 // The CALLER supplies the data (main.cpp reads the store's own counters), exactly like the notice; drawStatusBar()
-// draws the icons, and every page (including the Launcher) already calls it. The icons use FIXED slots just
-// after the clock (x = 66 and 88, the widest clock ends at 50), so one appearing or going never moves the
-// clock, the radio dot, the battery or the gear.
+// draws the icons, and every page (including the Launcher) already calls it. S551-F: with seconds in the
+// clock the widest "HH:MM:SS" is 50 px ending at 68; the icons use FIXED slots just after it (x = 84 and
+// 106, 9 px of air), so one appearing or going never moves the clock, the radio dot, the battery or the gear.
 constexpr uint8_t kStatusIconChat = 1u << 0;
 constexpr uint8_t kStatusIconNode = 1u << 1;
 

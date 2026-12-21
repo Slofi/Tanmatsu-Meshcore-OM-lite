@@ -59,7 +59,7 @@ struct NodesView {
     const ops::TraceView* trace = nullptr;
 
     // chrome
-    const char* clock = "--:--";
+    const char* clock = "--:--:--";
     int         battery_pct = -1;
     bool        charging = false;
 };
