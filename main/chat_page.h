@@ -163,7 +163,7 @@ struct ChatView {
     char       info_sub[48] = "";
 
     // ---- chrome
-    const char* clock = "--:--";
+    const char* clock = "--:--:--";
     int         battery_pct = -1;
     bool        charging = false;
 };

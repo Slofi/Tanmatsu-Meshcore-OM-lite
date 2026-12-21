@@ -23,7 +23,7 @@ struct MapView {
     int     z2 = 32;   // z16
 
     // Chrome
-    const char* clock = "--:--";
+    const char* clock = "--:--:--";
     int         battery_pct = -1;
     bool        charging = false;
 

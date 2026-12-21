@@ -141,12 +141,13 @@ void localHhmm(char* out, size_t n, uint32_t epoch) {
     snprintf(out, n, "%02d:%02d", tm_local.tm_hour, tm_local.tm_min);
 }
 
-// S524 r8: the HEARD Details sheet's "heard at" line.
+// S524 r8: the HEARD Details sheet's "heard at" line. S551-F: the status bar uses the same
+// "HH:MM:SS" through the pure rule in core/clock.h.
 void localHhmmss(char* out, size_t n, uint32_t epoch) {
     time_t    t = (time_t)epoch;
     struct tm tm_local;
     localtime_r(&t, &tm_local);
-    snprintf(out, n, "%02d:%02d:%02d", tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec);
+    (void)om::clock::formatClockText(out, n, true, tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec);
 }
 
 }  // namespace
@@ -336,14 +337,12 @@ void service() {
     }
 }
 
-const char* hhmm() {
-    static char buf[8] = "--:--";
+// S551-F: the status-bar clock now carries seconds: "HH:MM:SS", or "--:--:--" while unset.
+const char* hhmmss() {
+    static char buf[om::clock::kClockTextBytes] = "--:--:--";
     const uint32_t now = systemNow();
-    if (!om::clock::plausible(now)) {
-        snprintf(buf, sizeof(buf), "--:--");
-        return buf;
-    }
-    localHhmm(buf, sizeof(buf), now);
+    if (!om::clock::plausible(now)) return om::clock::kClockNoTime;
+    localHhmmss(buf, sizeof(buf), now);
     return buf;
 }
 

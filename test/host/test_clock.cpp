@@ -8,6 +8,7 @@
 //
 // Build/run: sh test/host/run.sh (g++ -std=c++17 -Wall -Wextra -Werror).
 #include <stdio.h>
+#include <string.h>
 
 #include "clock.h"
 
@@ -299,6 +300,50 @@ void test_mesh_agreement() {
   CHECK_EQ(clk::projectSample(kNow2026, 0, 0xFFFFFFFFu), 0u);         // would land past 2100: not a time
 }
 
+// S551-F: the status-bar clock text (seconds added). 24-hour, zero-padded, and no-time extended to
+// "--:--:--"; bad fields or a short buffer are refused rather than printed as a bogus time.
+void test_clock_text() {
+  char b[16] = "";
+  CHECK(om::clock::formatClockText(b, sizeof(b), true, 0, 0, 0));
+  CHECK(strcmp(b, "00:00:00") == 0);
+  CHECK(om::clock::formatClockText(b, sizeof(b), true, 1, 2, 3));
+  CHECK(strcmp(b, "01:02:03") == 0);
+  CHECK(om::clock::formatClockText(b, sizeof(b), true, 9, 5, 7));
+  CHECK(strcmp(b, "09:05:07") == 0);
+  CHECK(om::clock::formatClockText(b, sizeof(b), true, 23, 59, 59));
+  CHECK(strcmp(b, "23:59:59") == 0);
+  CHECK(om::clock::formatClockText(b, sizeof(b), false, 23, 59, 59));
+  CHECK(strcmp(b, om::clock::kClockNoTime) == 0);
+  CHECK(strcmp(b, "--:--:--") == 0);
+
+  // 24 h bounds: 24:00:00 is not a clock reading.
+  CHECK(!om::clock::formatClockText(b, sizeof(b), true, 24, 0, 0));
+  CHECK(b[0] == '\0');
+  CHECK(!om::clock::formatClockText(b, sizeof(b), true, 23, 60, 0));
+  CHECK(b[0] == '\0');
+  CHECK(!om::clock::formatClockText(b, sizeof(b), true, 23, 59, 60));
+  CHECK(b[0] == '\0');
+  CHECK(!om::clock::formatClockText(b, sizeof(b), true, -1, 0, 0));
+  CHECK(b[0] == '\0');
+
+  // A buffer shorter than 9 bytes is refused without scribbling past its end.
+  char tiny[8];
+  memset(tiny, 'x', sizeof(tiny));
+  CHECK(!om::clock::formatClockText(tiny, sizeof(tiny), true, 12, 34, 56));
+  CHECK(tiny[0] == '\0');
+  CHECK(tiny[1] == 'x');
+  memset(tiny, 'x', sizeof(tiny));
+  CHECK(!om::clock::formatClockText(tiny, sizeof(tiny), false, 0, 0, 0));
+  CHECK(tiny[0] == '\0');
+  CHECK(tiny[1] == 'x');
+  CHECK(!om::clock::formatClockText(nullptr, 0, true, 0, 0, 0));
+  CHECK(!om::clock::formatClockText(b, 0, true, 0, 0, 0));
+  // Exactly 9 bytes is enough (8 characters + NUL).
+  char exact[om::clock::kClockTextBytes];
+  CHECK(om::clock::formatClockText(exact, sizeof(exact), true, 23, 59, 59));
+  CHECK(strcmp(exact, "23:59:59") == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -309,6 +354,7 @@ int main() {
   test_persist_boundaries();
   test_advert_floor();
   test_mesh_agreement();
+  test_clock_text();
 
   printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

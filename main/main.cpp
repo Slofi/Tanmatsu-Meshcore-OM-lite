@@ -699,7 +699,8 @@ const char* gsetTimeZoneValue(tm::Core&) {
     return tm::kTimeZones[om::radiosettings::timeZoneIndex()].name;
 }
 const char* gsetTime(tm::Core&) {
-    snprintf(gset_time, sizeof(gset_time), "%s · %s", om::time_source::hhmm(), om::time_source::bootSource());
+    snprintf(gset_time, sizeof(gset_time), "%s · %s", om::time_source::hhmmss(),
+             om::time_source::bootSource());
     return gset_time;
 }
 const char* gsetSd(tm::Core&) {
@@ -2377,6 +2378,7 @@ static void meshcoreSelfTest() {
 }
 
 extern "C" void app_main(void) {
+    const int64_t app_boot_us = esp_timer_get_time();   // S551-F: the mem log's "10 s after boot"
     ESP_LOGI(TAG, "OM Lite (Tanmatsu) step-2 shell starting");
     // NVS is needed for the exit path (clearing the launcher's autostart) — init it ourselves: an AppFS
     // app boots fresh and does not inherit the launcher's initialisation.
@@ -2564,10 +2566,12 @@ extern "C" void app_main(void) {
         int  pick_pending = -1;
         bool pick_dirty   = true;
         bool pick_exit_sheet = false;   // F5: the Esc sheet ("Exit to launcher?") is open, not the preset one
+        char pick_clock[12] = "--:--:--";   // S551-F: seconds tick on this status bar too
         for (;;) {
             if (pick_dirty) {
                 om::ui::SettingsView sv;
-                snprintf(sv.clock, sizeof(sv.clock), "%s", om::time_source::hhmm());
+                snprintf(pick_clock, sizeof(pick_clock), "%s", om::time_source::hhmmss());
+                snprintf(sv.clock, sizeof(sv.clock), "%s", pick_clock);
                 sv.battery_pct   = -1;   // the picker needs no battery; the bar draws its clock only
                 sv.full_picker   = true;
                 sv.picker_title  = "Choose your radio preset";
@@ -2598,9 +2602,13 @@ extern "C" void app_main(void) {
             bsp_input_event_t ev = {};
             if (g_input_queue == nullptr) {
                 vTaskDelay(pdMS_TO_TICKS(250));
+                if (strcmp(pick_clock, om::time_source::hhmmss()) != 0) pick_dirty = true;
                 continue;
             }
-            if (xQueueReceive(g_input_queue, &ev, pdMS_TO_TICKS(250)) != pdTRUE) continue;
+            if (xQueueReceive(g_input_queue, &ev, pdMS_TO_TICKS(250)) != pdTRUE) {
+                if (strcmp(pick_clock, om::time_source::hhmmss()) != 0) pick_dirty = true;
+                continue;
+            }
             const tm::Key k = mapKey(ev);
             if (pick_frame.confirmOpen()) {
                 const tm::SetKey sk = (k == tm::Key::Enter) ? tm::SetKey::Enter
@@ -2724,7 +2732,7 @@ extern "C" void app_main(void) {
     view.card_count = 3;
     view.focused    = menu_focus;
     view.right_head = om::radio::statusText();   // step 3a: live, rebuilt every 2 s in the loop
-    snprintf(view.clock, sizeof(view.clock), "%s", om::time_source::hhmm());   // S502: real time or "--:--"
+    snprintf(view.clock, sizeof(view.clock), "%s", om::time_source::hhmmss());   // S502/S551-F: HH:MM:SS or "--:--:--"
     view.battery_pct = g_batt.battery_available ? (int)(g_batt.remaining_percentage + 0.5f) : -1;
     view.charging    = charging;
     snprintf(view.battery, sizeof(view.battery), "%s", battery);
@@ -2901,7 +2909,7 @@ extern "C" void app_main(void) {
     int64_t     chat_notice_until_us = 0;
     char        chat_notice_buf[80]  = {0};
 
-    auto clockText = []() { return om::time_source::hhmm(); };
+    auto clockText = []() { return om::time_source::hhmmss(); };
 
     // The measure the wrap needs (S503): the real body font, over a byte range rather than a C string. A null
     // font measures 0, so every character would "fit" — the screen then clips the line, which is the old
@@ -2918,7 +2926,7 @@ extern "C" void app_main(void) {
     //   ADVERT .. mcid/advint (om::mc::advertIntervalSeconds) mapped by core/settings.h
     //   RADIO ... om::radiosettings::plan/txPower/pathHash, the exact values radio_link.cpp pushes and the
     //             advert/channel frames are built with (NVS mcrad; migrated to kSloPlan / 2 B on an old install)
-    //   DEVICE .. time_source::hhmm/bootSource, g_sd_mounted + sdhistory::ready, mc_store's contact count,
+    //   DEVICE .. time_source::hhmmss/bootSource, g_sd_mounted + sdhistory::ready, mc_store's contact count,
     //             tm::kAppVersion, om::radiosettings::timeZoneIndex, heap_caps_get_free_size (internal / PSRAM)
     tm::SettingsFrame settings_frame;
     g_settings_frame = &settings_frame;   // S516/EST-478: the own-key hook's handle (see its comment)
@@ -4791,6 +4799,7 @@ extern "C" void app_main(void) {
     // keyboard event). It was actively harmful after that — it ended the app after 90 quiet seconds, which
     // is exactly what a radio test or an unattended listen looks like. Leave by Esc, which works.
     bool dirty = true;
+    uint32_t next_mem_log_s = 10u;   // S551-F: first mem line 10 s after boot, then every 60 s
 
     // S526 rB: the TWO DOORS into PICK MODE. (a) Settings > MAP > My position -> here with
     // `from_settings=true`: the view starts at My position when one is set, else at the Map's normal start
@@ -8992,10 +9001,9 @@ extern "C" void app_main(void) {
         if (xTaskGetTickCount() - lastPoll > pdMS_TO_TICKS(2000)) {
             lastPoll = xTaskGetTickCount();
             // S530 P10: remember what the bar SHOWS before the poll, so a static page is not repainted
-            // every 2 s. The icons have their own statusIconsNeedsRepaint() below.
-            char    old_clock[sizeof(view.clock)];
+            // every 2 s. The icons have their own statusIconsNeedsRepaint() below; S551-F: the clock has
+            // its own 1 Hz check after this poll.
             char    old_right[sizeof(view.right_head)];
-            snprintf(old_clock, sizeof(old_clock), "%s", view.clock);
             snprintf(old_right, sizeof(old_right), "%s", view.right_head);
             const int  old_batt     = view.battery_pct;
             const bool old_charging = view.charging;
@@ -9022,9 +9030,8 @@ extern "C" void app_main(void) {
             if (!powering_off) om::time_source::service();
             // S535 round V: freshness first-fix/fix-lost logs, the minute summary, and the GPS clock rule.
             if (!powering_off && om::gpslink::service()) dirty = true;
-            snprintf(view.clock, sizeof(view.clock), "%s", om::time_source::hhmm());
-            if (strcmp(old_clock, view.clock) != 0 || strcmp(old_right, view.right_head) != 0 ||
-                old_batt != view.battery_pct || old_charging != view.charging)
+            if (strcmp(old_right, view.right_head) != 0 || old_batt != view.battery_pct ||
+                old_charging != view.charging)
                 dirty = true;
             // S530 (Claude's review of P10): the pages with live lists keep the 2 s repaint. Their rows show
             // ages that move with time alone ("45 s", "3 min ago" on Nodes, RPTR, Chat cards, the Map's
@@ -9039,6 +9046,36 @@ extern "C" void app_main(void) {
             core.tick();
             refreshOmNumbers();   // the running card's memory + uptime, refreshed with the rest of the chrome
             if (strcmp(old_uptime, om_uptime) != 0) dirty = true;   // only the Launcher shows it
+            // S551-F: one memory line 10 s after boot, then every 60 s (log only, no screen output,
+            // no allocation, no task -- this is the existing 2 s housekeeping tick).
+            {
+                const uint32_t up_s = (uint32_t)((esp_timer_get_time() - app_boot_us) / 1000000);
+                if (up_s >= next_mem_log_s) {
+                    ESP_LOGI("mem",
+                             "internal free %u KB, largest block %u KB, min ever %u KB; psram free %u KB, "
+                             "largest %u KB; dma-capable free %u KB",
+                             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024u),
+                             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024u),
+                             (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024u),
+                             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024u),
+                             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024u),
+                             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_DMA) / 1024u));
+                    next_mem_log_s = up_s + 60u;
+                }
+            }
+        }
+
+        // ---- S551-F: seconds in the status bar clock. The loop wakes at least every 250 ms, so checking
+        // the text each pass reaches the glass within that delay of the wall-clock second. A repaint is
+        // requested only when the text CHANGED, i.e. once per second. While the screen is off the clock
+        // is not even sampled: no wake, no repaint, no work in power save. The wake path already asks for
+        // one repaint, and this block refreshes view.clock before that frame is composed.
+        if (!g_screen_power.off) {
+            const char* now_clock = clockText();
+            if (strcmp(now_clock, view.clock) != 0) {
+                snprintf(view.clock, sizeof(view.clock), "%s", now_clock);
+                dirty = true;
+            }
         }
 
         // S514/EST-447: while the Map page is on screen, a moved view is written at most once a minute. The

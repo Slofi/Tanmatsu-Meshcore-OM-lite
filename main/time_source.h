@@ -36,8 +36,9 @@ void noteText(uint32_t ts);
 // the stored floor fresh. Never called from the radio task.
 void service();
 
-// "22:31" in local time (central European time), or "--:--" while the clock is not plausible.
-const char* hhmm();
+// S551-F: "HH:MM:SS" in local time (central European time), or "--:--:--" while the clock is not
+// plausible. The status bar's clock string.
+const char* hhmmss();
 
 // The clock for the rest of the shell. These two exist so that a translation unit which deals with PAGES and
 // KEYS never has to include <time.h>: that header defines `struct tm`, and the core namespace is `tm`, so the

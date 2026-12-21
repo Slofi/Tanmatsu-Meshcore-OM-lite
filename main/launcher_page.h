@@ -48,8 +48,9 @@ struct LauncherView {
     // S513/EST-428's transient-line pattern: while this is set it owns the head's right slot (the 3-second
     // "OPS-TOC: coming later" notice). main.cpp only passes it while it is live.
     const char*     notice = nullptr;
-    // Battery / clock for the status bar (empty string = hide).
-    char            clock[8] = "--:--";
+    // Battery / clock for the status bar (empty string = hide). S551-F: "HH:MM:SS" (or "--:--:--"),
+    // 9 bytes incl. NUL; 12 leaves room.
+    char            clock[12] = "--:--:--";
     char            battery[8] = "";
     int             battery_pct = -1;
     bool            charging = false;   // draw the bolt

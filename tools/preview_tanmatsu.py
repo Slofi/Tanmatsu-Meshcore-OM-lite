@@ -424,32 +424,34 @@ def sat_status_icon(d, cx, cy, colour):
     d.line([(cx + 1, cy - 8), (cx + 1, cy - 6)], fill=colour)
 
 
-def status_bar(d, clock='--:--', batt=0.97, gps=False, radio=True, notify=(), gps_text=None, gps_lit=False):
+def status_bar(d, clock='--:--:--', batt=0.97, gps=False, radio=True, notify=(), gps_text=None, gps_lit=False):
     """The L2's top bar, at 800 px: clock left; right: radio, battery, gear.
 
-    S516/EST-482 + S550-C v148: two notification icons in FIXED slots next to the clock (centres 66 and 88), in
-    the accent colour: a chat bubble while a channel/DM is unread, a TRIANGLE (the F2 Nodes key shape, replacing
-    the previous icon) while a fresh node is unacked. The GPS satellite sits in its own fixed slot at x = 112; when
-    `gps_text` is non-empty its "<used>/<in view>" number is drawn 4 px right of it in the same colour (kAcc when
+    S516/EST-482 + S550-C v148 + S551-F: the clock is "HH:MM:SS"; on the real hint face the widest reading is
+    50 px (x = 18..68), so two notification icons sit in FIXED slots just after it (centres 84 and 106, 9 px
+    of air), in the accent colour: a chat bubble while a channel/DM is unread, a TRIANGLE (the F2 Nodes key
+    shape) while a fresh node is unacked. The GPS satellite sits in its own fixed slot at x = 130; when
+    `gps_text` is non-empty its "<used>/<in view>" number is drawn at x = 143 in the same colour (kAcc when
     `gps_lit`, kDimmer otherwise). Nothing else in the bar moves when one appears or goes.
     """
     h = TM['status_h']
     d.rectangle([0, 0, TM['W'], h], fill=P['Bar'])
     hline(d, 0, TM['W'], h - 1, P['Line'])
     fm = font(FONT_MONO, TM['f_status'])
+    fclock = font(FONT_SANS, TM['f_hint'])   # the clock/GPS face is Face::Hint (sans_hint11)
     cy = h // 2
-    text(d, (TM['pad'], cy), clock, fm, P['Dim'], anchor='lm')
+    text(d, (TM['pad'], cy), clock, fclock, P['Dim'], anchor='lm')
 
     if 'chat' in notify:
-        chat_status_icon(d, TM['pad'] + 48, cy, P['Acc'])
+        chat_status_icon(d, TM['pad'] + 66, cy, P['Acc'])
     if 'node' in notify:
-        node_status_icon(d, TM['pad'] + 70, cy, P['Acc'])
+        node_status_icon(d, TM['pad'] + 88, cy, P['Acc'])
 
     if gps:
         gps_ink = P['Acc'] if gps_lit else P['Dimmer']
-        sat_status_icon(d, 112, cy, gps_ink)
+        sat_status_icon(d, 130, cy, gps_ink)
         if gps_text:
-            text(d, (125, cy), gps_text, fm, gps_ink, anchor='lm')
+            text(d, (143, cy), gps_text, fclock, gps_ink, anchor='lm')
 
     x = TM['W'] - TM['pad']
     gear(d, x - 7, cy, 7, P['Dim'])
@@ -1754,7 +1756,7 @@ def settings():
     """
     img, d = new_screen()
     W, H, pad = TM['W'], TM['H'], TM['pad']
-    status_bar(d, clock='22:31')
+    status_bar(d, clock='22:31:05')
 
     y = TM['status_h']
     text(d, (pad, y + TM['head_h'] // 2), 'Settings', font(FONT_SANS, TM['f_title']), P['Ink'],
@@ -1909,7 +1911,7 @@ def settings_general(save_name='2026-11-19-settings-general.png', focus_label='N
     """
     img, d = new_screen()
     W, H, pad = TM['W'], TM['H'], TM['pad']
-    status_bar(d, clock='22:31')
+    status_bar(d, clock='22:31:05')
 
     y = TM['status_h']
     text(d, (pad, y + TM['head_h'] // 2), 'Settings', font(FONT_SANS, TM['f_title']), P['Ink'],
@@ -2014,7 +2016,7 @@ def _settings_owner_frame(tab_index, right_text):
     """The common chrome for an EST-448 owner tab: status bar, page head, the four owner tabs, body box."""
     img, d = new_screen()
     W, H, pad = TM['W'], TM['H'], TM['pad']
-    status_bar(d, clock='22:31')
+    status_bar(d, clock='22:31:05')
 
     y = TM['status_h']
     text(d, (pad, y + TM['head_h'] // 2), 'Settings', font(FONT_SANS, TM['f_title']), P['Ink'],
@@ -2146,7 +2148,7 @@ def settings_sound_picker():
     """
     img, d = new_screen()
     W, H, pad = TM['W'], TM['H'], TM['pad']
-    status_bar(d, clock='22:31')
+    status_bar(d, clock='22:31:05')
 
     y = TM['status_h']
     text(d, (pad, y + TM['head_h'] // 2), 'Settings', font(FONT_SANS, TM['f_title']), P['Ink'],
@@ -2684,7 +2686,7 @@ def _rptr_status_pane(d, W, work_top, focus, scroll, answer='OK', answer_bad=Fal
 def _rptr_status_frame(focus, scroll):
     img, d = new_screen()
     W, pad = TM['W'], TM['pad']
-    status_bar(d, clock='21:34')
+    status_bar(d, clock='21:34:20')
     y = TM['status_h']
     text(d, (pad, y + TM['head_h'] // 2), 'RPTR', font(FONT_SANS, TM['f_title']), P['Ink'], anchor='lm')
     fm = font(FONT_MONO, TM['f_meta'])
@@ -2871,7 +2873,7 @@ def _s550c_bar(name, gps_text, gps_lit):
     """S550-C v148: just the 26 px bar strip (plus 14 px of page below) so the triangle and the GPS number
     are legible at their real 800 px width."""
     img, d = new_screen()
-    status_bar(d, clock='12:34', gps=True, gps_text=gps_text, gps_lit=gps_lit, notify=('node',))
+    status_bar(d, clock='12:34:56', gps=True, gps_text=gps_text, gps_lit=gps_lit, notify=('node',))
     return save(img.crop((0, 0, TM['W'], TM['status_h'] + 14)), name)
 
 
@@ -2883,6 +2885,15 @@ def s550c_gps_fix():
 def s550c_gps_nofix():
     """S550-C v148: node triangle visible and GPS "0/11" dim (no fix)."""
     return _s550c_bar('S550-C-preview-gps-nofix.png', '0/11', False)
+
+
+def s551f_bar():
+    """S551-F: the status bar with seconds (widest "23:59:59"), the chat bubble, the node triangle and the
+    GPS "7/11" number in their shifted fixed slots; just the bar strip (plus 14 px) for legibility."""
+    img, d = new_screen()
+    status_bar(d, clock='23:59:59', gps=True, gps_text='7/11', gps_lit=True,
+               notify=('chat', 'node'))
+    return save(img.crop((0, 0, TM['W'], TM['status_h'] + 14)), 'S551-F-bar.png')
 
 
 def launcher_nosettings(name='2026-11-20-launcher-nosettings.png'):
@@ -4218,7 +4229,8 @@ RENDERERS = dict(chat_select=chat_select, chat_msg_menu=chat_msg_menu, chat_msg_
                  map_nohead=map_nohead, map_trace=map_trace, settings_wifi_hint=settings_wifi_hint,
                  chat_mentions=chat_mentions, mention_picker=mention_picker,
                  splash=splash,
-                 s550c_gps_fix=s550c_gps_fix, s550c_gps_nofix=s550c_gps_nofix)
+                 s550c_gps_fix=s550c_gps_fix, s550c_gps_nofix=s550c_gps_nofix,
+                 s551f_bar=s551f_bar)
 
 
 def main(argv):
