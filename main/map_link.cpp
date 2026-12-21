@@ -18,6 +18,7 @@
 #include "map_pack.h"
 #include "map_packs.h"           // S534 round T: discovery, per-tile pack choice, the OFF list
 #include "map_view.h"
+#include "boot_splash.h"         // S551-D: safe animation ticks between boot-time SD/decoder steps (no-op later)
 #include "nvs.h"   // S514/EST-447: the MAP rows and the last position live in NVS "mcset"
 
 namespace om {
@@ -859,13 +860,18 @@ void probe(double lat, double lon) {
     if (!g_ready || g_lock == nullptr) return;
     g_read_fail_logged = false;   // a boot probe reports its own failure, even if a fill already logged one
     ESP_LOGI(TAG, "probe: %.5f, %.5f (%s decoder)", lat, lon, g_hw ? "hardware" : "software");
-    for (int z = 16; z >= 15; z--) probeOne(z, lat, lon);
+    for (int z = 16; z >= 15; z--) {
+        probeOne(z, lat, lon);
+        // S551-D: between tiles probeOne() has closed/finished its read and decode; no lock is held.
+        om::bootsplash::tick();
+    }
 
     // S513: the SECOND probe point, and the reason it exists — this one is z17 on the far side of the 2 GiB mark of
     // slo17 (offset ~2.49 GB), which the old signed-long fseek() could not read at all. If the boot log shows this
     // line with real pixels, the FatFs path reaches the whole pack; if it does not, the line says so with an offset.
     ESP_LOGI(TAG, "probe: %.5f, %.5f (east, past 2 GiB of slo17)", 46.5547, 15.6459);
     probeOne(17, 46.5547, 15.6459);
+    om::bootsplash::tick();
 }
 
 // Mean per-pixel channel distance between two RGB565 buffers, over a sample. Small (a few LSB) means "the same
@@ -926,6 +932,8 @@ void verifyDecoders(double lat, double lon) {
     const int64_t t1    = esp_timer_get_time();
     const bool    sw_ok = decodeSw(raw, len, sw_px, nullptr, nullptr);
     const long    sw_us = (long)(esp_timer_get_time() - t1);
+    // S551-D: the tile read is done and no lock is held; tick the splash between decoder passes.
+    om::bootsplash::tick();
     if (!sw_ok) {
         ESP_LOGW(TAG, "decoder check: the software decoder failed; hardware left as configured");
         heap_caps_free(hw_px);
@@ -950,6 +958,8 @@ void verifyDecoders(double lat, double lon) {
     int  best_i    = -1;
     long best_us   = 0;
     for (int i = 0; i < 4; i++) {
+        // S551-D: between hardware colour passes; no SD transaction or lock is in progress.
+        om::bootsplash::tick();
         const int64_t t0 = esp_timer_get_time();
         if (!decodeHwWith(raw, len, hw_px, combos[i].order, combos[i].conv, true)) {
             ESP_LOGW(TAG, "decoder check: %s -> decode refused", combos[i].name);
@@ -1370,6 +1380,8 @@ void discoverPacks() {
     int found   = 0;
     int ignored = 0;
     while (f_readdir(&dir, &info) == FR_OK && info.fname[0] != '\0') {
+        // S551-D: between directory entries (no lock held and no FatFs call in progress).
+        om::bootsplash::tick();
         if (!(info.fattrib & AM_DIR)) continue;
         if (strcmp(info.fname, ".") == 0 || strcmp(info.fname, "..") == 0) continue;
         if (strlen(info.fname) >= om::map::kPackNameMax) {

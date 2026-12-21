@@ -14,6 +14,8 @@ idf_component_register(
         # S529 M3: the Super key's picker sheet (state in core/emoji_picker.*, host-tested).
         "emoji_sheet.cpp"
         "screen.cpp"
+        # S551-D: the animated boot splash (deep space mesh, scaled to 800x480; rules in core/boot_splash_logic.*).
+        "boot_splash.cpp"
         "launcher_page.cpp"
         "radio_link.cpp"
         # S534: the live radio plan / TX power / path hash / time zone (NVS mcrad).

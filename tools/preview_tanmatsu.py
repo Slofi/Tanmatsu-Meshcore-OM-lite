@@ -3740,6 +3740,356 @@ def mention_picker():
     return save(img, '2026-11-20-mention-picker.png')
 
 
+# --------------------------------------------------------------------------------- boot splash (S551-D)
+# Mirrors the device's pure rules in core/boot_splash_logic.h (fixed xorshift32 starfield, node table,
+# shooting-star schedule, twinkle sine, rings). The palette is parsed from main/boot_splash.cpp, the node
+# table/constants from the logic header, and the version from core/settings.h, so a change there reaches
+# this preview. The still is mid-animation (t = 1100 ms) with one shooting star and one landing ring; the
+# device boot seed is random, while a preview picks the fixed 0x541B7E11 seed so every render is the same.
+import math
+
+SPLASH_LOGIC = os.path.join(ROOT, 'core', 'boot_splash_logic.h')
+SPLASH_DRAW = os.path.join(ROOT, 'main', 'boot_splash.cpp')
+SPLASH_SETTINGS = os.path.join(ROOT, 'core', 'settings.h')
+SPLASH_SIN64 = [
+    0, 25, 50, 74, 98, 120, 142, 162, 180, 197, 212, 225, 236, 244, 250, 254,
+    255, 254, 250, 244, 236, 225, 212, 197, 180, 162, 142, 120, 98, 74, 50, 25,
+    0, -25, -50, -74, -98, -120, -142, -162, -180, -197, -212, -225, -236, -244, -250, -254,
+    -255, -254, -250, -244, -236, -225, -212, -197, -180, -162, -142, -120, -98, -74, -50, -25,
+]
+SPLASH_TRAIL_ALPHA = [24, 48, 74, 102, 134, 170, 210, 248]
+
+
+def splash_spec():
+    """Constants and the node table from core/boot_splash_logic.h (never retyped)."""
+    src = open(SPLASH_LOGIC, encoding='utf-8').read()
+
+    def gi(name):
+        m = re.search(r'constexpr (?:int16_t|int)\s+%s\s*=\s*(\d+);' % name, src)
+        if not m:
+            raise SystemExit('core/boot_splash_logic.h has no %s' % name)
+        return int(m.group(1))
+
+    def gu(name):
+        m = re.search(r'constexpr uint32_t %s\s*=\s*(0x[0-9A-Fa-f]+|\d+)u?;' % name, src)
+        if not m:
+            raise SystemExit('core/boot_splash_logic.h has no %s' % name)
+        return int(m.group(1), 0)
+
+    nm = re.search(r'kNodes\[\]\s*=\s*\{(.*?)\};', src, re.S)
+    nodes = [(int(a), int(b)) for a, b in re.findall(r'\{\s*(\d+)\s*,\s*(\d+)\s*\}', nm.group(1))]
+    W, H = gi('kScreenW'), gi('kScreenH')
+    plate_w = max(gi('kTitleChars') * gi('kTitleMaxAdvance'),
+                  gi('kSubChars') * gi('kSubMaxAdvance'),
+                  gi('kVersionChars') * gi('kVersionMaxAdvance')) + 2 * gi('kPlatePadX')
+    plate_h = (gi('kTitleLineH') + gi('kTitleGap') + gi('kSubLineH') + gi('kSubGap') +
+               gi('kVersionLineH') + 2 * gi('kPlatePadY'))
+    plate = ((W - plate_w) // 2, gi('kPlateCenterY') - plate_h // 2, plate_w, plate_h)
+    tm = gi('kTrailMargin')
+    guard = (plate[0] - tm, plate[1] - tm, plate[2] + 2 * tm, plate[3] + 2 * tm)
+    title_top = plate[1] + gi('kPlatePadY')
+    sub_top = title_top + gi('kTitleLineH') + gi('kTitleGap')
+    version_top = sub_top + gi('kSubLineH') + gi('kSubGap')
+    return dict(
+        W=W, H=H, nodes=nodes, node_count=len(nodes),
+        small=gi('kSmallStarCount'), bright=gi('kBrightStarCount'),
+        seed=gu('kStarfieldSeed'), fallback=gu('kSkySeedFallback'),
+        bright_min=gi('kBrightMinDist'), small_min=gi('kSmallMinDist'),
+        plate=plate, guard=guard, title_top=title_top, sub_top=sub_top,
+        version_top=version_top, status_base=H - 26,
+        speed=gu('kShotSpeedPxS'), gap_min=gu('kShotGapMinMs'), gap_max=gu('kShotGapMaxMs'),
+        trail_len=gi('kTrailLenPx'), trail_segs=gi('kTrailSegs'),
+        head_core=gi('kHeadCoreR'), head_glow=gi('kHeadGlowR'),
+        max_rings=gi('kMaxRings'), ring_ms=gu('kRingMs'),
+        ring_start=gi('kRingStartR'), ring_end=gi('kRingEndR'),
+    )
+
+
+def splash_palette():
+    """The six splash hex colours parsed from main/boot_splash.cpp (the L2 values)."""
+    src = open(SPLASH_DRAW, encoding='utf-8').read()
+    vals = {n: '#' + h.lower() for n, h in
+            re.findall(r'kSplash(\w+)\s*=\s*rgb565\(0x([0-9a-fA-F]{6})\)', src)}
+    need = ('Sky', 'Plate', 'Star', 'Trail', 'Ring', 'Mint')
+    if any(n not in vals for n in need):
+        raise SystemExit('main/boot_splash.cpp no longer defines kSplash{%s}' % ','.join(need))
+    return vals
+
+
+def splash_rgb(h):
+    h = h.lstrip('#')
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def splash_blend(bg, fg, a):
+    b, f = splash_rgb(bg), splash_rgb(fg)
+    return tuple((b[i] * (255 - a) + f[i] * a + 127) // 255 for i in range(3))
+
+
+def splash_rand(s):
+    s &= 0xFFFFFFFF
+    s ^= (s << 13) & 0xFFFFFFFF
+    s ^= s >> 17
+    s ^= (s << 5) & 0xFFFFFFFF
+    return s & 0xFFFFFFFF
+
+
+def splash_tdiv(n, d):
+    return n // d if n >= 0 else -((-n) // d)
+
+
+def splash_rect_has(x, y, r):
+    return r[0] <= x < r[0] + r[2] and r[1] <= y < r[1] + r[3]
+
+
+def splash_orient(a, b, c):
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def splash_seg_cross(a, b, c, d):
+    d1, d2 = splash_orient(a, b, c), splash_orient(a, b, d)
+    d3, d4 = splash_orient(c, d, a), splash_orient(c, d, b)
+    return ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and \
+           ((d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0))
+
+
+def splash_seg_hits(a, b, r):
+    if splash_rect_has(a[0], a[1], r) or splash_rect_has(b[0], b[1], r):
+        return True
+    x, y, w, h = r
+    tl, tr, bl, br = (x, y), (x + w, y), (x, y + h), (x + w, y + h)
+    return (splash_seg_cross(a, b, tl, tr) or splash_seg_cross(a, b, tr, br) or
+            splash_seg_cross(a, b, br, bl) or splash_seg_cross(a, b, bl, tl))
+
+
+def splash_starfield(sp):
+    """The exact buildStarfield() from core/boot_splash_logic.cpp."""
+    rng = sp['seed'] or sp['fallback']
+    total = sp['node_count'] + sp['bright'] + sp['small']
+    stars = [dict(x=0, y=0, bright=1, node=0xFF, period=1500, phase=0) for _ in range(total)]
+
+    def near(count, x, y, md):
+        for i in range(count):
+            dx = stars[i]['x'] - x
+            dy = stars[i]['y'] - y
+            if dx * dx + dy * dy < md * md:
+                return True
+        return False
+
+    for i, (nx, ny) in enumerate(sp['nodes']):
+        stars[i].update(x=nx, y=ny, bright=2, node=i)
+        rng = splash_rand(rng)
+        stars[i]['period'] = 1500 + rng % 2501
+        rng = splash_rand(rng)
+        stars[i]['phase'] = rng % stars[i]['period']
+    nc = sp['node_count']
+    for i in range(nc, nc + sp['bright']):
+        st = stars[i]
+        for _ in range(8):
+            rng = splash_rand(rng)
+            st['x'] = rng % (sp['W'] - 1)
+            rng = splash_rand(rng)
+            st['y'] = rng % (sp['H'] - 1)
+            if not near(i, st['x'], st['y'], sp['bright_min']):
+                break
+        st.update(bright=2, node=0xFF)
+        rng = splash_rand(rng)
+        st['period'] = 1500 + rng % 2501
+        rng = splash_rand(rng)
+        st['phase'] = rng % st['period']
+    for i in range(nc + sp['bright'], total):
+        st = stars[i]
+        for _ in range(8):
+            rng = splash_rand(rng)
+            st['x'] = rng % sp['W']
+            rng = splash_rand(rng)
+            st['y'] = rng % sp['H']
+            if not near(i, st['x'], st['y'], sp['small_min']):
+                break
+        st.update(bright=1, node=0xFF)
+        rng = splash_rand(rng)
+        st['period'] = 1500 + rng % 2501
+        rng = splash_rand(rng)
+        st['phase'] = rng % st['period']
+    return stars
+
+
+def splash_twinkle(st, now):
+    t = (now + st['phase']) % st['period']
+    idx = (t * 64) // st['period']
+    s = SPLASH_SIN64[idx & 63]
+    return 64 + ((s + 255) * 191) // 510
+
+
+class _SplashSim:
+    """The shooting-star/ring scheduler from core/boot_splash_logic.cpp, driven at 7 ms steps for a still."""
+    def __init__(self, sp, seed, now=0):
+        self.sp = sp
+        self.rng = seed or sp['fallback']
+        self.stars = splash_starfield(sp)
+        self.shots = [dict(active=False, frm=0, to=0, start=0, dur=0) for _ in range(2)]
+        self.rings = [dict(active=False, node=0, start=0) for _ in range(sp['max_rings'])]
+        self.next_spawn = 0
+        self.in_flight = 0
+        self.spawn(now, 0)
+        self.next_spawn = now + self.gap()
+
+    def pair_ok(self, a, b):
+        n = self.sp['node_count']
+        if a < 0 or b < 0 or a >= n or b >= n or a == b:
+            return False
+        return not splash_seg_hits(self.sp['nodes'][a], self.sp['nodes'][b], self.sp['guard'])
+
+    def gap(self):
+        self.rng = splash_rand(self.rng)
+        return self.sp['gap_min'] + self.rng % (self.sp['gap_max'] - self.sp['gap_min'] + 1)
+
+    def spawn(self, now, slot):
+        t = self.shots[slot]
+        t.update(active=False, frm=0, to=0, start=0, dur=0)
+        frm = to = None
+        for _ in range(64):
+            self.rng = splash_rand(self.rng)
+            a = self.rng % self.sp['node_count']
+            self.rng = splash_rand(self.rng)
+            b = self.rng % self.sp['node_count']
+            if self.pair_ok(a, b):
+                frm, to = a, b
+                break
+        if frm is None:
+            for a in range(self.sp['node_count']):
+                for b in range(self.sp['node_count']):
+                    if self.pair_ok(a, b):
+                        frm, to = a, b
+                        break
+                if frm is not None:
+                    break
+        if frm is None:
+            return
+        pa, pb = self.sp['nodes'][frm], self.sp['nodes'][to]
+        dist = math.isqrt((pb[0] - pa[0]) ** 2 + (pb[1] - pa[1]) ** 2)
+        t.update(active=True, frm=frm, to=to, start=now,
+                 dur=max(1, dist * 1000 // self.sp['speed']))
+        self.in_flight += 1
+
+    def start_ring(self, node, at):
+        slot = next((i for i, r in enumerate(self.rings) if not r['active']), None)
+        if slot is None:
+            slot = min(range(len(self.rings)), key=lambda i: self.rings[i]['start'])
+        self.rings[slot] = dict(active=True, node=node, start=at)
+
+    def advance(self, now):
+        for t in self.shots:
+            if not t['active']:
+                continue
+            end = t['start'] + t['dur']
+            if now < end:
+                continue
+            t['active'] = False
+            self.in_flight = max(0, self.in_flight - 1)
+            self.start_ring(t['to'], end)
+            self.next_spawn = end + self.gap()
+        if self.in_flight < 2 and now >= self.next_spawn:
+            slot = next((i for i, t in enumerate(self.shots) if not t['active']), None)
+            if slot is not None:
+                self.spawn(now, slot)
+                self.next_spawn = now + self.gap()
+
+    def shot_point(self, t, at):
+        a, b = self.sp['nodes'][t['frm']], self.sp['nodes'][t['to']]
+        if at < t['start']:
+            return a
+        el = min(at - t['start'], t['dur'])
+        return (a[0] + splash_tdiv((b[0] - a[0]) * el, t['dur']),
+                a[1] + splash_tdiv((b[1] - a[1]) * el, t['dur']))
+
+    def ring_radius(self, r, now):
+        t = max(0, min(now - r['start'], self.sp['ring_ms']))
+        return self.sp['ring_start'] + (self.sp['ring_end'] - self.sp['ring_start']) * t // self.sp['ring_ms']
+
+    def ring_opacity(self, r, now):
+        t = max(0, now - r['start'])
+        if t >= self.sp['ring_ms']:
+            return 0
+        return 255 - 255 * t // self.sp['ring_ms']
+
+
+def splash(now=1100, status='Opening the map...'):
+    """S551-D: the boot splash still (800x480), mid-animation with a shooting star and a landing ring."""
+    sp = splash_spec()
+    col = splash_palette()
+    W, H = sp['W'], sp['H']
+    sky, plate_col, star, trail, ring = col['Sky'], col['Plate'], col['Star'], col['Trail'], col['Ring']
+    img = Image.new('RGB', (W, H), sky)
+    d = ImageDraw.Draw(img)
+
+    # title plate (drawn first; stars under it are dimmed over it, exactly like the device)
+    px, py, pw, ph = sp['plate']
+    edge = splash_blend(plate_col, P['Line'], 160)
+    d.rounded_rectangle([px, py, px + pw - 1, py + ph - 1], radius=18,
+                        fill=plate_col, outline=edge, width=2)
+
+    sim = _SplashSim(sp, sp['seed'], 0)
+    for t in range(0, now + 1, 7):
+        sim.advance(t)
+
+    # node halos first, then the stars
+    for st in sim.stars:
+        if st['node'] < sp['node_count']:
+            d.ellipse([st['x'] - 8, st['y'] - 8, st['x'] + 8, st['y'] + 8],
+                      fill=splash_blend(sky, trail, 18))
+            d.ellipse([st['x'] - 4, st['y'] - 4, st['x'] + 4, st['y'] + 4],
+                      fill=splash_blend(sky, trail, 44))
+    for st in sim.stars:
+        under = splash_rect_has(st['x'], st['y'], sp['plate'])
+        b = splash_twinkle(st, now)
+        a = b * 90 // 255 if under else b
+        ink = splash_blend(plate_col if under else sky, star, a)
+        if st['node'] < sp['node_count']:
+            d.rectangle([st['x'] - 1, st['y'] - 1, st['x'] + 1, st['y'] + 1], fill=ink)
+        elif st['bright'] >= 2:
+            d.rectangle([st['x'] - 1, st['y'] - 1, st['x'], st['y']], fill=ink)
+        else:
+            d.point((st['x'], st['y']), fill=ink)
+
+    # shooting stars: 8 fading, thickening tail segments from the past positions, then glow + core
+    for t in sim.shots:
+        if not t['active'] or now < t['start']:
+            continue
+        pts = []
+        for k in range(sp['trail_segs'] + 1):
+            behind = sp['trail_len'] * (sp['trail_segs'] - k) // sp['trail_segs']
+            pts.append(sim.shot_point(t, now - behind * 1000 // sp['speed']))
+        for s in range(sp['trail_segs']):
+            if pts[s] == pts[s + 1]:
+                continue
+            d.line([pts[s], pts[s + 1]], fill=splash_blend(sky, trail, SPLASH_TRAIL_ALPHA[s]),
+                   width=1 + s // 3)
+        head = sim.shot_point(t, now)
+        r = sp['head_glow']
+        d.ellipse([head[0] - r, head[1] - r, head[0] + r, head[1] + r], fill=trail)
+        r = sp['head_core']
+        d.ellipse([head[0] - r, head[1] - r, head[0] + r, head[1] + r], fill=star)
+
+    # amber landing rings
+    for r in sim.rings:
+        if not r['active'] or now - r['start'] >= sp['ring_ms']:
+            continue
+        rad = sim.ring_radius(r, now)
+        nx, ny = sp['nodes'][r['node']]
+        d.ellipse([nx - rad, ny - rad, nx + rad, ny + rad],
+                  outline=splash_blend(sky, ring, sim.ring_opacity(r, now)), width=2)
+
+    # text: device face sizes, baseline math mirrored (ascent 21 / 13 / 12 / 11)
+    version = re.search(r'kAppVersion\s*=\s*"([^"]+)"',
+                        open(SPLASH_SETTINGS, encoding='utf-8').read()).group(1)
+    d.text((W // 2, sp['title_top'] + 21), 'OM Lite', font=font(FONT_SANS, 22), fill=col['Mint'], anchor='ms')
+    d.text((W // 2, sp['sub_top'] + 13), "DON'T PANIC", font=font(FONT_SANS, 13), fill=P['Acc'], anchor='ms')
+    d.text((W // 2, sp['version_top'] + 12), 'v' + version, font=font(FONT_SANS, 12), fill=P['Dimmer'], anchor='ms')
+    d.text((W // 2, sp['status_base']), status, font=font(FONT_SANS, 11), fill=P['Dim'], anchor='ms')
+    return save(img, '2026-12-21-boot-splash.png')
+
+
 RENDERERS = dict(chat_select=chat_select, chat_msg_menu=chat_msg_menu, chat_msg_info=chat_msg_info, map_nodes_z12=map_nodes_z12, map_nodes_z14=map_nodes_z14, nodes_views=nodes_views, nodes_hints=nodes_hints, nodes_sd_wording=nodes_sd_wording, node_menu_radio=node_menu_radio, launcher=launcher, nodes_fresh=nodes_fresh, hint_dots=hint_dots, menu=menu, nodes=nodes, nodes_search=nodes_search,
                  nodes_favourites=nodes_favourites, node_trace=node_trace, chat=chat, chat2=chat_cards,
                  chat_emoji=chat_emoji,
@@ -3755,6 +4105,7 @@ RENDERERS = dict(chat_select=chat_select, chat_msg_menu=chat_msg_menu, chat_msg_
                  topbar_notify=topbar_notify, launcher_nosettings=launcher_nosettings,
                  map_nohead=map_nohead, settings_wifi_hint=settings_wifi_hint,
                  chat_mentions=chat_mentions, mention_picker=mention_picker,
+                 splash=splash,
                  s550c_gps_fix=s550c_gps_fix, s550c_gps_nofix=s550c_gps_nofix)
 
 

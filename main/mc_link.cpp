@@ -28,6 +28,7 @@
 #include "node_store.h"   // S515/EST-464: /int radio.bin, SD nodes.bin, the boot merge and the migration
 #include "contact_admin.h"  // S514/EST-447: remove/clear a contact, and the new-node notice's default
 #include "chrome.h"        // S513/EST-435/437: the app's one notice slot, safe from any task
+#include "boot_splash.h"   // S551-D: safe animation ticks between boot-time history loads (no-op later)
 #include "mc_channels.h"
 #include "tx_queue.h"   // S513: the send queue's rules, host-tested
 #include "mc_identity.h"
@@ -1582,9 +1583,15 @@ void begin() {
             ring_ids[k] = messagesPush(g_messages, loaded[k]);
         }
         g_next_log_id[i] = max_log_id + 1;   // the first record of a fresh file gets id 1
-        if (n == 0) continue;
+        if (n == 0) {
+            // S551-D: nothing was read; safe to tick between channels (no lock held, last file closed).
+            om::bootsplash::tick();
+            continue;
+        }
 
         const SeenPoint sp = sdhistory::loadSeen((uint8_t)i, g_set.ch[i].hash, g_set.ch[i].name);
+        // S551-D: both history reads are done; tick between channels (no lock held, files closed).
+        om::bootsplash::tick();
         if (sp.found) {
             const int read = historyReadCount(log_ids, (int)n, sp.seen_log_id);
             g_read.seen[i]     = read > 0 ? ring_ids[read - 1] : 0;
@@ -3210,6 +3217,9 @@ void noteChannelRead(uint8_t ch) {
 // Item 4: restore the DM logs from the card. Runs on the main task after sdhistory::begin() and before the radio
 // task exists, so no lock is needed for the store itself; StoreLock is still used because the pages may read.
 size_t restoreDmHistory() {
+    // S551-D: tick BEFORE StoreLock. restoreDmThreads holds the lock while it reads the DM files, so we do
+    // NOT tick inside that loop (the rule is: ticks only with no lock held).
+    om::bootsplash::tick();
     StoreLock l;
     const size_t n = sdhistory::restoreDmThreads(g_dms, g_contacts);
     if (n > 0) ESP_LOGI(TAG, "DM history: %u thread(s) restored from the card", (unsigned)n);

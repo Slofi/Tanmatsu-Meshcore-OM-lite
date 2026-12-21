@@ -85,6 +85,7 @@ extern "C" {
 #include "radio_settings.h"      // S534: the live plan / TX power / path hash / time zone (NVS)
 #include "time_zones.h"          // S534: the POSIX time-zone list (pure)
 #include "screen.h"
+#include "boot_splash.h"     // S551-D: the animated boot splash (rules in core/boot_splash_logic.*)
 #include "settings.h"        // EST-445: the Settings frame + General rules (host-tested)
 #include "settings_page.h"   // EST-445: the Settings drawing
 #include "channel_admin.h"   // S514/EST-446: hashtag/base64 rules + the safe NVS rewrite order
@@ -2471,14 +2472,17 @@ extern "C" void app_main(void) {
     }
 #endif
 
-    // ---- S526 rB: the OM Lite START SCREEN -------------------------------------------------------------
-    // The panel used to show NOTHING of ours until the Launcher's first frame (~7 s). The fonts are loaded
-    // and the frame buffer exists, so draw "DON'T PANIC" (the largest face the app has, Face::Title — no
-    // scaled text), the version, and a status line that follows the REAL start-up steps below. Every update is
-    // one present(). "Mostly Harmless" is deliberately absent (the user said no). The stock launcher is not
-    // touched: this is our own frame after g_screen.begin().
+    // ---- S551-D: the OM Lite BOOT SPLASH (deep space mesh, scaled to 800x480) -----------------------
+    // The first frame is drawn as soon as the framebuffer exists, before any boot step can block. Every
+    // drawStartScreen() call below ticks the animation and updates the boot step text. Once the splash has
+    // ended (the first-start preset picker ends it before the picker), the old plain start screen remains
+    // as the fallback for "Starting the radio..." exactly as before.
     int64_t start_screen_us = 0;
     auto drawStartScreen = [&](const char* status) {
+        if (om::bootsplash::active()) {
+            om::bootsplash::tick(status);
+            return;
+        }
         g_screen.clear((uint16_t)kBg);
         drawTextCentred(g_screen, Face::Title, kTmW / 2, 216, "DON'T PANIC", kAcc);
         char ver[32];
@@ -2488,10 +2492,11 @@ extern "C" void app_main(void) {
             drawTextCentred(g_screen, Face::Hint, kTmW / 2, kTmH - 26, status, kDim);
         g_screen.present();
     };
-    drawStartScreen("Starting...");
+    om::bootsplash::begin(g_screen, g_input_queue, "Starting...");
     start_screen_us = esp_timer_get_time();
-    ESP_LOGI(TAG, "start screen drawn (%lld ms after screen begin)",
+    ESP_LOGI(TAG, "splash first frame drawn (%lld ms after screen begin)",
              (long long)((start_screen_us - screen_begin_us) / 1000));
+    drawStartScreen("Starting...");
 
     drawStartScreen("Mounting the SD card...");
     batteryPoll();
@@ -2546,6 +2551,9 @@ extern "C" void app_main(void) {
     // a user who opened the app by mistake can leave instead of being trapped.
     if (om::radiosettings::firstStartPicker()) {
         drawStartScreen("Choose your radio preset");
+        // S551-D: the splash ends BEFORE the full-screen preset picker, so the picker appears and works
+        // exactly as before (the post-boot hold is not applied on a fresh device).
+        om::bootsplash::finish();
         int psn = 0;
         const tm::SettingsSection* ps = radioPresetSections(&psn);
         tm::SettingsFrame pick_frame;
@@ -2648,6 +2656,16 @@ extern "C" void app_main(void) {
     }
     drawStartScreen("Starting the radio...");
     core.start("om-lite");   // the menu shows it running, like the approved preview
+    // S551-D: boot is done. Hold the splash for its real animation (2000 ms, min 1500, hard cap 2500, in
+    // core/boot_splash_logic.h) unless a key already ended it. Every key pressed during the splash is
+    // swallowed, never sent to the first page.
+    const uint32_t splash_boot_done_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    while (om::bootsplash::active() &&
+           !om::bootsplash::mayEnd((uint32_t)(esp_timer_get_time() / 1000), splash_boot_done_ms)) {
+        om::bootsplash::tick();
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    om::bootsplash::finish();
     int64_t om_started_us = esp_timer_get_time();
 
     // ---- the start menu's three app cards (S513/EST-432), Filip's names and order. `running` is kept in
@@ -2713,8 +2731,8 @@ extern "C" void app_main(void) {
 
     drawLauncher(g_screen, view);
     g_screen.present();
-    // S526 rB: how long the start screen was really on the glass, from its first blit to this one.
-    ESP_LOGI(TAG, "first frame drawn (%dx%d); start screen visible %lld ms", kTmW, kTmH,
+    // S551-D: how long the splash (first blit to the launcher's first frame) was really on the glass.
+    ESP_LOGI(TAG, "first frame drawn (%dx%d); splash visible %lld ms", kTmW, kTmH,
              (long long)((esp_timer_get_time() - start_screen_us) / 1000));
 
     // ---- the pages beyond the Launcher (S502, step 4) -----------------------------------------------
