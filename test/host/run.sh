@@ -91,11 +91,13 @@ GPS="$(mktemp /tmp/tm-gps.XXXXXX)"
 SPLASH="$(mktemp /tmp/tm-boot-splash.XXXXXX)"
 WELCOME="$(mktemp /tmp/tm-welcome.XXXXXX)"
 S552K="$(mktemp /tmp/tm-s552k.XXXXXX)"
+REPAINT="$(mktemp /tmp/tm-repaint.XXXXXX)"
+SCREENIDLE="$(mktemp /tmp/tm-screen-idle.XXXXXX)"
 RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$REGIONS" "$GPS" "$SPLASH" "$WELCOME" "$S552K" "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$REGIONS" "$GPS" "$SPLASH" "$WELCOME" "$S552K" "$REPAINT" "$SCREENIDLE" "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -827,3 +829,23 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
     test_s552k.cpp \
     -o "$S552K"
 "$S552K"
+
+# S552-L (improvement 2): header-only repaint. core/repaint_rule.h decides between the full page path and
+# the 26 px status-bar strip (only after a full present of the SAME page; page change/first frame/missing
+# strip buffer/dark screen fall back), and pins the strip's portrait geometry against the full rotate.
+# ARMED: a status-only change after a full present must be Strip (2), not the old full repaint (1). The test
+# also prints the host-measured pixel/byte work and pack timings (strip vs full frame).
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_repaint.cpp \
+    -o "$REPAINT"
+"$REPAINT"
+
+# S552-L (improvement 7): the screen auto-off timer (core/screen_idle.h, adapted from the L2's EST-405
+# rules). DEFAULT OFF (missing NVS key = Off), six choices Off/30 s/1 min/2 min/5 min/10 min, exact
+# countdown, 32-bit wrap, activity resets, every blocker pauses (full time after it closes), a dark screen
+# is never woken by a message, and the store writes only on a real change. ARMED: default index 0 and a
+# missing key load as Off; break kIdleDefaultIndex and both fail.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_screen_idle.cpp \
+    -o "$SCREENIDLE"
+"$SCREENIDLE"

@@ -64,6 +64,15 @@ class Screen {
     // Rotate into the buffer NOT on the panel, then swap at frame end. Returns false if the BSP refused it.
     bool present();
 
+    // S552-L: redraw JUST the landscape strip [y, y + h) (the 26 px status bar) and push only that strip to
+    // the panel, using the same landscape -> portrait mapping as present(). The BSP/esp_lcd path supports a
+    // sub-rectangle blit into the panel's current video-mode buffer, so this packs the strip into a small
+    // staging buffer and calls bsp_display_blit() on its portrait rect. That writes the buffer the panel is
+    // scanning in place (the same tearing window as any partial video-mode write, one refresh); callers
+    // fall back to the full path when stripsAvailable() is false. Returns false on any refusal.
+    bool presentStrip(int y, int h);
+    bool stripsAvailable() const { return strip_ != nullptr; }
+
     // O3: true when the PPA rotate is the path in use (logged at boot).
     bool hardwareRotate() const { return ppa_ != nullptr; }
 
@@ -74,7 +83,9 @@ class Screen {
         int64_t  rotate_us = 0;
         int64_t  swap_us   = 0;
         int64_t  clear_us  = 0;
-        uint32_t presents  = 0;
+        int64_t  strip_us  = 0;   // S552-L: presentStrip() total (pack + partial blit), counted separately
+        uint32_t presents  = 0;   // full presents only
+        uint32_t strips    = 0;   // presentStrip() calls
         uint32_t clears    = 0;
     };
     const Split& split() const { return split_; }
@@ -92,6 +103,8 @@ class Screen {
     int       cur_  = 0;                       // the buffer the DMA is (or will be) scanning
     int64_t   last_swap_us_[2] = {0, 0};
     uint16_t* band_ = nullptr;                 // single-frame-buffer fallback staging only
+    uint16_t* strip_ = nullptr;                // S552-L: packed portrait strip for presentStrip()
+    int       strip_h_ = 0;                    // how many landscape rows strip_ can hold (kTmStatusH)
     void*     ppa_  = nullptr;                 // ppa_client_handle_t, opaque here
     int       w_    = 0;
     int       h_    = 0;

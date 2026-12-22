@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "tm_theme.h"
+#include "repaint_rule.h"   // S552-L: the strip's panel geometry, shared with the host test
 
 extern "C" {
 #include "bsp/display.h"
@@ -122,6 +123,20 @@ bool Screen::begin() {
     if (fb_n_ == 0) {
         ESP_LOGE(TAG, "the BSP gave no frame buffer");
         return false;
+    }
+    // S552-L: the header-only repaint's staging buffer: one packed portrait strip (26 x 800 RGB565 = 41.6 KB).
+    // PSRAM is preferred so internal RAM is not spent on a copy buffer; a refusal only disables the strip
+    // path (the full present keeps working). Allocation failure is not fatal.
+    if (strip_ == nullptr) {
+        strip_h_ = kTmStatusH;
+        const size_t strip_bytes = (size_t)strip_h_ * kPanelH * sizeof(uint16_t);
+        strip_ = (uint16_t*)heap_caps_malloc(strip_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (strip_ == nullptr)
+            strip_ = (uint16_t*)heap_caps_malloc(strip_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (strip_ == nullptr) {
+            strip_h_ = 0;
+            ESP_LOGW(TAG, "no strip staging buffer: status bar stays on the full present path");
+        }
     }
     if (fb_n_ == 1) {
         // No second buffer: keep the old proven band path as the ONLY fallback. This is the one case the
@@ -538,6 +553,41 @@ bool Screen::presentSingle() {
         if (bsp_display_blit(0, py, kPanelW, py + rows, band_) != ESP_OK) ok = false;
     }
     return ok;
+}
+
+// S552-L: the status-bar-only path. bsp_display_blit(x0, y0, x1, y1, buffer) is a PORTRAIT sub-rectangle
+// blit; esp_lcd_panel_dpi.c's dpi_panel_draw_bitmap_2d() takes the external-buffer path (do_copy = true) and
+// copies the tightly packed rows into the CURRENT frame buffer at (y_start, x_start), then write-backs the
+// cache. That makes a partial update possible, with one caveat the full path does not have: it writes the
+// buffer the panel is scanning in place, so the strip itself can tear for at most one refresh. The rest of
+// the glass is untouched. The landscape -> portrait mapping is the SAME one rotateTiled()/rotatePPA() use,
+// via core/repaint_rule.h's helpers, so the strip cannot land anywhere else.
+bool Screen::presentStrip(int y, int h) {
+    if (fb_ == nullptr || strip_ == nullptr || h <= 0) return false;
+    if (y < 0) {
+        h += y;
+        y = 0;
+    }
+    if (y + h > h_ || h > strip_h_) return false;
+
+    const int64_t t0 = esp_timer_get_time();
+    const int     px0 = stripPanelX0(kPanelW, y, h);   // 454 for the 26 px status bar at y = 0
+    // Pack the strip, row by row of the landscape source: 800 contiguous reads per landscape row and a
+    // strided write of h pixels (26) apart. Only h * 800 pixels are touched, not the whole 800 x 480 frame.
+    for (int ly = y; ly < y + h; ++ly) {
+        const uint16_t* src = fb_ + (size_t)ly * w_;
+        for (int lx = 0; lx < kPanelH; ++lx) {
+            strip_[stripPackedIndex(kPanelW, h, y, lx, ly)] = src[lx];
+        }
+    }
+    const esp_err_t rc = bsp_display_blit((size_t)px0, 0, (size_t)(px0 + h), (size_t)kPanelH, strip_);
+    split_.strip_us += esp_timer_get_time() - t0;
+    ++split_.strips;
+    if (rc != ESP_OK) {
+        ESP_LOGE(TAG, "strip blit refused (rc=%d)", (int)rc);
+        return false;
+    }
+    return true;
 }
 
 bool Screen::present() {
