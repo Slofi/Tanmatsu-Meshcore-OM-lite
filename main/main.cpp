@@ -102,6 +102,8 @@ extern "C" {
 #include "wifi_status.h"        // S526 rC: the REAL Wi-Fi state probe (background task, cached for the bar)
 #include "brightness.h"         // S525 r6: the screen brightness rule (10..100, default 100, coalesced save)
 #include "bright_store.h"       // S525 r6: its one NVS byte (mcset/bright)
+#include "screen_idle.h"        // S552-L: the screen auto-off timer (adapted from the L2's EST-405 rules)
+#include "repaint_rule.h"       // S552-L: header-only repaint decision + strip geometry (host-tested)
 #include "tm_theme.h"
 #include "../../firmware/src/ui/theme.h"   // the L2 palette (kBg/kInk/kDim): one source of truth, never copied
 
@@ -150,10 +152,12 @@ void logFrameSplit() {
         if (n < 0 || (size_t)n >= sizeof(pages) - at) break;   // cut: keep what fitted, never step past the end
         at += (size_t)n;
     }
-    ESP_LOGI(TAG, "frame split: present = wait %s + rotate %s (%s) + swap %s ms over %u; clear %s ms x%u; "
-                  "compose by page: %s",
-             w, r, g_screen.hardwareRotate() ? "PPA" : "CPU", sw, (unsigned)s.presents, cl, (unsigned)s.clears,
-             pages);
+    char st[16];
+    splitTenths(s.strip_us, s.strips, st, sizeof(st));
+    ESP_LOGI(TAG, "frame split: present = wait %s + rotate %s (%s) + swap %s ms over %u full; strips %u (%s ms); "
+                  "clear %s ms x%u; compose by page: %s",
+             w, r, g_screen.hardwareRotate() ? "PPA" : "CPU", sw, (unsigned)s.presents,
+             (unsigned)s.strips, st, cl, (unsigned)s.clears, pages);
     // S531: the Map page's own steps, only in a window that drew the Map.
     const MapSplit& m = mapSplit();
     if (m.frames > 0) {
@@ -274,6 +278,36 @@ bool wifiBootWriteStored(tm::wifiboot::Mode m) {
     return r == ESP_OK;
 }
 
+// ---- S552-L: screen auto-off's one NVS byte (mcset/autooff) ---------------------------------------------
+// The rules (choices, default Off, write only on a real change) are core/screen_idle.h; this is only the
+// NVS plumbing next to the other General device settings. A missing key is Off, so an existing device
+// changes no NVS byte until the user picks a time.
+bool screenIdlePrefRead(void* ctx, const char* key, uint8_t fallback, uint8_t& out) {
+    (void)ctx;
+    nvs_handle_t    h;
+    const esp_err_t o = nvs_open(om::kIdlePrefNamespace, NVS_READONLY, &h);
+    if (o != ESP_OK) {
+        out = fallback;
+        return false;
+    }
+    uint8_t v = fallback;
+    const esp_err_t r = nvs_get_u8(h, key, &v);
+    nvs_close(h);
+    if (r != ESP_OK) return false;
+    out = v;
+    return true;
+}
+
+bool screenIdlePrefWrite(void* ctx, const char* key, uint8_t value) {
+    (void)ctx;
+    nvs_handle_t h;
+    if (nvs_open(om::kIdlePrefNamespace, NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t r = nvs_set_u8(h, key, value);
+    if (r == ESP_OK) r = nvs_commit(h);
+    nvs_close(h);
+    return r == ESP_OK;
+}
+
 // The launcher's key. present=false covers NOT_FOUND: the launcher already reads a missing key as off, so
 // that is a SUCCESSFUL read. A failed OPEN/read is false — "not visible", never silently "off".
 bool launcherNtpRead(bool* present, uint8_t* value) {
@@ -381,6 +415,10 @@ static bool hostedConnectC6() {
 om::ui::ScreenPower g_screen_power;
 uint8_t             g_disp_bright = 100;   // the USER step (10..100); mapped to PWM on every panel call
 uint8_t             g_kbd_bright  = 100;   // …and the keyboard backlight
+// S552-L: the screen auto-off timer and its saved choice (core/screen_idle.h). Default Off; the loop calls
+// step() and routes "sleep now" through the SAME screenLightsOff()/ScreenPower dark state as the power key.
+om::ScreenIdle      g_screen_idle;
+om::ScreenIdlePrefs g_screen_idle_prefs;
 
 // S516/EST-478: the volume keys' ~6/s ceiling. One press is one step; the BSP currently sends one edge per
 // press (its key-repeat thread is commented out), so this only guards a future repeat.
@@ -581,6 +619,8 @@ enum : uint16_t {
     kSetRowWifiBoot = 40,
     // S525 r6: the SCREEN BRIGHTNESS row, directly under Volume (its own id, so no row can be mistaken).
     kSetRowScreenBright = 50,
+    // S552-L: Settings › General › DEVICE › Screen auto-off (Off / 30 s / 1 min / 2 min / 5 min / 10 min).
+    kSetRowScreenAutoOff,
     // S534 round S: General › RADIO and the Time zone row. Their own range, clear of the sound event ids.
     kSetRowRadioPreset = 60,
     kSetRowTxPower,
@@ -1243,6 +1283,23 @@ static bool adjustScreenBright(int delta) {
     return true;
 }
 
+// ---- S552-L: Settings › General › DEVICE › Screen auto-off ----------------------------------------------
+// One Cycle row: Off / 30 s / 1 min / 2 min / 5 min / 10 min, DEFAULT OFF. The value is read from the live
+// prefs copy (never opened from NVS on a redraw); Enter cycles and saves only when the choice really moved.
+const char* gsetScreenAutoOff(tm::Core&) { return g_screen_idle_prefs.choiceLabel(); }
+
+void generalCycleScreenAutoOff(tm::Core&, const tm::SettingRow&) {
+    const int      next   = om::screenIdleCycle(g_screen_idle_prefs.choiceIndex());
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    const bool     saved  = g_screen_idle_prefs.setChoiceIndex(next);
+    g_screen_idle.setChoiceIndex(next, now_ms);
+    if (!saved) {
+        om::ui::noticeSet("Screen auto-off not saved", 3000);
+        return;
+    }
+    ESP_LOGI(TAG, "settings: screen auto-off -> %s", om::kIdleChoices[next].label);
+}
+
 // ---- S516/EST-477: the LED section (General › LED) -------------------------------------------------------
 // Power LED and Radio LED keep the coprocessor's own meanings (LED 1 = power/PMIC, LED 2 = the C6 radio); the
 // switches only say whether OM Lite may turn them dark while it runs. The message LED is the SYSTEM's LED 3,
@@ -1383,6 +1440,9 @@ static const tm::SettingRow kGeneralDeviceRows[] = {
     {tm::SettingKind::Info, 0, "Time", "", gsetTime, nullptr},
     // S534: the POSIX-zone picker; the default is today's CET string.
     {tm::SettingKind::SubPage, kSetRowTimeZone, "Time zone", "", gsetTimeZoneValue, nullptr},
+    // S552-L: DEFAULT Off; the row shows the choice itself (Off / 30 s / 1 min / 2 min / 5 min / 10 min).
+    {tm::SettingKind::Cycle, kSetRowScreenAutoOff, "Screen auto-off", "", gsetScreenAutoOff,
+     generalCycleScreenAutoOff},
     {tm::SettingKind::Info, 0, "SD card", "", gsetSd, nullptr},
     {tm::SettingKind::Info, 0, "Contacts", "", gsetContacts, nullptr},
     {tm::SettingKind::Info, 0, "App version", "", gsetVersion, nullptr},
@@ -2439,6 +2499,12 @@ extern "C" void app_main(void) {
     ESP_LOGI(TAG, "[screen] brightness %u %% (PWM %u %%) at start", (unsigned)g_disp_bright,
              (unsigned)tm::bright::pwmPercent(g_disp_bright));
 
+    // S552-L: the saved screen auto-off choice (mcset/autooff). Absent = Off, so existing devices keep
+    // their NVS untouched; the live timer starts when the loop is about to start, below.
+    g_screen_idle_prefs.begin(screenIdlePrefRead, screenIdlePrefWrite, nullptr);
+    g_screen_idle_prefs.load();
+    ESP_LOGI(TAG, "[idle] screen auto-off %s", g_screen_idle_prefs.choiceLabel());
+
     // S515/EST-468: the LEDs belong to the system in automatic mode; a previous run (or the launcher's own
     // state) must never leave them dark, so automatic mode is re-asserted here and owned only while blinking.
     om::led::begin();
@@ -2753,8 +2819,11 @@ extern "C" void app_main(void) {
     view.charging    = charging;
     snprintf(view.battery, sizeof(view.battery), "%s", battery);
 
+    // S552-L: remember when a full frame of a page really reached the panel. The status-bar-only path is
+    // only allowed after that (the same page); anything else falls back to the full present.
+    om::ui::RepaintTracker repaint;
     drawLauncher(g_screen, view);
-    g_screen.present();
+    if (g_screen.present()) repaint.fullPresented((int)tm::Page::Launcher);
     // S551-D: how long the splash (first blit to the launcher's first frame) was really on the glass.
     ESP_LOGI(TAG, "first frame drawn (%dx%d); splash visible %lld ms", kTmW, kTmH,
              (long long)((esp_timer_get_time() - start_screen_us) / 1000));
@@ -4815,7 +4884,49 @@ extern "C" void app_main(void) {
     // keyboard event). It was actively harmful after that — it ended the app after 90 quiet seconds, which
     // is exactly what a radio test or an unattended listen looks like. Leave by Esc, which works.
     bool dirty = true;
+    // S552-L: a status-bar-only change (the 1 Hz clock, the icons, the GPS cell, the battery/charging). Kept
+    // apart from `dirty` so the loop can redraw just the bar and push the 26 px strip after a full frame.
+    bool status_dirty = false;
     uint32_t next_mem_log_s = 10u;   // S551-F: first mem line 10 s after boot, then every 60 s
+
+    // S552-L: the auto-off timer starts when the loop is about to run, not during the boot work above.
+    g_screen_idle.begin(g_screen_idle_prefs.choiceIndex(), (uint32_t)(esp_timer_get_time() / 1000));
+
+    // S552-L: everything that pauses the auto-off timer: an open composer or text field, a sheet, confirm,
+    // picker or list sub-page, a map pick in progress, and the incoming-message plate. An incoming message
+    // that arrives while the screen is already dark never reaches step() (it takes screenOn = false).
+    auto idleBlockersNow = [&]() {
+        om::IdleBlockers b;
+        const tm::Page pg = core.router().current();
+        b.keyboard = (pg == tm::Page::Chat && chat_open) ||
+                     (pg == tm::Page::Nodes && nodes_bar) ||
+                     (pg == tm::Page::Rptr && g_rptr_mode == 1) ||
+                     g_rptr_set_edit || g_rptr_region_name_edit || g_radio_freq_edit ||
+                     (pg == tm::Page::Settings && settings_frame.subPage() && g_chat_field != ChatField::None);
+        b.popup = settings_frame.confirmOpen() || leave_confirm_open || g_emoji_picker.open ||
+                  g_radio_pick_kind != RadioPickKind::None ||
+                  (pg == tm::Page::Settings && settings_frame.subPage()) ||
+                  (pg == tm::Page::Nodes && (node_menu_open || node_trace_shown)) ||
+                  (pg == tm::Page::Chat && (chat_menu_open || chat_info_open)) ||
+                  (pg == tm::Page::Map && (map_menu_open || map_sheet != 0)) ||
+                  g_rptr_region_pick || g_rptr_region_menu || g_rptr_region_parent_pick;
+        b.mapGesture = (pg == tm::Page::Map && map_pick);
+        om::ui::MsgPopupView pv;
+        b.toast = om::ui::msgPopupView(&pv);
+        return b;
+    };
+
+    // S552-L: ONE dark state for the power button and the auto-off timer. screenLightsOff() zeros BOTH
+    // backlights (the display and the keyboard, remembering g_kbd_bright for the wake restore); the LED task
+    // and any pending message pop-up are told at the edge, exactly as the power-button tap did. The key lock
+    // is g_screen_power.off, so the same power-button wake is the only way back.
+    auto applyScreenSleep = [&](const char* suffix) {
+        screenLightsOff();
+        om::led::setScreenOff(true);
+        (void)om::ui::msgPopupPoll((uint32_t)(esp_timer_get_time() / 1000), true, false,
+                                   om::ui::PopupChat::None, 0, nullptr);
+        ESP_LOGI(TAG, "[screen] off%s", suffix);
+    };
 
     // S526 rB: the TWO DOORS into PICK MODE. (a) Settings > MAP > My position -> here with
     // `from_settings=true`: the view starts at My position when one is set, else at the Map's normal start
@@ -5570,14 +5681,12 @@ extern "C" void app_main(void) {
                              (unsigned long)g_screen_power.heldMs(now_ms));
                     const om::ui::ScreenAct a = g_screen_power.onEvent(om::ui::ScreenEv::PowerRelease, now_ms);
                     if (a == om::ui::ScreenAct::Off) {
-                        screenLightsOff();
-                        om::led::setScreenOff(true);
-                        (void)om::ui::msgPopupPoll(now_ms, true, false, om::ui::PopupChat::None, 0, nullptr);
-                        ESP_LOGI(TAG, "[screen] off");
+                        applyScreenSleep("");
                     } else if (a == om::ui::ScreenAct::OnByPower) {
                         (void)om::ui::msgPopupPoll(now_ms, true, false, om::ui::PopupChat::None, 0, nullptr);
                         om::led::setScreenOff(false);
                         screenLightsOn();
+                        g_screen_idle.onActivity(now_ms);   // S552-L: wake restarts the full time
                         ESP_LOGI(TAG, "[screen] on (by power)");
                         dirty = true;
                     }
@@ -5627,6 +5736,18 @@ extern "C" void app_main(void) {
         const bool drain_more = (s_pending_pos < s_pending_n);
         if (have_ev) {
             logInputEvent(ev);
+            // S552-L: any key press (while the screen is on) or power-button press restarts the auto-off
+            // count. A key that arrives while the screen is dark is swallowed below and resets nothing:
+            // the screen stays dark until the power button wakes it.
+            {
+                const uint32_t idle_ev_ms = (uint32_t)(esp_timer_get_time() / 1000);
+                if (ev.type == INPUT_EVENT_TYPE_ACTION) {
+                    if (ev.args_action.type == BSP_INPUT_ACTION_TYPE_POWER_BUTTON)
+                        g_screen_idle.onActivity(idle_ev_ms);
+                } else if (!g_screen_power.off) {
+                    g_screen_idle.onActivity(idle_ev_ms);
+                }
+            }
             // ---- S515/EST-461 / S525: the power button and the screen state machine (core/screen_power.h).
             // A PRESS only remembers the time; a SHORT TAP toggles the screen on the RELEASE; a HOLD (250 ms)
             // calls PowerOff ONCE, performed by powerOffSequence() below. While OFF every KEY is SWALLOWED and
@@ -5649,15 +5770,11 @@ extern "C" void app_main(void) {
                     const om::ui::ScreenAct act = g_screen_power.onEvent(
                         down ? om::ui::ScreenEv::PowerPress : om::ui::ScreenEv::PowerRelease, now_ms);
                     if (act == om::ui::ScreenAct::Off) {
-                        screenLightsOff();
                         // S515/EST-468: tell the LED task at the EDGE, not at the next 250 ms poll, so a blink
                         // stops the moment the screen comes back and starts at once when it goes dark.
-                        om::led::setScreenOff(true);
                         // S515/EST-467: a pop-up is not shown while the screen is off, and it is not kept
                         // for later. Polling with screen_off discards the live one (and any pending one).
-                        (void)om::ui::msgPopupPoll((uint32_t)(esp_timer_get_time() / 1000), true, false,
-                                                   om::ui::PopupChat::None, 0, nullptr);
-                        ESP_LOGI(TAG, "[screen] off");
+                        applyScreenSleep("");
                     } else if (act == om::ui::ScreenAct::OnByPower) {
                         // S516 (EST-472 item 4): a message that arrived while the screen was locked may not have
                         // been polled yet (the poll is 250 ms later, and this key press `continue`s past it). The
@@ -5667,6 +5784,7 @@ extern "C" void app_main(void) {
                                                    om::ui::PopupChat::None, 0, nullptr);
                         om::led::setScreenOff(false);
                         screenLightsOn();
+                        g_screen_idle.onActivity((uint32_t)(esp_timer_get_time() / 1000));   // S552-L
                         ESP_LOGI(TAG, "[screen] on (by power)");
                         dirty = true;   // one repaint of the page the user left
                     } else if (act == om::ui::ScreenAct::PowerOff) {
@@ -9046,9 +9164,10 @@ extern "C" void app_main(void) {
             if (!powering_off) om::time_source::service();
             // S535 round V: freshness first-fix/fix-lost logs, the minute summary, and the GPS clock rule.
             if (!powering_off && om::gpslink::service()) dirty = true;
-            if (strcmp(old_right, view.right_head) != 0 || old_batt != view.battery_pct ||
-                old_charging != view.charging)
-                dirty = true;
+            // S552-L: the Launcher's head shows right_head, so that is page content; the battery and
+            // charging values are status-bar only and take the strip path when nothing else changed.
+            if (strcmp(old_right, view.right_head) != 0) dirty = true;
+            if (old_batt != view.battery_pct || old_charging != view.charging) status_dirty = true;
             // S530 (Claude's review of P10): the pages with live lists keep the 2 s repaint. Their rows show
             // ages that move with time alone ("45 s", "3 min ago" on Nodes, RPTR, Chat cards, the Map's
             // NODES tab), and a message landing in the OPEN chat raises no pop-up, so before v130 this poll
@@ -9090,7 +9209,9 @@ extern "C" void app_main(void) {
             const char* now_clock = clockText();
             if (strcmp(now_clock, view.clock) != 0) {
                 snprintf(view.clock, sizeof(view.clock), "%s", now_clock);
-                dirty = true;
+                // S552-L: the clock is status-bar only. The loop pushes just the 26 px strip when the
+                // previous full frame was this same page; otherwise the repaint rule falls back to full.
+                status_dirty = true;
             }
         }
 
@@ -9298,8 +9419,9 @@ extern "C" void app_main(void) {
                              g_batt.battery_available, g_batt.battery_charging, om::radio::started());
             // A message arriving while the Map (or any page) is on screen raises this with no key press behind
             // it, so the icon appears at the next 250 ms pass. The GPS number/lit uses the same change-only rule.
-            if (om::ui::statusIconsNeedsRepaint()) dirty = true;
-            if (om::ui::statusBarGpsNeedsRepaint()) dirty = true;
+            // S552-L: both are status-bar-only values, so they take the strip path when nothing else changed.
+            if (om::ui::statusIconsNeedsRepaint()) status_dirty = true;
+            if (om::ui::statusBarGpsNeedsRepaint()) status_dirty = true;
         }
         {
             const tm::Page pnow   = core.router().current();
@@ -9343,7 +9465,31 @@ extern "C" void app_main(void) {
             }
         }
 
-        if (dirty && !drain_more) {
+        // S552-L: the screen auto-off timer runs after this pass's input, so a key or power press handled
+        // above already restarted it. While the screen is dark step() is a no-op (an incoming message cannot
+        // wake it: the same key-lock rule as the power button). "Sleep now" sets the very same dark state
+        // the power-button tap sets and calls the same screenLightsOff() (display + keyboard backlight).
+        if (!g_screen_power.off && !powering_off) {
+            const uint32_t idle_now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+            if (g_screen_idle.step(idle_now_ms, true, idleBlockersNow())) {
+                g_screen_power.off = true;
+                applyScreenSleep(" (auto-off)");
+            }
+        }
+
+        // S552-L: decide between the full page path and the status-bar-only strip. A page change, any
+        // page-content change, a dark-to-lit wake with no full frame yet, or a missing strip buffer all
+        // fall back to the full path; only a status-bar-only change after a full present of THIS page
+        // takes the strip. While the screen is dark the existing "compose the page but do not push it"
+        // rule stays for page-dirty passes.
+        const tm::Page draw_page = core.router().current();
+        const om::ui::RepaintMode repaint_mode =
+            repaint.decide(dirty, status_dirty, !g_screen_power.off, g_screen.stripsAvailable(), (int)draw_page);
+        const bool full_needed =
+            !drain_more && (dirty || repaint_mode == om::ui::RepaintMode::Full);
+        const bool strip_needed = !drain_more && repaint_mode == om::ui::RepaintMode::Strip;
+
+        if (full_needed) {
             const int64_t compose_t0 = esp_timer_get_time();
             switch (core.router().current()) {
                 case tm::Page::Launcher:
@@ -9409,8 +9555,14 @@ extern "C" void app_main(void) {
             // it is not pushed to the panel. The backlights are at 0, so a blit would be invisible work.
             if (!g_screen_power.off) {
                 const int64_t present_t0 = esp_timer_get_time();
-                g_screen.present();
-                const long present_us = (long)(esp_timer_get_time() - present_t0);
+                const bool    shown      = g_screen.present();
+                const long    present_us = (long)(esp_timer_get_time() - present_t0);
+                // S552-L: only a full frame that really reached the panel unlocks the strip path, and only
+                // for the page it was drawn for. A refused present forgets any older full frame.
+                if (shown)
+                    repaint.fullPresented((int)core.router().current());
+                else
+                    repaint.invalidate();
                 // S530 O0: this frame's real cost, for the once-per-5-s summary. Present includes the swap
                 // guard when the page composed faster than one panel refresh.
                 g_frame_stats.frame(compose_us, present_us);
@@ -9442,7 +9594,25 @@ extern "C" void app_main(void) {
                     }
                 }
             }
-            dirty = false;
+            dirty        = false;
+            status_dirty = false;
+        } else if (strip_needed) {
+            // S552-L: only the 26 px status bar changed. Redraw it into the landscape framebuffer and push
+            // just that strip; the page's own compose and the 800x480 rotate/swap are skipped entirely.
+            const int64_t compose_t0 = esp_timer_get_time();
+            drawStatusBar(g_screen, view.clock, view.battery_pct, view.charging);
+            const long compose_us = (long)(esp_timer_get_time() - compose_t0);
+            const int64_t present_t0 = esp_timer_get_time();
+            const bool    shown      = g_screen.presentStrip(0, kTmStatusH);
+            const long    present_us = (long)(esp_timer_get_time() - present_t0);
+            g_frame_stats.frame(compose_us, present_us);
+            status_dirty = false;
+            if (!shown) {
+                // The strip did not reach the panel: ask for one full repaint on the next pass instead of
+                // pretending the bar was updated. (Screen::Split still counts the attempt honestly.)
+                dirty = true;
+                repaint.invalidate();
+            }
         }
         // S530 round O (O0): ONE summary line per 5 s while frames are being drawn, on any page. A window with
         // no frames logs nothing but still restarts, so the next line always covers its own 5 s.
