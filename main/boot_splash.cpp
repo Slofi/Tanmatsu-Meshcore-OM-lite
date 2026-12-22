@@ -278,7 +278,7 @@ void finish() {
     s_finished = true;
     s_live = false;
     // S551-G: the splash is over — the first real page (or the first-start preset picker) is about to be
-    // drawn. Queue the Tanmatsu-only "Space Dawn" welcome here; playWelcome() is queue-only and checks
+    // drawn. Queue the Tanmatsu-only "Power up" welcome here; playWelcome() is queue-only and checks
     // audioout::ready() itself, so a missing audio path logs one skip line and never delays the page.
     audioout::playWelcome();
 }

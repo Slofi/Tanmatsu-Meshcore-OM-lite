@@ -458,11 +458,11 @@ void screenLightsOn() {
 }
 
 static void leaveToLauncher() {
-    // S552-P: the long goodbye "Space Dusk" is queued AFTER the save/unmount and the frame blit, not first.
+    // S552-P: the long goodbye "Power down" is queued AFTER the save/unmount and the frame blit, not first.
     // The ESC power-off "weird bloob" investigation found two ways the old order hurt the phrase: the
     // amplifier was cut before the DMA ring had played the phrase's tail (fixed in audio_out.cpp), and the
     // storage flush/unmount ran while the phrase played (flash cache stalls can starve the audio task).
-    // With the sound queued here, the 2.5 s frame hold below covers the whole 1.4 s phrase, and it still
+    // With the sound queued here, the 2.5 s frame hold below covers the whole 0.4 s phrase, and it still
     // plays on the P4's I2S, unaffected by the C6 cycle that follows.
     // S515/EST-468: hand the LEDs back BEFORE the handover, like the backlight: all dark, then automatic mode,
     // so the launcher's Wi-Fi/power indicators are not left dim or off.
@@ -6068,7 +6068,7 @@ extern "C" void app_main(void) {
     //    "Soft Lo" is queued FIRST, then the lights, then ONE full-screen frame, then the write flag, then
     //    the existing 300-400 ms wait and the power-off call. It does NOT call nodeStorageShutdown (the cut
     //    may land mid-write). Its timing is unchanged.
-    //  * the SHEET path (`clean == true`) has time: it plays the 1.4 s "Space Dusk", keeps the frame's 3 s
+    //  * the SHEET path (`clean == true`) has time: it plays the 0.4 s "Power down", keeps the frame's 3 s
     //    minimum, and does its storage save + /int unmount AFTER the phrase has finished, so no flash/SD
     //    write can starve the audio task or share the bus with the phrase.
     auto powerOffSequence = [&](bool clean) {
@@ -6122,7 +6122,7 @@ extern "C" void app_main(void) {
         //    function never returns and the bsp_power_off line never appears — that is the expected case.
         //    S525 review: at least 300 ms from the start, so the frame is readable with the sound off too.
         //    S552-P: the sheet path also waits at least phrase + amplifier settle + margin (the 3 s frame
-        //    minimum still wins for Space Dusk); the hold path keeps its exact old 300-400 ms cap.
+        //    minimum still wins for Power down); the hold path keeps its exact old 300-400 ms cap.
         uint32_t want_ms = sound_ms > 0
                                ? sound_ms + om::audioout::kAmpSettleMs +
                                      (clean ? om::audioout::kPhraseMarginMs : 30u)

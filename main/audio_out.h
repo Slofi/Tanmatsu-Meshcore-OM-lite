@@ -62,10 +62,10 @@ bool volumeTick(uint8_t percent);
 // 400 ms notification gate (this is an explicit state change, not a burst) but NOT the Sound master switch or
 // volume 0. Returns the phrase's length in ms when it was queued, and 0 when it was not (not ready, Sound off,
 // volume 0, or a full queue): the caller waits exactly that long plus the amp settle and then powers off.
-// The hold path keeps this 250 ms phrase unchanged (S552-P: it is too short for Space Dusk).
+// The hold path keeps this 250 ms phrase unchanged (S552-P: it is too short for Power down).
 uint32_t playShutdown();
 
-// S552-P: the long goodbye "Space Dusk" on the two exits that have time (the Launcher sheet's Power off and
+// S552-P: the long goodbye "Power down" on the two exits that have time (the Launcher sheet's Power off and
 // Esc > Reboot to the launcher). Pre-rendered once at begin() into its own PSRAM buffer, queued through the
 // same audio task, bypassing the 400 ms notification gate but following the SAME skip rules as playShutdown()
 // (Sound master switch and volume 0; the Welcome sound switch does NOT silence the goodbye). Returns the
@@ -73,7 +73,7 @@ uint32_t playShutdown();
 // queue). If its buffer was not pre-rendered it falls back to the short Soft Lo rather than going silent.
 uint32_t playShutdownDusk();
 
-// S551-G: the Tanmatsu-only "Space Dawn" welcome, pre-rendered once at begin() into its own PSRAM buffer
+// S551-G: the Tanmatsu-only "Power up" welcome, pre-rendered once at begin() into its own PSRAM buffer
 // and queued when the boot splash ends (normal start, or the first-start preset picker). Bypasses the
 // 400 ms notification gate (a once-per-boot cue), but follows the Sound master switch, volume 0 and the
 // Welcome sound switch, and is NOT DND-exempt. Returns false and logs one line if audio is not ready

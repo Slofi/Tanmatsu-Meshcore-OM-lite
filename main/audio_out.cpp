@@ -29,7 +29,7 @@
 
 #include "sound_store.h"
 #include "sound_gain.h"       // S528 rD: the Tanmatsu-only "Even out volumes" lift
-#include "welcome_sound.h"    // S551-G: the Tanmatsu-only "Space Dawn" welcome renderer
+#include "welcome_sound.h"    // S551-G: the Tanmatsu-only "Power up" welcome renderer
 
 // bsp/audio.h does not declare the initializer (the BSP's own device init declares it in its .c);
 // forward-declaring it is what lets us use it as the one fallback when the BSP's handle is missing.
@@ -47,7 +47,7 @@ constexpr int kStageFrames = 256;
 constexpr int kTailSilenceMs = 30;
 // S552-P: the audio task is normally below the radio (5) and persist (3) tasks, which is fine for a short
 // notification but NOT for the long goodbye: a packet's Ed25519 verify or an async flash write can hold the
-// CPU past the I2S DMA ring and cut a glitch into the phrase. Space Dusk (and only it) runs at 6 until the
+// CPU past the I2S DMA ring and cut a glitch into the phrase. Power down (and only it) runs at 6 until the
 // amplifier is off; the hold path's Soft Lo keeps its existing priority/scheduling.
 constexpr UBaseType_t kAudioTaskPriority = 2;
 constexpr UBaseType_t kGoodbyePriority   = 6;
@@ -86,7 +86,7 @@ constexpr uint8_t kWelcomeEvent = 0xFE;
 int16_t*          s_welcomeBuf  = nullptr;
 int               s_welcomeN    = 0;
 int               s_welcomePeak = 0;
-// S552-P: "Space Dusk", the long goodbye, pre-rendered ONCE at begin() into its own PSRAM buffer. Its
+// S552-P: "Power down", the long goodbye, pre-rendered ONCE at begin() into its own PSRAM buffer. Its
 // request byte plays this buffer through the same queue, like the short shutdown and the welcome. The I2S
 // DMA ring size is measured once too, so the tail can flush every queued descriptor before amp off.
 constexpr uint8_t kDuskEvent = 0xFD;
@@ -172,7 +172,7 @@ void writeTailSilence() {
   vTaskDelay(pdMS_TO_TICKS(kTailSilenceMs));
 }
 
-// S552-P: raise the audio task above the radio (5) for Space Dusk, and put it back when the iteration
+// S552-P: raise the audio task above the radio (5) for Power down, and put it back when the iteration
 // ends (including on the skip/continue paths). A tiny RAII guard keeps every exit honest.
 struct TaskPriorityLift {
   bool        active = false;
@@ -197,7 +197,7 @@ void audioTask(void*) {
     const uint8_t soundId = req.sound;
     const bool    welcome = (req.event == kWelcomeEvent);
     const bool    dusk    = (req.event == kDuskEvent);
-    // S552-P: Space Dusk alone gets the goodbye priority until this iteration ends (see TaskPriorityLift).
+    // S552-P: Power down alone gets the goodbye priority until this iteration ends (see TaskPriorityLift).
     TaskPriorityLift lift(dusk);
     if (welcome) {
       if (s_welcomeBuf == nullptr || s_welcomeN <= 0) {
@@ -214,7 +214,7 @@ void audioTask(void*) {
     }
     // S525 r4: the shutdown phrases only. These four lines (dequeued, amp on, first write returned, last write
     // returned) say whether the phrase started before the CH32 cut (~550 ms after the hold). Behaviour is
-    // unchanged: logging only. The long Space Dusk on the Esc paths logs the same timings.
+    // unchanged: logging only. The Power down phrase on the Esc paths logs the same timings.
     // Claude, S525 review: keyed on the goodbye REQUEST, not the id: "Soft Lo" (70) is also the New node default.
     const bool shutDiag = (req.event == kPrerenderedEvent) || dusk;
     const int64_t t_deq = esp_timer_get_time();
@@ -281,8 +281,8 @@ void audioTask(void*) {
                        : preDusk ? "shutdown"
                        : preWelc ? "welcome"
                                  : tm::soundcfg::eventKey((tm::soundcfg::Event)req.event);
-    const char* name = preDusk ? "Space Dusk"
-                       : preWelc ? "Space Dawn"
+    const char* name = preDusk ? "Power down"
+                       : preWelc ? "Power up"
                        : (om::sound::soundName(soundId) != nullptr ? om::sound::soundName(soundId) : "?");
     ESP_LOGI(TAG, "play %s sound=%u \"%s\" samples=%d peak=%d even_q15=%lu render_us=%lld stack=%u",
              what, (unsigned)soundId, name, info.samples, info.peak, (unsigned long)evenGainQ,
@@ -399,7 +399,7 @@ bool begin() {
     ESP_LOGI(TAG, "shutdown phrase %s (%d samples, peak %d)", s_shutN > 0 ? "pre-rendered" : "NOT pre-rendered",
              s_shutN, s_shutPeak);
   }
-  // S551-G: the Tanmatsu-only welcome "Space Dawn", rendered ONCE here into its own PSRAM buffer. s_buf is
+  // S551-G: the Tanmatsu-only welcome "Power up", rendered ONCE here into its own PSRAM buffer. s_buf is
   // the audio task's scratch for library sounds, so it cannot also hold this; s_shutBuf is the goodbye.
   // A refused PSRAM allocation is one log line and playWelcome() skips; nothing blocks the first page.
   {
@@ -423,7 +423,7 @@ bool begin() {
              s_welcomeN > 0 ? "pre-rendered" : "NOT pre-rendered", s_welcomeN, s_welcomePeak,
              om::welcome::kTotalMs);
   }
-  // S552-P: "Space Dusk", the long goodbye, rendered ONCE here into its own PSRAM buffer (the welcome has
+  // S552-P: "Power down", the long goodbye, rendered ONCE here into its own PSRAM buffer (the welcome has
   // its own buffer above, the short Soft Lo has s_shutBuf, s_buf is the library scratch). If PSRAM refuses,
   // one log line; playShutdownDusk() then falls back to the short phrase rather than going silent.
   {
@@ -522,7 +522,7 @@ uint32_t playShutdown() {
   return ms;
 }
 
-// S552-P: the long goodbye "Space Dusk" on the two exits that have time. Same skip rules as playShutdown()
+// S552-P: the long goodbye "Power down" on the two exits that have time. Same skip rules as playShutdown()
 // (ready, Sound master switch and volume 0; the Welcome switch does NOT silence it), no 400 ms gate, and
 // the same return contract: the phrase's length in ms when queued, 0 when not. If the PSRAM buffer was not
 // pre-rendered, fall back to the short Soft Lo so a power-off/reboot still has a goodbye.
@@ -540,7 +540,7 @@ uint32_t playShutdownDusk() {
   if (!enqueue(0, kDuskEvent)) return 0;
   s_lastPlayMs = nowMs();
   const uint32_t ms = (uint32_t)om::welcome::kDuskTotalMs;
-  ESP_LOGI(TAG, "shutdown sound queued: \"Space Dusk\" %lu ms (%d samples)", (unsigned long)ms, s_duskN);
+  ESP_LOGI(TAG, "shutdown sound queued: \"Power down\" %lu ms (%d samples)", (unsigned long)ms, s_duskN);
   return ms;
 }
 
@@ -567,7 +567,7 @@ bool playWelcome() {
     return false;
   }
   if (!enqueue(0, kWelcomeEvent)) return false;
-  ESP_LOGI(TAG, "welcome sound queued: \"Space Dawn\" %d ms (%d samples)", om::welcome::kTotalMs,
+  ESP_LOGI(TAG, "welcome sound queued: \"Power up\" %d ms (%d samples)", om::welcome::kTotalMs,
            s_welcomeN);
   return true;
 }
