@@ -17,11 +17,13 @@ StopResult Core::stop(const char* id) {
 }
 
 bool Core::handleKey(Key k) {
+  last_route_ = RouteResult{};
   if (is_symbol(k)) {
     // Core-level route: a module never sees a symbol key through onKey(). If it is the OWN key of the
     // page on screen (S514/EST-444), the page's module closes its inner level; at the top it instead
     // resets its selection to the first row (S514/EST-454). The key is consumed either way.
     const RouteResult r = router_.symbol(k, registry_);
+    last_route_ = r;   // S552 M3a: the shell reads OfferStart from here
     if (r.action == RouteAction::Top) {
       const Module* m = registry_.moduleForPage(router_.current());
       if (m && registry_.isRunning(m->id) && m->onTop) m->onTop(*this, router_.current());

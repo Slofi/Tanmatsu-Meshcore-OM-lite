@@ -148,6 +148,44 @@ void testGiveUpAt30s() {
            (unsigned)(first + 30000u), (int)o.active);
 }
 
+// S552 M2: the open chat head's split-send progress text, pinned as a literal and driven through the real
+// outbox state: part 1 is handed over at start, so the next part is "sending 2/5", and the text clears when
+// the last part completes.
+void testProgressText() {
+    char buf[24];
+    om::mc::outboxProgressText(buf, sizeof(buf), false, 2, 5);
+    CHECK(buf[0] == '\0');
+    om::mc::outboxProgressText(buf, sizeof(buf), true, 2, 5);
+    printf("  armed progress: \"%s\" (want \"sending 2/5\")\n", buf);
+    CHECK(strcmp(buf, "sending 2/5") == 0);
+
+    const char*    parts5[] = {"p1", "p2", "p3", "p4", "p5"};
+    om::mc::Outbox o;
+    Fake           f;
+    CHECK(om::mc::outboxStart(o, false, 0, nullptr, parts5, 5, 0, fakePush, &f) ==
+          om::mc::OutboxStart::Started);
+    om::mc::outboxProgressText(buf, sizeof(buf), om::mc::outboxDraining(o), om::mc::outboxSendingPart(o),
+                               om::mc::outboxPartCount(o));
+    CHECK(strcmp(buf, "sending 2/5") == 0);
+
+    const char* want[] = {"sending 3/5", "sending 4/5", "sending 5/5"};
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t t = (uint32_t)(i + 1) * om::mc::kOutboxGapMs;
+        CHECK(om::mc::outboxPoll(o, t) == om::mc::OutboxPoll::Send);
+        CHECK(om::mc::outboxSent(o, t));
+        om::mc::outboxProgressText(buf, sizeof(buf), om::mc::outboxDraining(o),
+                                   om::mc::outboxSendingPart(o), om::mc::outboxPartCount(o));
+        CHECK(strcmp(buf, want[i]) == 0);
+    }
+    const uint32_t last = 4u * om::mc::kOutboxGapMs;
+    CHECK(om::mc::outboxPoll(o, last) == om::mc::OutboxPoll::Send);
+    CHECK(!om::mc::outboxSent(o, last));   // the last part completes the message
+    om::mc::outboxProgressText(buf, sizeof(buf), om::mc::outboxDraining(o), om::mc::outboxSendingPart(o),
+                               om::mc::outboxPartCount(o));
+    printf("  armed progress cleared: \"%s\" (want \"\")\n", buf);
+    CHECK(buf[0] == '\0');
+}
+
 void testValidationAndOnePart() {
     om::mc::Outbox o;
     Fake            f;
@@ -170,6 +208,7 @@ int main() {
     testGapAndSecondEnter();
     testRefusedRetried();
     testGiveUpAt30s();
+    testProgressText();
     testValidationAndOnePart();
 
     printf("test_msg_outbox: %d checks, %d failures\n", g_checks, g_failures);

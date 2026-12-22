@@ -52,6 +52,7 @@
 #include "time_source.h"
 #include "clock.h"
 #include "seen_persist.h"   // S530 P8: the 30 s / leave coalescing rule for seen points
+#include "task_stop.h"      // S552 M3b: cooperative stop for the persist task (bounded wait)
 
 namespace om {
 namespace mc {
@@ -227,6 +228,9 @@ RadioWriteJob     g_radio_job;
 uint8_t*          g_persist_buf = nullptr;
 volatile bool     g_persist_busy = false;
 volatile bool     g_no_new_writes = false;   // S525 rule, set on the hold goodbye path
+// S552 M3b: the persist task's cooperative stop. true while the task is alive; request() asks it to leave
+// after the job it is in (if any), so quiesce() can wait a bounded time without deleting a task mid-write.
+tm::CoopStop      g_persist_stop;
 
 void initNodeTable() {
     // S516 (EST-472 item 10): this is called from begin(), nodeStorageBegin() and restoreContacts(), and the
@@ -745,6 +749,8 @@ bool persistPostRadio(const uint8_t* data, size_t bytes, uint32_t sig, size_t ro
 
 // The persist task. It is the ONLY caller of writeFileAtomic for radio.bin at run time; the main task
 // never waits on flash. A failure restores the dirty flags it carried, so the next pass retries.
+// S552 M3b: the loop is cooperative — quiesce() raises g_persist_stop and the task exits itself at a safe
+// boundary (after the job it already accepted, never mid-write), with no vTaskDelete from outside.
 void persistTask(void*) {
     for (;;) {
         xSemaphoreTake(g_persist_wake, portMAX_DELAY);
@@ -757,6 +763,7 @@ void persistTask(void*) {
 
         if (!job.pending) {
             g_persist_busy = false;
+            if (g_persist_stop.shouldExit()) break;
             continue;
         }
         if (g_no_new_writes) {
@@ -764,6 +771,7 @@ void persistTask(void*) {
             // the files are cut-safe and this write is deliberately dropped.
             g_persist_busy = false;
             ESP_LOGW(TAG, "radio: queued write dropped after the goodbye started");
+            if (g_persist_stop.shouldExit()) break;
             continue;
         }
 
@@ -794,7 +802,17 @@ void persistTask(void*) {
             ESP_LOGE(TAG, "radio: async write failed after %u ms; retrying in %u s", ms,
                      (unsigned)(kContactsRetryMs / 1000));
         }
+        if (g_persist_stop.shouldExit()) break;
     }
+    if (g_persist_lock != nullptr) {
+        xSemaphoreTake(g_persist_lock, portMAX_DELAY);
+        g_radio_job.pending = false;
+        g_persist_busy      = false;
+        xSemaphoreGive(g_persist_lock);
+    }
+    g_persist_task = nullptr;
+    g_persist_stop.exited();
+    vTaskDelete(nullptr);
 }
 
 // Wait for the persist task to finish before unmounting /int. Only the shutdown path calls this: the
@@ -1392,6 +1410,21 @@ bool nodeDeleteEverywhere(const uint8_t pub[32]) {
     return true;
 }
 
+// S552 M1: "Reset path" in the node menu. Clears the stored route under the same store lock and with the
+// same field rule a failed direct DM uses, then raises the structural dirty flag so the next radio.bin /
+// archive write persists it. The archive is forced like every other user action.
+bool nodeResetPath(const uint8_t pub[32]) {
+    if (g_store_mutex == nullptr || pub == nullptr) return false;
+    StoreLock l;
+    const int idx = contactsFind(g_contacts, pub);
+    if (idx < 0 || !om::mc::contactClearOutPath(g_contacts.c[idx])) return false;
+    markContactsDirty(true);
+    g_archive_force = true;   // a user action: the SD copy follows at once (Claude, S515 review rule)
+    ESP_LOGI(TAG, "nodes: stored path to \"%s\" cleared; the next message will flood",
+             g_contacts.c[idx].name);
+    return true;
+}
+
 size_t nodeClearRadio() {
     if (g_store_mutex == nullptr) return 0;
     StoreLock l;
@@ -1518,6 +1551,7 @@ void loadSaveHeardToSd() {
 }
 
 void begin() {
+    const bool already_loaded = g_loaded;   // S552 M3b: a Stop/Start keeps the live ring instead of reloading
     initNodeTable();   // S515/EST-463: PSRAM first, before anything can read or restore the table
     // S524 r2: a message pool that could not be allocated makes every push return 0, so the app would look like it
     // receives nothing. Say it once, at the start, with the byte size that failed (the pools are built before
@@ -1541,15 +1575,18 @@ void begin() {
     // enough for the FatFs/VFS write path (the buffer it writes is in PSRAM, not on this stack).
     if (g_persist_lock == nullptr) g_persist_lock = xSemaphoreCreateMutex();
     if (g_persist_wake == nullptr) g_persist_wake = xSemaphoreCreateBinary();
-    if (g_persist_task == nullptr && g_persist_lock != nullptr && g_persist_wake != nullptr) {
+    if (g_persist_task == nullptr && !g_persist_stop.running && g_persist_lock != nullptr &&
+        g_persist_wake != nullptr) {
+        g_persist_stop.begin();   // S552 M3b: alive before the task can run; quiesce() waits on this
         if (xTaskCreate(persistTask, "om-persist", 4096, nullptr, 3, &g_persist_task) != pdPASS) {
             g_persist_task = nullptr;
+            g_persist_stop.exited();
             ESP_LOGW(TAG, "node storage: persist task not created; radio writes stay on the main task");
         }
     }
     // S513/EST-437: the last-heard/SNR floor starts at boot, so the first soft change after a restart waits its
     // 10 minutes like every other one. Add/rename/route changes are not affected: those write on the next pass.
-    g_contacts_last_write_ms = monotonicMs();
+    if (!already_loaded) g_contacts_last_write_ms = monotonicMs();
     loadOrCreateIdentity();
     loadNodeName();          // EST-445: mcid/name, default "TNMT (SI)"
     loadAdvertInterval();    // EST-445: mcid/advint; default Off since S514 (Filip)
@@ -1571,6 +1608,7 @@ void begin() {
     // as unread after a restart, and one that was read stays read. A log written before this slice has no Meta
     // record; for those the old rule still applies (everything loaded counts as read) so an upgrade cannot
     // suddenly show 40 unread from the last two days.
+    if (!already_loaded) {   // S552 M3b: only the first begin() loads history; a Stop/Start keeps the live ring
     static Message  loaded[kMaxMessages];
     static uint32_t log_ids[kMaxMessages];
     static uint32_t ring_ids[kMaxMessages];
@@ -1603,6 +1641,7 @@ void begin() {
             ESP_LOGI(TAG, "ch%u: %u message(s), no seen point yet (a log from before S503): all counted as read",
                      (unsigned)i, (unsigned)n);
         }
+    }
     }
     if (g_set.count == 0) {
         ESP_LOGW(TAG, "channels: none stored — provision over BadgeLink (nvs write mcch cnt u8 N, "
@@ -2759,6 +2798,43 @@ bool outboxDraining() { return om::mc::outboxDraining(g_outbox); }
 int  outboxSendingPart() { return om::mc::outboxSendingPart(g_outbox); }
 int  outboxPartCount() { return om::mc::outboxPartCount(g_outbox); }
 
+// S552 M3b: cooperative Stop of OM Lite (the mc half). Unsent session work is dropped so a later Start does
+// not replay frames from the old session, and the persist task is asked to leave at a safe boundary with a
+// bounded wait. It is never deleted from outside: it may be holding the store lock or writing /int.
+void quiesce() {
+    om::mc::outboxCancel(g_outbox);
+    if (g_tx_lock != nullptr) {
+        xSemaphoreTake(g_tx_lock, portMAX_DELAY);
+        g_txq.clear();
+        xSemaphoreGive(g_tx_lock);
+    }
+    if (g_dm_lock != nullptr) {
+        xSemaphoreTake(g_dm_lock, portMAX_DELAY);
+        g_dm_pending = meshcore::DmPendingTable{};
+        xSemaphoreGive(g_dm_lock);
+    }
+    {
+        StoreLock l;
+        ops::pingCancel(g_ping);
+        g_trace_pending = false;
+        g_trace_job     = ops::TraceJob{};
+    }
+    if (g_persist_task != nullptr) {
+        g_persist_stop.request();
+        if (g_persist_wake != nullptr) xSemaphoreGive(g_persist_wake);
+        const bool stopped = tm::coopStopWait(
+            5000, []() { return g_persist_stop.stopped(); },
+            [](uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); },
+            []() { return monotonicMs(); });
+        if (!stopped) {
+            ESP_LOGE(TAG, "node storage: persist task did not stop within 5 s");
+        } else {
+            g_persist_task = nullptr;
+            g_persist_stop.reset();
+        }
+    }
+}
+
 bool dmSendingTo(const uint8_t pub[32]) {
     if (pub == nullptr || g_dm_lock == nullptr) return false;
     xSemaphoreTake(g_dm_lock, portMAX_DELAY);
@@ -2825,9 +2901,7 @@ bool dmTick() {
 
         const int ci = contactsFind(g_contacts, pub);
         if (ci >= 0) {
-            if (due.clear_path && contactHasOutPath(g_contacts.c[ci])) {
-                g_contacts.c[ci].out_path_len = kOutPathUnknown;
-                memset(g_contacts.c[ci].out_path, 0, sizeof(g_contacts.c[ci].out_path));
+            if (due.clear_path && contactClearOutPath(g_contacts.c[ci])) {
                 markContactsDirty(true);
                 ESP_LOGI(TAG, "DM: the direct attempt failed; the route to \"%s\" is cleared",
                          g_contacts.c[ci].name);

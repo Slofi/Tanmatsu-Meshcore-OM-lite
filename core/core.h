@@ -39,6 +39,10 @@ class Core {
   // while its page is on screen.
   bool handleKey(Key k);
 
+  // S552 M3a: the router's answer for the last key. OfferStart means a symbol key named a page whose
+  // module is stopped; the router never auto-starts, so the shell (main.cpp) reads this and starts it.
+  const RouteResult& lastRoute() const { return last_route_; }
+
   void tick();                        // every running module
   const char* draw(Canvas& canvas);   // "launcher" or the module id that drew; nullptr = nothing
 
@@ -55,6 +59,7 @@ class Core {
   Allocator alloc_;
   Registry registry_;
   Router router_;
+  RouteResult last_route_;
 };
 
 }  // namespace tm

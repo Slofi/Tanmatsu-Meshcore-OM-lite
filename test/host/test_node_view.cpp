@@ -130,11 +130,13 @@ void testViewCountsAndOrder() {
 // ---- 2. the menu's rows per state ----------------------------------------------------------------
 void testMenuRowsPerState() {
   om::ui::NodeMenuRow rows[om::ui::kMaxNodeMenuRows];
-  // S515/EST-466 added Map (8); S516 "Save to SD" on a session-only row (9). Nine rows use 36 px
-  // (main/nodes_page.cpp): 2*16 + 64 + 9*36 = 420 px, top at 480-24-8-420 = 28 >= the 26 px status bar.
-  CHECK_EQ(om::ui::kMaxNodeMenuRows, 9);
+  // S515/EST-466 added Map (8); S516 "Save to SD" on a session-only row (9); S552 M1 added Reset path (10).
+  // Ten rows use 32 px (main/nodes_page.cpp): 2*16 + 64 + 10*32 = 416 px, top at 480-24-8-416 = 32 >= the
+  // 26 px status bar.
+  CHECK_EQ(om::ui::kMaxNodeMenuRows, 10);
 
-  // A client in the ARCHIVE with a known route: DM, Info, Ping, Trace, Map, Add to radio, Favourite, Delete.
+  // A client in the ARCHIVE with a known route: DM, Info, Ping, Trace, Reset path, Map, Add to radio,
+  // Favourite, Delete.
   om::ui::NodeMenuContext c;
   c.advType = 1;
   c.hasKey = true;
@@ -142,23 +144,24 @@ void testMenuRowsPerState() {
   c.in_radio = false;
   c.favourite = true;
   int n = om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows);
-  CHECK_EQ(n, 8);
-  CHECK(rows[4].action == om::ui::NodeAction::Map);   // S515/EST-466, right after Trace
-  CHECK(rows[5].action == om::ui::NodeAction::AddToRadio);
-  CHECK(strcmp(rows[5].label, "Add to radio") == 0);
-  CHECK(rows[6].action == om::ui::NodeAction::Favourite);
-  CHECK(strcmp(rows[6].value, "on") == 0);
-  CHECK(rows[6].valueAccent);
-  CHECK(rows[7].action == om::ui::NodeAction::DeleteEverywhere);
-  CHECK(strcmp(rows[7].label, "Delete everywhere") == 0);
+  CHECK_EQ(n, 9);
+  CHECK(rows[4].action == om::ui::NodeAction::ResetPath);   // S552 M1, right after Trace
+  CHECK(rows[5].action == om::ui::NodeAction::Map);   // S515/EST-466, right after Reset path
+  CHECK(rows[6].action == om::ui::NodeAction::AddToRadio);
+  CHECK(strcmp(rows[6].label, "Add to radio") == 0);
+  CHECK(rows[7].action == om::ui::NodeAction::Favourite);
+  CHECK(strcmp(rows[7].value, "on") == 0);
+  CHECK(rows[7].valueAccent);
+  CHECK(rows[8].action == om::ui::NodeAction::DeleteEverywhere);
+  CHECK(strcmp(rows[8].label, "Delete everywhere") == 0);
   for (int i = 0; i < n; i++) CHECK(rows[i].action != om::ui::NodeAction::MoveToArchive);
 
   // The same node in the RADIO: the store row flips, nothing else appears twice.
   c.in_radio = true;
   n = om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows);
-  CHECK_EQ(n, 8);
-  CHECK(rows[5].action == om::ui::NodeAction::MoveToArchive);
-  CHECK(strcmp(rows[5].label, "Remove from radio (stays on SD)") == 0);
+  CHECK_EQ(n, 9);
+  CHECK(rows[6].action == om::ui::NodeAction::MoveToArchive);
+  CHECK(strcmp(rows[6].label, "Remove from radio (stays on SD)") == 0);
   for (int i = 0; i < n; i++) CHECK(rows[i].action != om::ui::NodeAction::AddToRadio);
 
   // A repeater without a route: no DM, no Trace, but the store row, favourite and delete are there.

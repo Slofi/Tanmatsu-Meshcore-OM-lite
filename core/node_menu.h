@@ -3,15 +3,15 @@
 //
 // Ported from the L2's `firmware/src/ui/node_menu.h` / `.cpp`: one list of actions per node, built from what the
 // node actually is, in the L2's order. The rule stays: ONLY actions that work on the Tanmatsu today are offered.
-// S514/EST-456 brought Ping and Trace in (core/node_ops.*); S515/EST-466 brings Map in. Reset path still exists
-// in the L2's list and is left out here until its code exists — a row that does nothing would be a lie on a
-// screen this honest about its state.
+// S514/EST-456 brought Ping and Trace in (core/node_ops.*); S515/EST-466 brings Map in; S552 M1 brings Reset
+// path in (the same clearing a failed direct DM does, now on request, under the store lock).
 //
 // The rows that are offered today:
 //   Direct message  a client with a full key (a repeater or a room cannot take a text DM)
 //   Info            always; the Nodes page's own detail pane is the info view
 //   Ping            a contact with a full key (a status request works over a path or as a flood)
 //   Trace           a contact with a full key AND a stored route: the packet is aimed down out_path
+//   Reset path      S552 M1: a contact with a full key AND a stored route; clears the route after the shared confirm
 //   Map             S515/EST-466: ALWAYS, because the map can show where a node is even when we cannot write to it.
 //                   Without a position the row is DIM and says "no position"; Enter then only says so.
 //   Favourite       a contact with a full key; value "on"/"off", toggled by Enter
@@ -45,6 +45,7 @@ enum class NodeAction : uint8_t {
     Info,
     Ping,
     Trace,
+    ResetPath,       // S552 M1: clear the stored route so the next message floods
     Map,             // S515/EST-466: centre the Map page on this node
     AddToRadio,      // S515/EST-465: the row is not in the radio
     MoveToArchive,   // S515/EST-465: the row is in the radio (clears the mark; the node stays usable)
@@ -54,9 +55,10 @@ enum class NodeAction : uint8_t {
     SaveToSd,           // S516 (Claude): a session-only row ("Save heard nodes to SD" Off) saved to the SD only
 };
 
-// Eight is the real maximum (a client with a route: DM, Info, Ping, Trace, Map, the store row, Favourite,
-// Delete everywhere). Kept as a bound so a future action cannot silently overrun a caller's array.
-constexpr int kMaxNodeMenuRows = 9;   // S516: + "Save to SD" on a session-only row
+// Ten is the real maximum (a session-only client with a route: DM, Info, Ping, Trace, Reset path, Map, Save to
+// SD, Add to radio, Favourite, Delete everywhere). Kept as a bound so a future action cannot silently overrun a
+// caller's array.
+constexpr int kMaxNodeMenuRows = 10;   // S552 M1: + "Reset path" (S516 added "Save to SD")
 
 struct NodeMenuRow {
     NodeAction  action      = NodeAction::None;
@@ -108,6 +110,7 @@ inline int nodeMenuRows(const NodeMenuContext& c, NodeMenuRow* out, int max) {
     add(NodeAction::Info, "Info");
     if (c.hasKey) add(NodeAction::Ping, "Ping", c.pingPending ? "waiting..." : "");
     if (c.hasKey && c.pathKnown) add(NodeAction::Trace, "Trace", c.tracePending ? "waiting..." : "");
+    if (c.hasKey && c.pathKnown) add(NodeAction::ResetPath, "Reset path");
     // S515/EST-466: the Map row. Not behind `hasKey`: a room or a sensor can carry a position too, and a repeater
     // we only know by hash is still somewhere. Without a position it is dim and says so.
     add(NodeAction::Map, "Map", c.hasPosition ? "" : "no position", false, !c.hasPosition);
@@ -143,6 +146,15 @@ inline int nodeMenuFocusMove(int focus, int delta, int count) {
 
 // The notice a dim Map row answers Enter with (S515/EST-466), in the ticket's exact words.
 inline const char* nodeNoPositionNotice() { return "No position from this node yet"; }
+
+// S552 M1: Reset path's notice and question (the app's one confirm sheet). The route fields are cleared by
+// om::mc::contactClearOutPath() under the store lock; these are the words the glass shows.
+inline const char* nodeResetPathNotice() { return "Path cleared, the next message will flood"; }
+inline void nodeResetPathConfirmText(char* out, size_t cap, const char* name) {
+    if (out == nullptr || cap == 0) return;
+    const char* who = (name != nullptr && name[0] != '\0') ? name : "this node";
+    snprintf(out, cap, "Clear the stored route to %s? The next message will flood.", who);
+}
 
 // The action Enter would run, or NodeAction::None for an index outside the list.
 inline NodeAction nodeMenuActionAt(const NodeMenuRow* rows, int count, int focus) {

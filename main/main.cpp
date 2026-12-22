@@ -38,6 +38,7 @@ extern "C" {
 
 #include "bootloader_common.h"   // bootloader_common_get_rtc_retain_mem() (AppFS boot select lives there)
 #include "core.h"
+#include "task_stop.h"           // S552 M3b: cooperative task stop (pure, host-tested)
 #include "own_top.h"             // S514/EST-454: the own key at the top -> first row (pure, host-tested)
 #include "menu_cards.h"          // S513/EST-432: the start menu's pure key decisions
 #include "font.h"
@@ -525,6 +526,9 @@ static void leaveToLauncher() {
 // same as a flat heap. Step 4 should put the stack under the allocator or measure the heap directly.
 void*        g_om_block  = nullptr;   // what start() asked for; stop() must return exactly this
 TaskHandle_t g_radio_task = nullptr;
+// S552 M3b: cooperative stop for the radio task. The task checks this at loop boundaries (never inside
+// onPacket/StoreLock) and exits itself; omStop waits a bounded time instead of calling vTaskDelete.
+tm::CoopStop g_radio_stop;
 
 // S529: the name the page SHOWS for a repeater row: its advertised name, or the 3-byte hex prefix when it has
 // none. DISPLAY ONLY -- it is never a lookup key (that is the P fix: one string namespace let an advert named
@@ -550,10 +554,12 @@ bool rptrRememberedLogin(const om::rptr::Found& f, char* pw, size_t pwCap) {
 
 // Listen for packets and put a beacon on the air every 10 s. Step 3a's whole purpose is to prove this path:
 // RX is proven by real mesh traffic appearing with a plausible RSSI/SNR, TX by the C6 ACKing the send.
+// S552 M3b: the loop is cooperative — g_radio_stop is checked at loop boundaries only, never inside
+// onPacket()/StoreLock, so Stop can wait for the task to finish and exit itself.
 void radioTask(void*) {
     uint8_t buf[256];
     int64_t next_batt = esp_timer_get_time() + 10 * 1000 * 1000;
-    for (;;) {
+    while (!g_radio_stop.shouldExit()) {
         int rssi   = -127;
         int snr    = 0;
         int signal = 0;   // S524: the packet's SIGNAL RSSI in dBm, 0 = unknown
@@ -563,17 +569,26 @@ void radioTask(void*) {
         // S534: a Settings change asks the radio task for a reconfigure; this is the one owner of the SX1262
         // RPCs, so pushConfig + RX happen here, never on the main task.
         om::radiosettings::serviceApply();
+        if (g_radio_stop.shouldExit()) break;
         om::mc::serviceRequests();   // the radio task is the only writer: build, sign, transmit here
+        if (g_radio_stop.shouldExit()) break;
         const int n = om::radio::poll(buf, sizeof(buf), &rssi, &snr, 250, &signal);
+        if (g_radio_stop.shouldExit()) break;
         if (n > 0) om::mc::onPacket(buf, (size_t)n, rssi, snr, signal);
         if (esp_timer_get_time() >= next_batt) {
             next_batt = esp_timer_get_time() + 10 * 1000 * 1000;
             batteryPoll();   // the status bar's millivolts; no transmission involved
         }
     }
+    g_radio_stop.exited();   // S552 M3b: omStop may now finish the stop
+    vTaskDelete(nullptr);
 }
 
 bool omStart(tm::Core& core) {
+    if (g_radio_stop.running) {
+        ESP_LOGE(TAG, "OM Lite: previous radio task is still running; refusing to start a second one");
+        return false;
+    }
     g_om_block = core.alloc().alloc("om-lite", 4096);
     if (g_om_block == nullptr) return false;
     // A radio fault is reported, not fatal: the module's screens must still come up (step 4) and the
@@ -588,7 +603,13 @@ bool omStart(tm::Core& core) {
         // 12 KiB, not 4: this task now verifies Ed25519 signatures (an incoming advert), and 4 KB panicked
         // with a stack protection fault the first time our own advert came back (S501). The task logs its
         // own low-water mark after the work, so the number is measured rather than assumed.
-        xTaskCreate(radioTask, "om-radio", 12288, nullptr, 5, &g_radio_task);
+        g_radio_stop.begin();
+        g_radio_task = nullptr;
+        if (xTaskCreate(radioTask, "om-radio", 12288, nullptr, 5, &g_radio_task) != pdPASS) {
+            g_radio_task = nullptr;
+            g_radio_stop.exited();
+            ESP_LOGE(TAG, "OM Lite: radio task could not be created");
+        }
     } else {
         ESP_LOGE(TAG, "OM Lite started WITHOUT the LoRa radio: %s", om::radio::statusText());
         om::ui::noticeSet("LoRa radio failed to start", 5000);
@@ -596,10 +617,22 @@ bool omStart(tm::Core& core) {
     return true;
 }
 void omStop(tm::Core& core) {
-    if (g_radio_task != nullptr) {
-        vTaskDelete(g_radio_task);
+    // S552 M3b: cooperative stop. The radio task may be inside onPacket() holding the recursive store mutex;
+    // vTaskDelete there would leave the mutex owned by a dead task and deadlock the next StoreLock. Raise the
+    // flag, let the task finish its bounded step and exit itself, and wait at most 5 s.
+    if (g_radio_stop.running) {
+        g_radio_stop.request();
+        const bool stopped = tm::coopStopWait(
+            5000, []() { return g_radio_stop.stopped(); },
+            [](uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); },
+            []() { return (uint32_t)(esp_timer_get_time() / 1000); });
+        if (!stopped) {
+            ESP_LOGE(TAG, "OM Lite: radio task did not stop within 5 s; leaving the radio and its lock alone");
+            return;   // omStart refuses while it still runs; never vTaskDelete it here
+        }
         g_radio_task = nullptr;
     }
+    om::mc::quiesce();   // S552 M3b: stop/quiesce the persist task and drop unsent session work
     om::radio::end();
     if (g_om_block != nullptr) {
         core.alloc().release("om-lite", g_om_block);
@@ -1845,7 +1878,8 @@ enum class ConfirmTarget : uint8_t { Name = 0, RemoveChannel, ShowKey, RemoveCon
                                      Advert,                 // S526 rC: the 'a' key's Local / Flood sheet
                                      RadioPreset,            // S534: the preset picker's confirm sheet
                                      RadioApply,             // S535 U: apply every staged RADIO value at once
-                                     MapPackOff };           // S534 round T: switching a map pack OFF
+                                     MapPackOff,             // S534 round T: switching a map pack OFF
+                                     ResetPath };            // S552 M1: the node menu's Reset path
 
 // S534 round S: the two list sub-pages under General › RADIO / DEVICE. One enum, so only one can be open and
 // the picker's own focus/scroll cannot be confused with the event pickers'.
@@ -3965,10 +3999,11 @@ extern "C" void app_main(void) {
             om::ui::drawNodes(g_screen, nv);
         }
         // S514/EST-455: Remove raises the EST-447 confirm on THIS page. The sheet is drawn over the list with
-        // the same shared frame and look the Settings sub-page uses.
+        // the same shared frame and look the Settings sub-page uses. S552 M1: Reset path uses the same sheet.
         if (settings_frame.confirmOpen() &&
             (g_confirm_target == ConfirmTarget::RemoveContact ||
              g_confirm_target == ConfirmTarget::DeleteEverywhere ||
+             g_confirm_target == ConfirmTarget::ResetPath ||
              g_confirm_target == ConfirmTarget::Advert)) {
             om::ui::SettingsView sv;
             sv.confirm        = true;
@@ -4109,6 +4144,27 @@ extern "C" void app_main(void) {
         snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Delete");
         g_confirm_danger = true;
         settings_frame.beginConfirm(nodes_focus);
+    };
+
+    // S552 M1: Reset path's shared sheet. Like Delete everywhere, the node's KEY is copied when the question
+    // opens; Cancel leaves the route alone and Apply clears it under the store lock (om::mc::nodeResetPath).
+    auto raiseResetPathConfirm = [&](int store_index) {
+        uint8_t pub[32] = {0};
+        char    name[om::mc::kNameBytes] = {0};
+        {
+            om::mc::StoreLock     l;
+            om::mc::ContactStore& cs = om::mc::contacts();
+            if ((size_t)store_index >= cs.count) return;
+            memcpy(pub, cs.c[store_index].pub, sizeof(pub));
+            snprintf(name, sizeof(name), "%s", cs.c[store_index].name);
+        }
+        memcpy(g_confirm_pub, pub, sizeof(g_confirm_pub));
+        g_confirm_target = ConfirmTarget::ResetPath;
+        snprintf(g_confirm_title, sizeof(g_confirm_title), "Reset path");
+        om::ui::nodeResetPathConfirmText(g_confirm_text, sizeof(g_confirm_text), name);
+        snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Reset");
+        g_confirm_danger = true;
+        settings_frame.beginConfirm(nodes_focus);   // opens on Cancel
     };
 
     // Rows shift after a delete. The shown order is rebuilt, the node is looked up BY KEY (it is gone, so -1)
@@ -4501,6 +4557,10 @@ extern "C" void app_main(void) {
         for (int i = 0; i < om::ui::kMentionPickRows; ++i) cv.mention_rows[i] = chat_mention_rows[i];
         // S513: the notice is only in the view while it is live, so the page needs no clock of its own.
         cv.notice        = (chat_notice != nullptr && esp_timer_get_time() < chat_notice_until_us) ? chat_notice : nullptr;
+        // S552 M2: split-send progress is read-only status; the head shows "sending i/N" while parts remain.
+        cv.sending       = om::mc::outboxDraining();
+        cv.send_part     = om::mc::outboxSendingPart();
+        cv.send_count    = om::mc::outboxPartCount();
         const int chans  = (int)om::mc::channelCount();
         cv.channel_count = chans;
         {
@@ -9226,6 +9286,7 @@ extern "C" void app_main(void) {
                     } else if (settings_frame.confirmOpen() &&
                                (g_confirm_target == ConfirmTarget::RemoveContact ||
                                 g_confirm_target == ConfirmTarget::DeleteEverywhere ||
+                                g_confirm_target == ConfirmTarget::ResetPath ||
                                 g_confirm_target == ConfirmTarget::Advert)) {
                         // S514/EST-455: Remove's EST-447 question, raised on THIS page. The shared sheet owns
                         // every key: Enter = Apply, Esc = Cancel, everything else is swallowed so a held arrow
@@ -9284,13 +9345,28 @@ extern "C" void app_main(void) {
                                 // resting on it. Restart the dwell on the new row: it acks only after a real rest.
                                 om::ui::nodesAckEnter(nodes_ack, nodes_focus,
                                                       (uint32_t)(esp_timer_get_time() / 1000));
+                            } else if (g_confirm_target == ConfirmTarget::ResetPath) {
+                                // S552 M1: clear the stored route under the store lock and persist the change.
+                                uint8_t pub[32];
+                                memcpy(pub, g_confirm_pub, sizeof(pub));
+                                if (om::mc::nodeResetPath(pub)) {
+                                    om::ui::noticeSet(om::ui::nodeResetPathNotice(), 3000);
+                                    // Trace and Reset path are gone from the rebuilt sheet; keep the focus
+                                    // inside it so Enter cannot run a stale row number.
+                                    om::ui::NodeMenuRow rows2[om::ui::kMaxNodeMenuRows];
+                                    const int rc2 = nodeMenuRowCount(node_menu_index, rows2,
+                                                                     om::ui::kMaxNodeMenuRows);
+                                    node_menu_focus = om::ui::nodeMenuFocusMove(node_menu_focus, 0, rc2);
+                                } else {
+                                    om::ui::noticeSet("Path not cleared", 3000);
+                                }
                             }
                         } else if (r.event == tm::SettingsEvent::ConfirmAltApplied) {
                             // S526 rC: the middle button is Local (the zero-hop advert).
                             if (g_confirm_target == ConfirmTarget::Advert)
                                 sendAdvertKind(om::mc::AdvertKind::Local);
                         } else if (r.event == tm::SettingsEvent::ConfirmCancelled) {
-                            ESP_LOGI(TAG, "nodes: remove cancelled; nothing changed");
+                            ESP_LOGI(TAG, "nodes: confirm cancelled; nothing changed");
                         }
                     } else if (node_menu_open) {
                         // S514/EST-455: the node menu owns the keys while it is up. The rows come from
@@ -9351,6 +9427,11 @@ extern "C" void app_main(void) {
                                     }
                                     break;
                                 }
+                                case om::ui::NodeAction::ResetPath:
+                                    // S552 M1: the destructive node-menu rows all use the app's one confirm
+                                    // sheet, so Reset path asks too (Cancel focused first).
+                                    raiseResetPathConfirm(node_menu_index);
+                                    break;
                                 case om::ui::NodeAction::Map: {
                                     // S515/EST-466: centre the Map page on this node at z15, inside the zooms the
                                     // map itself has (9..17; z15 lives in the "slo" pack). A node that never told us
@@ -9586,6 +9667,31 @@ extern "C" void app_main(void) {
                             node_menu_index = -1;
                         }
                         core.handleKey(k);   // the core's route: a module never sees a page key
+                        if (core.lastRoute().action == tm::RouteAction::OfferStart) {
+                            // S552 M3a: the router never auto-starts a stopped module. Pressing the page key
+                            // is already the user's request to open that page, so start OM Lite directly (the
+                            // diamond's openSettings() and Enter on the Launcher card do the same) and go
+                            // there. Without this the page keys were dead after Stop.
+                            const char* mod = core.lastRoute().module;
+                            bool        started = false;
+                            if (mod != nullptr && strcmp(mod, "om-lite") == 0) {
+                                const tm::StartResult sr = core.start("om-lite");
+                                ESP_LOGI(TAG, "page key -> start om-lite: code=%d busy=%s", (int)sr.code,
+                                         tm::resource_name(sr.busy));
+                                if ((bool)sr) {
+                                    cards[0].running = true;
+                                    om_started_us    = esp_timer_get_time();
+                                    refreshOmNumbers();
+                                    started = true;
+                                }
+                            }
+                            if (started) {
+                                const tm::Page target = tm::page_for_symbol(k);
+                                if (target != tm::Page::Count) core.goPage(target);
+                            } else {
+                                om::ui::noticeSet("OM Lite is not running", 3000);
+                            }
+                        }
                         dirty = true;
                     } else if (page_now == tm::Page::Launcher) {
                         // S513/EST-432: the menu is three app cards. The S499 two-area rule (Enter -> the
@@ -9940,14 +10046,22 @@ extern "C" void app_main(void) {
         // a structural change goes on this pass, last-heard/SNR waits for the blob's 10-minute floor. Cheap when
         // nothing is dirty, which is almost always. S525: stopped once the goodbye has started (the hold's cut
         // may land mid-write; the files are cut-safe, but a new write is not wanted).
-        if (!powering_off) om::mc::contactsPersistTick();
+        // S552 M3b: while OM Lite is stopped its persist task is quiesced, so start no new write either.
+        if (!powering_off && cards[0].running) om::mc::contactsPersistTick();
 
         // S513/EST-439: the DM retry rule, on the MAIN task — it composes the next attempt and QUEUES it, and
         // marks "no confirmation" when the attempts are spent. True = a message's state moved, so repaint.
         if (om::mc::dmTick()) dirty = true;
         // S533 rR (R4): the split-send outbox's own clock, whatever page is showing (leaving the chat must not
         // stop a draining message). True = a part went out or the 30 s give-up notice was raised.
-        if (om::mc::outboxTick()) dirty = true;
+        // S552 M2: also repaint when the progress text moves or clears, even if outboxTick() reported nothing.
+        {
+            const bool drain_before = om::mc::outboxDraining();
+            const int  part_before  = om::mc::outboxSendingPart();
+            if (om::mc::outboxTick()) dirty = true;
+            if (om::mc::outboxDraining() != drain_before || om::mc::outboxSendingPart() != part_before)
+                dirty = true;
+        }
         // S514/EST-456: a ping's reply/timeout and a trace's result arrive from the radio task. The trace result
         // closes the menu (its own sheet takes over); a ping only raises its notice.
         if (om::mc::nodeOpsPoll()) {

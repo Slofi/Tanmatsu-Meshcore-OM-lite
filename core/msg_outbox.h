@@ -15,6 +15,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "msg_split.h"
 
@@ -69,6 +70,21 @@ inline bool outboxDraining(const Outbox& o) { return o.active; }
 inline int  outboxSendingPart(const Outbox& o) { return o.active ? o.next + 1 : 0; }
 inline int  outboxPartCount(const Outbox& o) { return o.count; }
 inline void outboxCancel(Outbox& o) { o = Outbox{}; }
+
+// S552 M2: the open chat head's split-send progress, "sending 2/5", or "" when nothing is still going out.
+// Read-only status: the message itself was accepted when the composer cleared; this only tells the user that
+// the remaining parts are still on their way. Hidden (empty) on the last hand-over and on a give-up, where
+// the existing failure notice takes over.
+inline void outboxProgressText(char* out, size_t cap, bool draining, int part, int count) {
+    if (out == nullptr || cap == 0) return;
+    out[0] = '\0';
+    if (!draining) return;
+    if (part < 1) part = 1;
+    if (part > 99) part = 99;
+    if (count < part) count = part;
+    if (count > 99) count = 99;
+    snprintf(out, cap, "sending %d/%d", part, count);
+}
 
 }  // namespace mc
 }  // namespace om

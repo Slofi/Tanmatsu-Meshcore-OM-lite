@@ -109,6 +109,14 @@ struct Contact {
 // MeshCore's ONE distinction: only OUT_PATH_UNKNOWN means "no route"; a zero-hop path is a direct neighbour.
 inline bool contactHasOutPath(const Contact& c) { return c.out_path_len != kOutPathUnknown; }
 
+// S552 M1: clear the stored route (the same fields a failed direct DM clears). False when there was none.
+inline bool contactClearOutPath(Contact& c) {
+    if (!contactHasOutPath(c)) return false;
+    c.out_path_len = kOutPathUnknown;
+    memset(c.out_path, 0, sizeof(c.out_path));
+    return true;
+}
+
 // S515/EST-463: the table is ONE allocation, not an inline array — 2,000 rows are ~312 KB, which is PSRAM money,
 // not internal RAM. `c` stays a plain pointer so every existing `s.c[i]` keeps compiling; the store allocates in
 // its constructor through a hook the device installer points at PSRAM (main/mc_link.cpp) and the host tests

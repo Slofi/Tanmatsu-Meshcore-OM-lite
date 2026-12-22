@@ -317,7 +317,7 @@ void testMenuRow() {
   c.hasPosition = true;
   c.pathKnown   = true;
   int n = om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows);
-  CHECK_EQ(n, 8);
+  CHECK_EQ(n, 9);   // S552 M1: + Reset path
   int map_at = -1;
   for (int i = 0; i < n; ++i)
     if (rows[i].action == om::ui::NodeAction::Map) map_at = i;
@@ -325,7 +325,8 @@ void testMenuRow() {
   CHECK(strcmp(rows[map_at].label, "Map") == 0);
   CHECK(rows[map_at].value[0] == '\0');
   CHECK(!rows[map_at].dim);
-  CHECK(rows[map_at - 1].action == om::ui::NodeAction::Trace);
+  CHECK(rows[map_at - 1].action == om::ui::NodeAction::ResetPath);   // S552 M1
+  CHECK(rows[map_at - 2].action == om::ui::NodeAction::Trace);
   CHECK(rows[map_at + 1].action == om::ui::NodeAction::AddToRadio);
 
   // WITHOUT a position: still offered (a missing row looks like a forgotten feature), DIM, and it says why.
