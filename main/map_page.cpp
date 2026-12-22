@@ -11,6 +11,8 @@
 #include "esp_timer.h"
 #include "launcher_page.h"
 #include "gps_link.h"   // S535 round V: the EFFECTIVE My position (GPS or picked)
+#include "pos_source_pick.h"   // S552-Q: the 'p' Position source pop-up (rows, current mark)
+#include "settings_page.h"     // S552-Q: the ONE shared picker pop-up (drawRadioPicker)
 #include "map_link.h"
 #include "map_pack.h"     // worldPxXForLon/worldPxYForLat: the raw projection for path points
 #include "mc_link.h"      // StoreLock: the node table and the HEARD ring are written by the radio task
@@ -1166,8 +1168,29 @@ void drawMap(Screen& s, const MapView& v) {
     }
     ms_step(g_map_split.log_us);    // the per-frame "view z…" line itself
 
+    // S552-Q: the 'p' Position source pop-up, using the ONE shared picker look over the page and under
+    // the hint bar. Row 0 is GPS, row 1 is Pick on map; the current pos_choice row carries the '*' mark.
+    if (v.pos_source_open) {
+        RadioPickerItem items[kPosSourceRowCount];
+        items[0].label   = kPosSourceGpsLabel;
+        items[0].hint    = v.pos_gps_value;
+        items[0].current = posSourceRowIsCurrent(0, v.pos_choice_gps);
+        items[1].label   = kPosSourcePickLabel;
+        items[1].hint    = v.pos_picked_value;
+        items[1].current = posSourceRowIsCurrent(1, v.pos_choice_gps);
+        RadioPickerView pv;
+        pv.title  = kPosSourceTitle;
+        pv.items  = items;
+        pv.count  = kPosSourceRowCount;
+        pv.focus  = v.pos_source_focus;
+        pv.scroll = 0;
+        drawRadioPicker(s, pv);
+    }
+
     // S526 rB: PICK MODE has its own four chips and nothing else (the panel is closed; the menu cannot open).
-    if (v.picking) {
+    if (v.pos_source_open) {
+        drawHintBarSpecs(s, tm::Page::Map, kMapPosSourceHints, kMapPosSourceHintCount);
+    } else if (v.picking) {
         static const HintItem hints[] = {
             {"dpad", "move"}, {"+/-", "zoom"}, {"Enter", "save"}, {"esc", "cancel"}};
         drawHintBar(s, tm::Page::Map, hints, 4);

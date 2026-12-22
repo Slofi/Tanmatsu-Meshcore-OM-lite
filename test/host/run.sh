@@ -75,6 +75,7 @@ MSGLED="$(mktemp /tmp/tm-message-led.XXXXXX)"
 WIFIBOOT="$(mktemp /tmp/tm-wifi-boot.XXXXXX)"
 RXLOG="$(mktemp /tmp/tm-rx-log.XXXXXX)"
 MAPFOCUS="$(mktemp /tmp/tm-map-focus.XXXXXX)"
+POSS="$(mktemp /tmp/tm-pos-source-pick.XXXXXX)"
 FRAMESTATS="$(mktemp /tmp/tm-frame-stats.XXXXXX)"
 SCANP="$(mktemp /tmp/tm-scan-p.XXXXXX)"
 MAPPANEL="$(mktemp /tmp/tm-map-panel.XXXXXX)"
@@ -98,7 +99,7 @@ RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$REGIONS" "$GPS" "$SPLASH" "$WELCOME" "$S552K" "$REPAINT" "$SCREENIDLE" "$TASKSTOP" "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$REGIONS" "$GPS" "$SPLASH" "$WELCOME" "$S552K" "$REPAINT" "$SCREENIDLE" "$TASKSTOP" "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$POSS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -858,3 +859,12 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
     test_task_stop.cpp \
     -o "$TASKSTOP"
 "$TASKSTOP"
+
+# S552-Q: the Map's 'p' Position source pop-up. Pins p -> popup, g, p p, Up/Down/Enter, Esc no change,
+# SavePick from the pop-up -> Picked, SavePick from the Settings door -> pos_choice unchanged, CancelPick
+# -> unchanged, plus the armed rule that fails if the SavePick-from-popup rule is removed.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_pos_source_pick.cpp \
+    ../../core/gps.cpp ../../core/clock.cpp \
+    -o "$POSS"
+"$POSS"

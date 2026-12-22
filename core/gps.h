@@ -218,6 +218,11 @@ const char* positionValueText(char* out, size_t cap, const Effective& eff, uint3
 const char* statusText(char* out, size_t cap, Source transport, bool pins_set, bool have_data, const Fix& fix,
                        uint32_t now_ms);
 
+// S552-Q: the short, truthful form of statusText for the Map's Position source pop-up:
+// "off", "pins not set", "no data", "no fix", "3D fix, 9 sats" (same wording, no new states).
+const char* statusShortText(char* out, size_t cap, Source transport, bool pins_set, bool have_data, const Fix& fix,
+                            uint32_t now_ms);
+
 // S550-C v148: the status bar's number next to the GPS satellite: "<used>/<in view>" (Fix::sats, GGA field 7,
 // and Fix::sats_view, the GSV sum). No data yet (have_data == false) -> empty string, so the bar shows the icon
 // only. `*lit` is true only for a FRESH fix (<= kFixMaxAgeMs): the caller colours both the icon and the number

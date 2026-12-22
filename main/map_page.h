@@ -78,6 +78,13 @@ struct MapView {
     // S526 rB: PICK MODE. The centre crosshair gets the steady (not 2 s) centre mark, the top edge says what
     // Enter does, and the hint bar carries only move/zoom/save/cancel. The panel is closed, so it is full width.
     bool    picking        = false;
+    // S552-Q: the 'p' Position source pop-up (GPS / Pick on map), over the page and under the hint bar. The
+    // two value strings are the live GPS short status and the saved picked coordinate.
+    bool pos_source_open  = false;
+    int  pos_source_focus = 0;
+    bool pos_choice_gps   = false;
+    char pos_gps_value[48]    = "";
+    char pos_picked_value[40] = "";
     // S529 N2: FOLLOW ('c'): the view is about My position, so the `c` chip reads "follow" and is drawn as an
     // ON chip (gold cap + outline + label) like `t traces` / `a all` / `l names`.
     bool    follow         = false;

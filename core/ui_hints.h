@@ -89,8 +89,15 @@ inline constexpr int kMapListHintCount = (int)(sizeof(kMapListHints) / sizeof(kM
 
 inline constexpr HintSpec kMapClosedHints[] = {
     {"dpad", "pan"}, {"+/-", "zoom"}, {"t", "traces"}, {"l", "names"},
-    {"d", "heard"},  {"c", "centre"}, {"p", "my pos"}};
+    {"d", "heard"},  {"c", "centre"}, {"p", "position"}};
 inline constexpr int kMapClosedHintCount = (int)(sizeof(kMapClosedHints) / sizeof(kMapClosedHints[0]));
+
+// S552-Q: the Map's 'p' Position source pop-up owns the bar while it is up: move/Enter choose, the two
+// fast keys g GPS and p pick, Esc closes with no change.
+inline constexpr HintSpec kMapPosSourceHints[] = {
+    {"up/dn", "select"}, {"Enter", "choose"}, {"g", "GPS"}, {"p", "pick"}, {"esc", "back"}};
+inline constexpr int kMapPosSourceHintCount =
+    (int)(sizeof(kMapPosSourceHints) / sizeof(kMapPosSourceHints[0]));
 
 inline constexpr HintSpec kMapMenuHints[] = {
     {"up/dn", "move"}, {"Enter", "choose"}, {"esc", "back"}};

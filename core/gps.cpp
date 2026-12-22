@@ -469,6 +469,30 @@ const char* statusText(char* out, size_t cap, Source transport, bool pins_set, b
     return out;
 }
 
+const char* statusShortText(char* out, size_t cap, Source transport, bool pins_set, bool have_data, const Fix& fix,
+                            uint32_t now_ms) {
+    if (out == nullptr || cap == 0) return "";
+    if (transport == Source::Off) {
+        snprintf(out, cap, "off");
+        return out;
+    }
+    if (transport == Source::Uart && !pins_set) {
+        snprintf(out, cap, "pins not set");
+        return out;
+    }
+    if (!have_data) {
+        snprintf(out, cap, "no data");
+        return out;
+    }
+    if (!fixFresh(fix, now_ms)) {
+        snprintf(out, cap, "no fix");
+        return out;
+    }
+    const char* kind = fix.fix_type == 3 ? "3D fix" : (fix.fix_type == 2 ? "2D fix" : "Fix");
+    snprintf(out, cap, "%s, %u sats", kind, (unsigned)fix.sats);
+    return out;
+}
+
 const char* headerSatsText(const Fix& fix, bool have_data, uint32_t now_ms, char* out, size_t cap, bool* lit) {
     const bool fresh = have_data && fixFresh(fix, now_ms);
     if (lit != nullptr) *lit = fresh;

@@ -93,7 +93,7 @@ inline constexpr KeyHelpRow kMapRows[] = {
     {"All packets", "a"},
     {"Node names", "l"},
     {"Centre on My position / follow", "c"},
-    {"Pick My position", "p"},
+    {"Position source (GPS / pick)", "p"},
     {"Pick mode: move", "arrows"},
     {"Pick mode: zoom / save / cancel", "+/- / Enter / Esc"},
     {"Menu: move / choose / back", "Up / Down / Enter / Esc"},

@@ -95,7 +95,12 @@ void testK3Hints() {
     CHECK_EQ(kMapListHintCount, 8);
     CHECK(hasHint(kMapListHints, kMapListHintCount, "l/r", "tab"));
     CHECK_EQ(kMapClosedHintCount, 7);
-    CHECK(hasHint(kMapClosedHints, kMapClosedHintCount, "p", "my pos"));
+    CHECK(hasHint(kMapClosedHints, kMapClosedHintCount, "p", "position"));
+    // S552-Q: the Map Position source pop-up owns a truthful 5-chip bar.
+    CHECK_EQ(kMapPosSourceHintCount, 5);
+    CHECK(hasHint(kMapPosSourceHints, kMapPosSourceHintCount, "g", "GPS"));
+    CHECK(hasHint(kMapPosSourceHints, kMapPosSourceHintCount, "p", "pick"));
+    CHECK(hasHint(kMapPosSourceHints, kMapPosSourceHintCount, "esc", "back"));
     CHECK_EQ(kMapSheetHintCount, 1);
     CHECK_STR(kMapSheetHints[0].key, "esc");
     CHECK_STR(kMapSheetHints[0].label, "back");
@@ -197,6 +202,7 @@ void testK8KeysHelp() {
     CHECK(hasKeyHelp("CHAT LIST", "Region picker (channel card)", "R"));
     CHECK(hasKeyHelp("OPEN CHAT", "Select the newest message", "Up"));
     CHECK(hasKeyHelp("MAP", "Hop list, Details, Ping: back", "Esc"));
+    CHECK(hasKeyHelp("MAP", "Position source (GPS / pick)", "p"));
     CHECK(hasKeyHelp("SETTINGS", "Brightness and TX power rows", "Left / Right / + / -"));
     CHECK(hasKeyHelp("EMOJI", "Open the picker (fields that take emoji)", "Super"));
 

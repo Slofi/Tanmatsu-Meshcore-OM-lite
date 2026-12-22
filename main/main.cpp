@@ -69,6 +69,7 @@ extern "C" {
 #include "gps_link.h"            // S535 round V: external GPS (UART on CATT/EXP, or USB), effective My position
 #include "map_page.h"            // step 6: the Map page
 #include "map_focus.h"           // S524 r8: the Map focus/key routing (pure, host-tested)
+#include "pos_source_pick.h"     // S552-Q: the Map 'p' Position source pop-up + pick door rule (pure)
 #include "rx_menu.h"             // S524 r8: the transmission menu / hop list / Details sheet text
 #include "map_pack.h"            // step 6: tile coordinates for the default view
 #include "map_nodes.h"           // S515/EST-466: centreOnNode (the node menu's Map item)
@@ -3131,6 +3132,11 @@ extern "C" void app_main(void) {
     // goes back to Settings on the SAME row. Door (b) (Map's 'p') stays on the Map.
     bool     map_pick                 = false;
     bool     map_pick_return_settings = false;
+    // S552-Q: 'p' opens the Position source pop-up (GPS / Pick on map) before any pick mode. The door flag
+    // says which door started pick mode: SavePick from the 'p' pop-up also selects Picked; Settings never does.
+    bool     map_pos_popup       = false;
+    int      map_pos_popup_focus = 0;
+    om::ui::PickDoor map_pick_door = om::ui::PickDoor::None;
     int      map_panel_sel    = 0;
     int      map_panel_scroll = 0;
     // S524 r6: the box follows the selected TRANSMISSION by fingerprint, not this newest-first index (which moves
@@ -5170,6 +5176,22 @@ extern "C" void app_main(void) {
         mv.traces        = map_traces;
         mv.picking       = map_pick;   // S526 rB: full-width fixed-crosshair pick mode
         mv.follow        = map_follow; // S529 N2: the 'c' chip's ON state
+        // S552-Q: the 'p' Position source pop-up's two live value texts.
+        mv.pos_source_open  = map_pos_popup;
+        mv.pos_source_focus = map_pos_popup_focus;
+        mv.pos_choice_gps   = om::gpslink::settings().pos_choice != 0;
+        if (map_pos_popup) {
+            om::gps::Fix gfix;
+            bool        ghave = false;
+            om::gpslink::snapshot(&gfix, &ghave);
+            om::gps::statusShortText(mv.pos_gps_value, sizeof(mv.pos_gps_value),
+                                     (om::gps::Source)om::gpslink::settings().source, om::gpslink::pinsSet(),
+                                     ghave, gfix, (uint32_t)(esp_timer_get_time() / 1000));
+            om::map::MyPosition picked;
+            (void)om::maplink::loadMyPosition(&picked);
+            om::ui::posSourcePickedValueText(mv.pos_picked_value, sizeof(mv.pos_picked_value), picked.set,
+                                             picked.lat_e6, picked.lon_e6);
+        }
         mv.show_names    = om::maplink::namesShown();   // S526 rA: cached in map_link, no flash read on a draw
         mv.screen_on     = !g_screen_power.off;   // S525: a dark panel samples no trace frames
         mv.show_all      = map_show_all;
@@ -5335,7 +5357,7 @@ extern "C" void app_main(void) {
                   (pg == tm::Page::Settings && settings_frame.subPage()) ||
                   (pg == tm::Page::Nodes && (node_menu_open || node_trace_shown)) ||
                   (pg == tm::Page::Chat && (chat_menu_open || chat_info_open)) ||
-                  (pg == tm::Page::Map && (map_menu_open || map_sheet != 0)) ||
+                  (pg == tm::Page::Map && (map_menu_open || map_sheet != 0 || map_pos_popup)) ||
                   g_rptr_region_pick || g_rptr_region_menu || g_rptr_region_parent_pick ||
                   g_region_pick_open;   // S552 merge (Claude): H's region picker sheet on the Chat list
         b.mapGesture = (pg == tm::Page::Map && map_pick);
@@ -5371,8 +5393,10 @@ extern "C" void app_main(void) {
         }
         map_menu_open = false;
         map_sheet     = 0;
+        map_pos_popup = false;
         map_pick      = true;
         map_pick_return_settings = from_settings;
+        map_pick_door = om::ui::pickDoorFrom(from_settings);   // S552-Q: which door started this pick
         map_highlight = false;
         if (from_settings) {
             // Settings › MAP › Start zoom is a WHOLE level, so z2 is even here.
@@ -5397,6 +5421,7 @@ extern "C" void app_main(void) {
     // Settings without touching the frame's focus, so the same row is under the ring.
     auto endMapPick = [&]() {
         map_pick = false;
+        map_pick_door = om::ui::PickDoor::None;   // S552-Q: cleared on save and on cancel
         if (map_pick_return_settings) {
             map_pick_return_settings = false;
             core.goPage(tm::Page::Settings);
@@ -6352,7 +6377,7 @@ extern "C" void app_main(void) {
                 }
                 if (page_now == tm::Page::Map) {
                     own.pick_mode = map_pick;
-                    own.sheet     = map_menu_open || map_sheet != 0;
+                    own.sheet     = map_menu_open || map_sheet != 0 || map_pos_popup;
                 }
                 if (page_now == tm::Page::Rptr) {
                     own.text_field = g_rptr_mode == 1 || g_rptr_set_edit || g_rptr_region_name_edit;
@@ -8839,7 +8864,51 @@ extern "C" void app_main(void) {
                         return true;
                     };
 
-                    if (map_sheet != 0) {
+                    if (map_pos_popup) {
+                        // S552-Q: the 'p' Position source pop-up owns every key while it is up (page keys
+                        // included): Up/Down move, Enter chooses, g/p choose at once, Esc closes unchanged.
+                        const om::ui::PosSourceAction pa =
+                            om::ui::posSourceKeyAction(k, ch, map_pos_popup_focus);
+                        handled = true;
+                        dirty   = true;
+                        switch (pa) {
+                            case om::ui::PosSourceAction::MoveUp:
+                                map_pos_popup_focus =
+                                    om::ui::posSourceFocusMove(map_pos_popup_focus, -1);
+                                break;
+                            case om::ui::PosSourceAction::MoveDown:
+                                map_pos_popup_focus =
+                                    om::ui::posSourceFocusMove(map_pos_popup_focus, 1);
+                                break;
+                            case om::ui::PosSourceAction::Close:
+                                map_pos_popup = false;
+                                ESP_LOGI(TAG, "map: position source popup closed");
+                                break;
+                            case om::ui::PosSourceAction::ChooseGps: {
+                                map_pos_popup = false;
+                                if (om::gpslink::setPositionChoice(true)) {
+                                    om::gps::Fix gfix;
+                                    bool        ghave = false;
+                                    om::gpslink::snapshot(&gfix, &ghave);
+                                    const bool fresh = om::ui::posSourceFreshFix(
+                                        (om::gps::Source)om::gpslink::settings().source, gfix,
+                                        (uint32_t)(esp_timer_get_time() / 1000));
+                                    om::ui::noticeSet(om::ui::posSourceGpsNotice(fresh), 3000);
+                                    ESP_LOGI(TAG, "map: position source -> GPS ('p')");
+                                } else {
+                                    om::ui::noticeSet(om::ui::kPosSourceNotSavedNotice, 3000);
+                                }
+                                break;
+                            }
+                            case om::ui::PosSourceAction::ChoosePick:
+                                map_pos_popup = false;
+                                enterMapPick(false);
+                                break;
+                            case om::ui::PosSourceAction::None:
+                            default:
+                                break;
+                        }
+                    } else if (map_sheet != 0) {
                         // S524 r8: a sheet closes back to the menu, never straight to the list.
                         if (k == tm::Key::Esc) {
                             // S527 rA: Esc leaves the PING sheet and stops waiting. A late answer finds no
@@ -9262,25 +9331,41 @@ extern "C" void app_main(void) {
                                 break;
                             }
                             case MapAction::SetMyPosition:
-                                // S526 rB: 'p' is DOOR (b). It no longer saves the centre on the spot (the
-                                // user: "My position in settings should open up a map to select position");
-                                // it enters the SAME pick mode, from the current view. Enter saves there.
-                                enterMapPick(false);
+                                // S552-Q: 'p' first asks the position SOURCE. The pop-up owns the keys until
+                                // Enter / g / p / Esc; choosing Pick on map then enters the old pick mode.
+                                map_pos_popup       = true;
+                                map_pos_popup_focus = om::ui::posSourceInitialFocus(
+                                    om::gpslink::settings().pos_choice != 0);
+                                map_menu_open = false;
+                                map_sheet     = 0;
                                 handled = true;
                                 dirty   = true;
+                                ESP_LOGI(TAG, "map: position source popup ('p')");
                                 break;
                             case MapAction::SavePick: {
                                 // S526 rB: Enter in pick mode saves the CROSSHAIR point through the same
                                 // local-only path 'p' used (myPositionFromStored + saveMyPosition; never sent).
+                                // S552-Q: when this pick was started from the 'p' pop-up, also select Picked
+                                // so the just-picked point is used instead of a fresh GPS fix. The Settings
+                                // door leaves pos_choice alone (there the picked point is the no-fix fallback).
                                 int32_t lat = 0, lon = 0;
                                 om::map::MyPosition mp;
-                                if (mapCentreLatLon(&lat, &lon) &&
-                                    om::map::myPositionFromStored(true, lat, lon, &mp) &&
-                                    om::maplink::saveMyPosition(mp)) {
-                                    om::ui::noticeSet("My position saved", 3000);
-                                    map_my_centre_until_ms =
-                                        (uint32_t)(esp_timer_get_time() / 1000) + 2000u;
-                                    ESP_LOGI(TAG, "map: pick saved %ld,%ld (local only)", (long)lat, (long)lon);
+                                const bool saved = mapCentreLatLon(&lat, &lon) &&
+                                                   om::map::myPositionFromStored(true, lat, lon, &mp) &&
+                                                   om::maplink::saveMyPosition(mp);
+                                if (saved) {
+                                    bool source_ok = true;
+                                    if (om::ui::pickSaveChoosesPicked(map_pick_door))
+                                        source_ok = om::gpslink::setPositionChoice(false);
+                                    if (source_ok) {
+                                        om::ui::noticeSet("My position saved", 3000);
+                                        map_my_centre_until_ms =
+                                            (uint32_t)(esp_timer_get_time() / 1000) + 2000u;
+                                        ESP_LOGI(TAG, "map: pick saved %ld,%ld (local only)", (long)lat,
+                                                 (long)lon);
+                                    } else {
+                                        om::ui::noticeSet(om::ui::kPosSourceNotSavedNotice, 3000);
+                                    }
                                 } else {
                                     om::ui::noticeSet("My position not saved", 2500);
                                 }
@@ -9901,7 +9986,13 @@ extern "C" void app_main(void) {
             if (map_pick && core.router().current() != tm::Page::Map) {
                 map_pick                 = false;
                 map_pick_return_settings = false;
+                map_pick_door            = om::ui::PickDoor::None;   // S552-Q: clear the door flag too
                 ESP_LOGW(TAG, "map: pick mode ended by leaving the Map page");
+            }
+            // S552-Q: the Position source pop-up belongs to the Map page; any other way off closes it.
+            if (map_pos_popup && core.router().current() != tm::Page::Map) {
+                map_pos_popup = false;
+                ESP_LOGW(TAG, "map: position source popup closed by leaving the Map page");
             }
             if (leave_confirm_open && core.router().current() != tm::Page::Launcher) leave_confirm_open = false;
         }
@@ -10076,7 +10167,10 @@ extern "C" void app_main(void) {
         // turns FOLLOW off with the one notice. Nothing happens (and nothing is read from flash) when unchanged:
         // loadMyPosition is a cached copy and this is one compare. The first placement is always the START
         // position row's job, so the sync waits for map_wx >= 0.
-        if (core.router().current() == tm::Page::Map && map_wx >= 0 && map_wy >= 0 && mapFollowSync())
+        // S552-Q: while the Position source pop-up owns the Map, do not re-centre behind it; FOLLOW resumes
+        // on the next pass after the pop-up closes.
+        if (core.router().current() == tm::Page::Map && !map_pos_popup && map_wx >= 0 && map_wy >= 0 &&
+            mapFollowSync())
             dirty = true;
 
         // S513/EST-437: the contact table's one NVS write, on the MAIN task. The radio task only raised a flag;
