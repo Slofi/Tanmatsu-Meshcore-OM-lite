@@ -133,6 +133,9 @@ void drawSymbolSigil(Screen& s, int kind, int cx, int cy, int r, uint16_t c, boo
 // fit together and the message pop-up's content is never hidden.
 void volumePopupPress(uint32_t now_ms, uint8_t level, bool master_on);
 
+// S552-H: Ctrl + volume shows the same plate with "Brightness N %" (never "Sound off"/"Muted").
+void brightnessPopupPress(uint32_t now_ms, uint8_t level);
+
 // True once when the 1.5 s ran out, so the caller repaints the page under the plate.
 bool volumePopupTick(uint32_t now_ms);
 

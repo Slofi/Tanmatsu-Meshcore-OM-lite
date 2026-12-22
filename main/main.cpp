@@ -90,6 +90,8 @@ extern "C" {
 #include "settings_page.h"   // EST-445: the Settings drawing
 #include "channel_admin.h"   // S514/EST-446: hashtag/base64 rules + the safe NVS rewrite order
 #include "channel_scope.h"   // S513/EST-440: the scope modes and the region-name rule the CHAT rows use
+#include "region_list.h"     // S552-H: the saved region list's pure rules (added to front, dedupe, cap, seed)
+#include "region_store.h"    // S552-H: the saved region list's NVS key (mcch/regions)
 #include "contact_admin.h"   // S514/EST-447: remove/clear a contact, type words, the notice default
 #include "map_settings.h"    // S514/EST-447: the MAP rows' choices and the last-position write rule
 #include "sound_events.h"    // S514/EST-450: the events, their L2 defaults and every sound rule
@@ -385,6 +387,12 @@ uint8_t             g_kbd_bright  = 100;   // …and the keyboard backlight
 // S516/EST-478: the volume keys' ~6/s ceiling. One press is one step; the BSP currently sends one edge per
 // press (its key-repeat thread is commented out), so this only guards a future repeat.
 tm::volume::StepGate g_vol_gate;
+// S552-H: Ctrl + volume steps screen brightness with the same ~6/s ceiling; a separate gate so a volume
+// press and a brightness press never swallow each other.
+tm::volume::StepGate g_bright_gate;
+// S552-H: Ctrl is tracked from the scancode stream because the Tanmatsu BSP's Volume Down event (a GPIO
+// interrupt) hardcodes modifiers = 0 (badge_bsp_input.c:61); see trackCtrlModifier() in the loop.
+bool g_ctrl_held = false;
 
 // S516/EST-478: the Settings frame lives in app_main, but the module's own-key hook is a captureless
 // function pointer (Module::onTop). This pointer is set once, right after the frame is constructed, so the
@@ -1729,6 +1737,7 @@ enum : uint16_t {
     kChatSubAddKey,
     kChatSubAddCommit,
     kChatSubKeyValue,
+    kChatSubScopeSavedBase = 1000,   // + saved-list index (after the fixed rows, clear of kChatRowAddTag)
 };
 enum class ChatSub : uint8_t { None = 0, Channel, Scope, AddKey, KeyShown };
 enum class ChatField : uint8_t { None = 0, Tag, KeyName, KeyB64, ScopeRegion, Rename, NodeName };
@@ -1760,6 +1769,7 @@ enum class ConfirmTarget : uint8_t { Name = 0, RemoveChannel, ShowKey, RemoveCon
                                      RptrSetting,    // EST-470: one sheet for every safe setting
                                      RptrSavedLogin, // S529 I2: 'r' on the RPTR list, the saved login in clear
                                      DeleteDmConversation,   // S524: the Chat list's Backspace
+                                     RemoveSavedRegion,      // S552-H: Backspace on a saved region row
                                      MyPosition,             // S525 r4: Set / Clear the manual position
                                      Advert,                 // S526 rC: the 'a' key's Local / Flood sheet
                                      RadioPreset,            // S534: the preset picker's confirm sheet
@@ -1845,15 +1855,25 @@ int         g_chat_sub_focus   = -1;
 int         g_chat_sub_scroll  = 0;
 const char* g_chat_sub_header  = "";
 char        g_chat_scope_text[meshcore::kMaxChannels][24];
+char        g_region_row_labels[meshcore::kRegionListMax][meshcore::kScopeNameMax + 2];
 char        g_chat_names[meshcore::kMaxChannels][32];
 char        g_chat_show_key[25];
 char        g_chat_add_name[meshcore::kChannelLabelMax + 1];
 char        g_chat_add_key[64];
 char        g_chat_title[48];
 tm::SettingRow       g_chat_tab_rows[meshcore::kMaxChannels + 2];
-tm::SettingRow       g_chat_sub_rows[6];
+tm::SettingRow       g_chat_sub_rows[meshcore::kRegionListMax + 4];   // Default + No scope + 12 saved + Region
 tm::SettingsSection  g_om_sections[5];
 tm::SettingsSection  g_chat_sub_sections[1];
+
+// S552-H: the Chat list's region quick-set sheet and its "New region..." text field. File scope so the
+// captureless onTop hook and the Settings code can both clear them on any page change.
+bool        g_region_pick_open    = false;
+int         g_region_pick_channel = -1;
+int         g_region_pick_focus   = 0;
+int         g_region_pick_scroll  = 0;
+bool        g_region_edit_open    = false;
+int         g_region_edit_channel = -1;
 
 // S514/EST-447: the NODES list sub-page. Like the CHAT rows, it is rebuilt on every draw from the live table,
 // in the Nodes page's own order (favourites first, then most recently heard), so the list and the page agree.
@@ -1886,6 +1906,8 @@ int           g_confirm_channel = -1;
 // S534 round T: the pack row the OFF question names. A row's id is an INDEX into the discovered list, which is
 // stable while Settings is open (discovery only runs at begin()), but the name is what the user reads.
 int           g_confirm_pack = -1;
+// S552-H: the saved region the Remove sheet names, copied so it still names the right one if the list moves.
+char          g_confirm_region[meshcore::kScopeNameMax + 1] = "";
 char          g_confirm_title[48] = "Change the node name?";
 char          g_confirm_text[224] = "Other nodes will see the new name after the next advert";
 char          g_confirm_apply[16] = "Apply";
@@ -1937,6 +1959,52 @@ void fillStoredScope(int slot) {
                                   sizeof(g_chat_scope_text[0]));
 }
 
+// S552-H: the quiet scope label a Chat list card shows when the channel is not Default: "#si" for a
+// region, "no scope" for the explicit None mode, empty for Default (inherit).
+void chatScopeShortText(const char* stored, char* out, size_t cap) {
+    if (out == nullptr || cap == 0) return;
+    out[0] = 0;
+    const meshcore::ScopeMode mode = meshcore::scopeModeFor(stored);
+    if (mode == meshcore::ScopeMode::None) {
+        snprintf(out, cap, "no scope");
+    } else if (mode == meshcore::ScopeMode::Region) {
+        char canon[meshcore::kScopeNameMax + 1];
+        if (meshcore::scopeNameCanonical(stored, canon, (int)sizeof(canon)) > 0)
+            snprintf(out, cap, "#%s", canon);
+    }
+}
+
+// S552-H: the notice after a scope choice: "#general: scope #si" / "#general: no scope" /
+// "#general: scope default". The channel's own label is used as it is stored (hashtag names include '#').
+void chatScopeAppliedNotice(char* out, size_t cap, const char* channel, const char* setting) {
+    if (out == nullptr || cap == 0) return;
+    const char* name = (channel != nullptr && channel[0] != 0) ? channel : "Channel";
+    const meshcore::ScopeMode mode = meshcore::scopeModeFor(setting);
+    if (mode == meshcore::ScopeMode::Default) {
+        snprintf(out, cap, "%s: scope default", name);
+    } else if (mode == meshcore::ScopeMode::None) {
+        snprintf(out, cap, "%s: no scope", name);
+    } else {
+        char canon[meshcore::kScopeNameMax + 1];
+        if (meshcore::scopeNameCanonical(setting, canon, (int)sizeof(canon)) > 0)
+            snprintf(out, cap, "%s: scope #%s", name, canon);
+        else
+            snprintf(out, cap, "%s: scope default", name);
+    }
+}
+
+// S552-H: the ONE typed-region apply path (Settings > Chat > Region / scope and the Chat picker's
+// "New region..."). Validates with scopeNameCanonical, writes through the channel scope store (live
+// channel hash) and adds the canonical name to the saved list's front when it is not already there.
+bool chatApplyTypedRegion(int ch, const char* typed, char* canon_out, size_t canon_cap) {
+    char canon[meshcore::kScopeNameMax + 1];
+    if (ch < 0 || meshcore::scopeNameCanonical(typed, canon, (int)sizeof(canon)) <= 0) return false;
+    if (!om::mc::channelScopeSet((size_t)ch, canon)) return false;
+    (void)om::regions::add(canon);
+    if (canon_out != nullptr && canon_cap > 0) snprintf(canon_out, canon_cap, "%s", canon);
+    return true;
+}
+
 int buildChatSubRows() {
     int n = 0;
     switch (g_chat_sub) {
@@ -1967,14 +2035,35 @@ int buildChatSubRows() {
             g_chat_sub_header = "SEND SCOPE";
             snprintf(g_chat_title, sizeof(g_chat_title), "Region / scope");
             fillStoredScope(g_chat_channel);
-            const meshcore::ScopeMode mode =
-                meshcore::scopeModeFor(g_chat_scope_text[g_chat_channel >= 0 ? g_chat_channel : 0]);
+            // S552-H: read the RAW stored value for the current marker (the row text is "scope #si").
+            char stored[meshcore::kScopeNameMax + 1] = "";
+            if (g_chat_channel >= 0)
+                om::mc::channelScopeStored((size_t)g_chat_channel, stored, sizeof(stored));
+            const meshcore::ScopeMode mode = meshcore::scopeModeFor(stored);
+            char stored_canon[meshcore::kScopeNameMax + 1] = "";
+            bool stored_is_region = false;
+            if (mode == meshcore::ScopeMode::Region &&
+                meshcore::scopeNameCanonical(stored, stored_canon, (int)sizeof(stored_canon)) > 0)
+                stored_is_region = true;
             g_chat_sub_rows[n++] = tm::SettingRow(tm::SettingKind::Action, kChatSubScopeDefault, "Default",
                                                   mode == meshcore::ScopeMode::Default ? "now" : "");
             g_chat_sub_rows[n++] = tm::SettingRow(tm::SettingKind::Action, kChatSubScopeNone, "No scope",
                                                   mode == meshcore::ScopeMode::None ? "now" : "");
-            g_chat_sub_rows[n++] = tm::SettingRow(tm::SettingKind::Action, kChatSubScopeRegion, "Region",
-                                                  mode == meshcore::ScopeMode::Region ? "now" : "type a name");
+
+            const meshcore::RegionList& saved = om::regions::list();
+            bool matched_saved = false;
+            const int saved_n = saved.count > meshcore::kRegionListMax ? meshcore::kRegionListMax : saved.count;
+            for (int i = 0; i < saved_n; ++i) {
+                if (stored_is_region && strcmp(saved.name[i], stored_canon) == 0) matched_saved = true;
+                snprintf(g_region_row_labels[i], sizeof(g_region_row_labels[i]), "#%s", saved.name[i]);
+                g_chat_sub_rows[n++] = tm::SettingRow(
+                    tm::SettingKind::Action, (uint16_t)(kChatSubScopeSavedBase + i), g_region_row_labels[i],
+                    (stored_is_region && strcmp(saved.name[i], stored_canon) == 0) ? "now" : "");
+            }
+
+            g_chat_sub_rows[n++] = tm::SettingRow(
+                tm::SettingKind::Action, kChatSubScopeRegion, "Region",
+                (stored_is_region && !matched_saved) ? "now" : "type a name");
             break;
         }
         case ChatSub::AddKey: {
@@ -2267,6 +2356,25 @@ tm::Key mapKey(const bsp_input_event_t& ev) {
     }
 }
 
+// S552-H: the Tanmatsu BSP carries modifiers on NAVIGATION (bsp/input.h:229-233) and KEYBOARD
+// (bsp/input.h:235-239) events, but its Volume Down key is a GPIO interrupt whose event hardcodes
+// modifiers = 0 (badge_bsp_input.c:61). Ctrl itself arrives as scancode LEFTCTRL (badge_bsp_input.c:347-349;
+// release bit 0x80 from send_scancode_event at :114-119), so track Ctrl from that stream and keep it in
+// sync on keyboard events. Volume Down navigation events are deliberately NOT allowed to clear it.
+void trackCtrlModifier(const bsp_input_event_t& ev) {
+    if (ev.type == INPUT_EVENT_TYPE_SCANCODE) {
+        const uint16_t sc   = (uint16_t)ev.args_scancode.scancode;
+        const uint16_t base = (uint16_t)(sc & (uint16_t)~BSP_INPUT_SCANCODE_RELEASE_MODIFIER);
+        if (base == (uint16_t)BSP_INPUT_SCANCODE_LEFTCTRL)
+            g_ctrl_held = (sc & BSP_INPUT_SCANCODE_RELEASE_MODIFIER) == 0;
+    } else if (ev.type == INPUT_EVENT_TYPE_KEYBOARD) {
+        g_ctrl_held = (ev.args_keyboard.modifiers & BSP_INPUT_MODIFIER_CTRL) != 0;
+    } else if (ev.type == INPUT_EVENT_TYPE_NAVIGATION) {
+        if (ev.args_navigation.key != BSP_INPUT_NAVIGATION_KEY_VOLUME_DOWN)
+            g_ctrl_held = (ev.args_navigation.modifiers & BSP_INPUT_MODIFIER_CTRL) != 0;
+    }
+}
+
 void batteryStrings(char* out, size_t n, bool* charging) {
     *charging = g_batt.battery_available && g_batt.battery_charging;
     if (!g_batt.battery_available) {
@@ -2410,6 +2518,8 @@ extern "C" void app_main(void) {
     // where the migration rule runs: an existing identity with no mcrad keys gets exactly today's plan, 2-byte
     // path hash and CET, with no prompt.
     om::radiosettings::begin();
+    // S552-H: the saved region list (NVS mcch/regions); first start seeds si, eu, europe.
+    om::regions::begin();
     clearLauncherAutostart();   // Filip S499: no autostart, ever — every boot shows the menu
     // S516/EST-480: our "Wi-Fi at boot" choice. Off writes system/ntp=0 ONLY on a real difference (the
     // launcher already reads a missing key as off); On leaves the launcher's key alone. One log line either way.
@@ -3149,6 +3259,17 @@ extern "C" void app_main(void) {
         g_chat_sub_focus  = tm::settingsFirstFocusable(ss, n);
         g_chat_sub_scroll = 0;
     };
+    // S552-H: after a scope choice or a saved-region removal the list keeps its row position (clamped to
+    // what still exists) instead of jumping back to Default.
+    auto refreshChatScopeFocus = [&]() {
+        int n = 0;
+        const tm::SettingsSection* ss = chatSubSections(&n);
+        const int total = tm::settingsElementCount(ss, n);
+        if (g_chat_sub_focus < 0 || g_chat_sub_focus >= total)
+            g_chat_sub_focus = tm::settingsLastFocusable(ss, n);
+        g_chat_sub_scroll =
+            tm::settingsScrollFor(ss, n, g_chat_sub_focus, g_chat_sub_scroll, om::ui::kSetSubBodyH);
+    };
 
     // S514/EST-447: the NODES list sub-page. Its own two state variables, so closing it cannot disturb the
     // chat pages' focus/scroll (and vice versa); the frame's sub-page depth is shared, as it is for every page.
@@ -3230,11 +3351,13 @@ extern "C" void app_main(void) {
                 openChatList(ChatSub::AddKey);
                 return;
             case ChatField::ScopeRegion: {
-                char canon[meshcore::kScopeNameMax + 1];
-                if (g_chat_channel >= 0 &&
-                    meshcore::scopeNameCanonical(settings_draft, canon, sizeof(canon)) > 0 &&
-                    om::mc::channelScopeSet((size_t)g_chat_channel, canon)) {
-                    om::ui::noticeSet("Scope saved", 3000);
+                if (chatApplyTypedRegion(g_chat_channel, settings_draft, nullptr, 0)) {
+                    char msg[96];
+                    chatScopeAppliedNotice(msg, sizeof(msg),
+                                           g_chat_channel >= 0 ? om::mc::channelName((size_t)g_chat_channel)
+                                                               : "",
+                                           settings_draft);
+                    om::ui::noticeSet(msg, 3000);
                     g_chat_field = ChatField::None;
                     openChatList(ChatSub::Scope);
                 } else {
@@ -3390,6 +3513,24 @@ extern "C" void app_main(void) {
 
     auto chatSubAction = [&](uint16_t id) {
         const size_t ch = g_chat_channel >= 0 ? (size_t)g_chat_channel : 0;
+        // S552-H: a saved region row applies that region through the same channel-scope setter.
+        if (id >= kChatSubScopeSavedBase && id < kChatSubScopeSavedBase + meshcore::kRegionListMax) {
+            const int idx = (int)id - (int)kChatSubScopeSavedBase;
+            const meshcore::RegionList& saved = om::regions::list();
+            if (g_chat_channel >= 0 && idx < saved.count) {
+                const char* name = saved.name[idx];
+                if (om::mc::channelScopeSet(ch, name)) {
+                    char msg[96];
+                    chatScopeAppliedNotice(msg, sizeof(msg), om::mc::channelName(ch), name);
+                    om::ui::noticeSet(msg, 3000);
+                } else {
+                    om::ui::noticeSet("Scope not saved", 3000);
+                }
+                fillStoredScope(g_chat_channel);
+                refreshChatScopeFocus();
+            }
+            return;
+        }
         switch (id) {
             case kChatSubName:
                 openChatFieldPage(ChatField::Rename, om::mc::channelName(ch), "Channel name");
@@ -3420,12 +3561,12 @@ extern "C" void app_main(void) {
             case kChatSubScopeDefault:
                 if (om::mc::channelScopeSet(ch, "")) om::ui::noticeSet("Scope: default", 3000);
                 fillStoredScope(g_chat_channel);
-                openChatList(ChatSub::Scope);
+                refreshChatScopeFocus();
                 break;
             case kChatSubScopeNone:
                 if (om::mc::channelScopeSet(ch, meshcore::kScopeNone)) om::ui::noticeSet("Scope: none", 3000);
                 fillStoredScope(g_chat_channel);
-                openChatList(ChatSub::Scope);
+                refreshChatScopeFocus();
                 break;
             case kChatSubScopeRegion: {
                 char stored[meshcore::kScopeNameMax + 1] = "";
@@ -3452,6 +3593,81 @@ extern "C" void app_main(void) {
             default:
                 break;
         }
+    };
+
+    // ---- S552-H: the Chat list's region quick-set sheet and its New region text field ---------------------
+    auto regionPickClose = [&]() {
+        g_region_pick_open    = false;
+        g_region_pick_channel = -1;
+        g_region_pick_focus   = 0;
+        g_region_pick_scroll  = 0;
+    };
+    auto regionPickCount = [&]() -> int {
+        const meshcore::RegionList& saved = om::regions::list();
+        const int n = saved.count > meshcore::kRegionListMax ? meshcore::kRegionListMax : saved.count;
+        return 2 + n + 1;   // Default, No scope, saved..., New region...
+    };
+    auto regionPickClamp = [&]() {
+        const int count = regionPickCount();
+        int       max_scroll =
+            (count > kChatRegionPickVisibleRows) ? count - kChatRegionPickVisibleRows : 0;
+        if (g_region_pick_focus < 0) g_region_pick_focus = 0;
+        if (g_region_pick_focus >= count) g_region_pick_focus = count - 1;
+        if (g_region_pick_scroll < 0) g_region_pick_scroll = 0;
+        if (g_region_pick_scroll > max_scroll) g_region_pick_scroll = max_scroll;
+        if (g_region_pick_focus < g_region_pick_scroll) g_region_pick_scroll = g_region_pick_focus;
+        if (g_region_pick_focus >= g_region_pick_scroll + kChatRegionPickVisibleRows)
+            g_region_pick_scroll = g_region_pick_focus - kChatRegionPickVisibleRows + 1;
+        if (g_region_pick_scroll < 0) g_region_pick_scroll = 0;
+        if (g_region_pick_scroll > max_scroll) g_region_pick_scroll = max_scroll;
+    };
+    auto regionPickOpenFor = [&](int ch) {
+        regionPickClose();
+        if (ch < 0 || ch >= (int)om::mc::channelCount()) return;
+        g_region_pick_open    = true;
+        g_region_pick_channel = ch;
+        // Start on the row matching the channel's current setting; if the current region is not saved,
+        // fall back to Default.
+        int focus = 0;
+        char stored[meshcore::kScopeNameMax + 1] = "";
+        om::mc::channelScopeStored((size_t)ch, stored, sizeof(stored));
+        const meshcore::ScopeMode mode = meshcore::scopeModeFor(stored);
+        if (mode == meshcore::ScopeMode::None) {
+            focus = 1;
+        } else if (mode == meshcore::ScopeMode::Region) {
+            char canon[meshcore::kScopeNameMax + 1];
+            if (meshcore::scopeNameCanonical(stored, canon, (int)sizeof(canon)) > 0) {
+                const meshcore::RegionList& saved = om::regions::list();
+                const int n = saved.count > meshcore::kRegionListMax ? meshcore::kRegionListMax : saved.count;
+                for (int i = 0; i < n; ++i) {
+                    if (strcmp(saved.name[i], canon) == 0) {
+                        focus = 2 + i;
+                        break;
+                    }
+                }
+            }
+        }
+        g_region_pick_focus = focus;
+        regionPickClamp();
+    };
+    auto regionScopeEditOpen = [&](int ch) {
+        if (ch < 0 || ch >= (int)om::mc::channelCount()) return;
+        g_region_edit_open    = true;
+        g_region_edit_channel = ch;
+        char stored[meshcore::kScopeNameMax + 1] = "";
+        om::mc::channelScopeStored((size_t)ch, stored, sizeof(stored));
+        const char* initial =
+            meshcore::scopeModeFor(stored) == meshcore::ScopeMode::Region ? stored : "";
+        snprintf(settings_draft, sizeof(settings_draft), "%s", initial);
+        settings_draft_len    = strlen(settings_draft);
+        settings_draft_cursor = settings_draft_len;
+    };
+    auto regionScopeEditClose = [&]() {
+        g_region_edit_open    = false;
+        g_region_edit_channel = -1;
+        settings_draft[0]     = '\0';
+        settings_draft_len    = 0;
+        settings_draft_cursor = 0;
     };
 
     // S514/EST-447: Enter on a contact in the Remove-a-contact list. The NAME is copied now, under the lock,
@@ -4181,6 +4397,11 @@ extern "C" void app_main(void) {
                     else snprintf(preview, kChatPreview, "no messages yet");
                     row.body   = preview;
                     row.unread = unread > 0;
+                    // S552-H: the quiet number key (1..8) and the channel's scope label on the card.
+                    row.number = i + 1;
+                    char stored_scope[meshcore::kScopeNameMax + 1] = "";
+                    om::mc::channelScopeStored((size_t)i, stored_scope, sizeof(stored_scope));
+                    chatScopeShortText(stored_scope, row.scope, sizeof(row.scope));
                     if (sum.has) {
                         // S513/EST-430: a card's right-hand value is the newest message's LOCAL time (the ticket's
                         // HH:MM), not an age. The summary's ts is already our clock when it arrived (local_ts when
@@ -4228,6 +4449,75 @@ extern "C" void app_main(void) {
                     const int row   = (col == om::mc::kColChannels) ? chat_focus : chat_dm_focus;
                     chat_card_scroll[col] = om::mc::cardScroll(grid, count, row, chat_card_scroll[col]);
                     cv.scroll[col]        = chat_card_scroll[col];
+                }
+
+                // S552-H: the region quick-set sheet over the Chat list.
+                if (g_region_pick_open) {
+                    const int rch = g_region_pick_channel;
+                    if (rch < 0 || rch >= chans) {
+                        regionPickClose();
+                    } else {
+                        regionPickClamp();
+                        const meshcore::RegionList& saved = om::regions::list();
+                        const int saved_n =
+                            saved.count > meshcore::kRegionListMax ? meshcore::kRegionListMax : saved.count;
+                        char stored[meshcore::kScopeNameMax + 1] = "";
+                        om::mc::channelScopeStored((size_t)rch, stored, sizeof(stored));
+                        const meshcore::ScopeMode mode = meshcore::scopeModeFor(stored);
+                        char stored_canon[meshcore::kScopeNameMax + 1] = "";
+                        bool stored_is_region = false;
+                        if (mode == meshcore::ScopeMode::Region &&
+                            meshcore::scopeNameCanonical(stored, stored_canon, (int)sizeof(stored_canon)) > 0)
+                            stored_is_region = true;
+
+                        cv.region_pick_open = true;
+                        snprintf(cv.region_pick_title, sizeof(cv.region_pick_title), "Region / scope");
+                        int row_i = 0;
+                        auto add_pick_row = [&](const char* label, bool now) {
+                            if (row_i >= om::ui::kChatRegionPickRows) return;
+                            om::ui::ChatRegionPickRow& pr = cv.region_pick[row_i++];
+                            snprintf(pr.label, sizeof(pr.label), "%s", label);
+                            snprintf(pr.value, sizeof(pr.value), "%s", now ? "now" : "");
+                            pr.dim = false;
+                        };
+                        add_pick_row("Default", mode == meshcore::ScopeMode::Default);
+                        add_pick_row("No scope", mode == meshcore::ScopeMode::None);
+                        for (int i = 0; i < saved_n; ++i) {
+                            char label[sizeof(cv.region_pick[0].label)] = "";
+                            snprintf(label, sizeof(label), "#%s", saved.name[i]);
+                            add_pick_row(label, stored_is_region && strcmp(saved.name[i], stored_canon) == 0);
+                        }
+                        add_pick_row("New region...", false);
+                        cv.region_pick_count = row_i;
+                        cv.region_pick_focus = g_region_pick_focus;
+                        cv.region_pick_scroll = g_region_pick_scroll;
+                        const char* chname = om::mc::channelName((size_t)rch);
+                        if (cv.region_pick_count > om::ui::kChatRegionPickVisibleRows) {
+                            int last = g_region_pick_scroll + om::ui::kChatRegionPickVisibleRows;
+                            if (last > cv.region_pick_count) last = cv.region_pick_count;
+                            snprintf(cv.region_pick_sub, sizeof(cv.region_pick_sub), "%s · %d-%d of %d", chname,
+                                     g_region_pick_scroll + 1, last, cv.region_pick_count);
+                        } else {
+                            snprintf(cv.region_pick_sub, sizeof(cv.region_pick_sub), "%s", chname);
+                        }
+                    }
+                }
+
+                // S552-H: the New region text sheet over the Chat list.
+                if (g_region_edit_open) {
+                    const int ech = g_region_edit_channel;
+                    if (ech < 0 || ech >= chans) {
+                        regionScopeEditClose();
+                    } else {
+                        cv.scope_edit_open = true;
+                        snprintf(cv.scope_edit_title, sizeof(cv.scope_edit_title), "Region name");
+                        snprintf(cv.scope_edit_hint, sizeof(cv.scope_edit_hint),
+                                 "Region, #tag characters, 30 maximum; case matters");
+                        cv.scope_edit_text   = settings_draft;
+                        cv.scope_edit_len    = settings_draft_len;
+                        cv.scope_edit_cursor = settings_draft_cursor;
+                        cv.scope_edit_max    = meshcore::kScopeNameMax;
+                    }
                 }
             } else {
                 // The open view is one of two things: a channel's messages, or a DM thread's. Both go through the
@@ -4409,7 +4699,10 @@ extern "C" void app_main(void) {
             }
             om::ui::drawChat(g_screen, cv);
             // S524: the DM delete question is the app's shared confirm sheet, drawn over the Chat list.
-            if (settings_frame.confirmOpen() && g_confirm_target == ConfirmTarget::DeleteDmConversation) {
+            // S552-H: the saved-region removal question uses the same one sheet.
+            if (settings_frame.confirmOpen() &&
+                (g_confirm_target == ConfirmTarget::DeleteDmConversation ||
+                 g_confirm_target == ConfirmTarget::RemoveSavedRegion)) {
                 om::ui::SettingsView sv;
                 sv.confirm        = true;
                 sv.confirm_title  = g_confirm_title;
@@ -4887,6 +5180,17 @@ extern "C" void app_main(void) {
             return closed;           // the typed query is deliberately untouched
         }
         if (page == tm::Page::Chat) {
+            // S552-H: one level per press. The region picker or its New region field is an inner level
+            // over the list, so the Chat key closes that first and leaves the card focus where it was.
+            if (!chat_open && (g_region_pick_open || g_region_edit_open)) {
+                g_region_pick_open    = false;
+                g_region_pick_channel = -1;
+                g_region_pick_focus   = 0;
+                g_region_pick_scroll  = 0;
+                g_region_edit_open    = false;
+                g_region_edit_channel = -1;
+                return true;
+            }
             // S531 (Filip): one level per press. Scrolling the messages (the selection box, its menu or Info)
             // -> the FIRST press goes back to the text line only (= chatCloseSelection(), inlined: this hook
             // cannot capture); the next press closes the chat with it still selected; the next goes to the top.
@@ -5627,6 +5931,7 @@ extern "C" void app_main(void) {
         const bool drain_more = (s_pending_pos < s_pending_n);
         if (have_ev) {
             logInputEvent(ev);
+            trackCtrlModifier(ev);   // S552-H: Ctrl state before the volume-key branch decides brightness
             // ---- S515/EST-461 / S525: the power button and the screen state machine (core/screen_power.h).
             // A PRESS only remembers the time; a SHORT TAP toggles the screen on the RELEASE; a HOLD (250 ms)
             // calls PowerOff ONCE, performed by powerOffSequence() below. While OFF every KEY is SWALLOWED and
@@ -5702,7 +6007,23 @@ extern "C" void app_main(void) {
             // (the key-lock above swallows every key).
             if (tm::is_volume_key(k)) {
                 const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
-                if (tm::volume::volumeKeyActs(g_screen_power.off) && g_vol_gate.due(now_ms)) {
+                if (g_ctrl_held) {
+                    // S552-H: Ctrl + volume = screen brightness, the same row rule and coalesced save as
+                    // Settings > General > Screen brightness, no volume tick sound.
+                    if (tm::volume::volumeKeyActs(g_screen_power.off) && g_bright_gate.due(now_ms)) {
+                        const uint8_t cur = om::brightstore::value();
+                        const uint8_t next =
+                            tm::bright::step(cur, k == tm::Key::VolUp ? tm::bright::kStep : -tm::bright::kStep);
+                        om::brightstore::touch(now_ms);   // a clamp press re-arms the write window
+                        ESP_LOGI(TAG, "brightness key -> %u %%", (unsigned)next);
+                        if (next != cur) {
+                            om::brightstore::setLive(next, now_ms);
+                            applyScreenBrightness(next);
+                        }
+                        om::ui::brightnessPopupPress(now_ms, next);
+                        dirty = true;
+                    }
+                } else if (tm::volume::volumeKeyActs(g_screen_power.off) && g_vol_gate.due(now_ms)) {
                     const uint8_t cur  = om::soundstore::settings().volume;
                     const uint8_t next = tm::volume::step(cur, k == tm::Key::VolUp ? tm::volume::kStep
                                                                                   : -tm::volume::kStep);
@@ -6067,7 +6388,10 @@ extern "C" void app_main(void) {
                 } else if (page_now == tm::Page::Chat) {
                     // S524: the DM-delete confirm owns every key while it is up. It opens on Cancel, Left/Right
                     // move to Delete, Enter chooses, Esc cancels — the app's one sheet.
-                    if (settings_frame.confirmOpen() && g_confirm_target == ConfirmTarget::DeleteDmConversation) {
+                    // S552-H: the saved-region removal question uses the SAME sheet over the picker.
+                    if (settings_frame.confirmOpen() &&
+                        (g_confirm_target == ConfirmTarget::DeleteDmConversation ||
+                         g_confirm_target == ConfirmTarget::RemoveSavedRegion)) {
                         handled = true;
                         dirty   = true;
                         const tm::SetKey sk = (k == tm::Key::Enter) ? tm::SetKey::Enter
@@ -6076,7 +6400,8 @@ extern "C" void app_main(void) {
                                                : (k == tm::Key::Right) ? tm::SetKey::Right
                                                                        : tm::SetKey::None;
                         const tm::SettingsKeyResult r = tm::settingsKey(settings_frame, sk, nullptr, 0);
-                        if (r.event == tm::SettingsEvent::ConfirmApplied) {
+                        if (r.event == tm::SettingsEvent::ConfirmApplied &&
+                            g_confirm_target == ConfirmTarget::DeleteDmConversation) {
                             if (om::mc::dmSendingTo(g_confirm_pub)) {
                                 // One of OUR DMs to this peer is still waiting for its ACK / a retry: the
                                 // conversation must stay, because the next retry would recreate it.
@@ -6095,6 +6420,145 @@ extern "C" void app_main(void) {
                                 ESP_LOGI(TAG, "chat: DM conversation deleted (%u message(s), file %s)",
                                          (unsigned)removed, file_gone ? "deleted" : "NOT deleted");
                                 chat_dm_focus = 0;   // the thread is gone; the list re-clamps on the next draw
+                            }
+                        } else if (r.event == tm::SettingsEvent::ConfirmApplied &&
+                                   g_confirm_target == ConfirmTarget::RemoveSavedRegion) {
+                            if (om::regions::remove(g_confirm_region)) {
+                                char msg[80];
+                                snprintf(msg, sizeof(msg), "Removed #%s from saved regions", g_confirm_region);
+                                om::ui::noticeSet(msg, 3000);
+                            } else {
+                                om::ui::noticeSet("Saved region not removed", 3000);
+                            }
+                            g_confirm_region[0] = '\0';
+                            regionPickClamp();
+                        }
+                    } else if (g_region_edit_open) {
+                        // S552-H: the New region text sheet over the Chat list (same field rules as
+                        // Settings > Chat > Region / scope: canonical 1..30 chars, case matters).
+                        if (tm::is_symbol(k)) {
+                            // page keys fall through to the core route; leaving the page closes the sheet
+                        } else {
+                            handled = true;
+                            dirty   = true;
+                            const bool is_char = (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD);
+                            const char ch      = is_char ? (char)ev.args_keyboard.ascii : '\0';
+                            if (k == tm::Key::Esc) {
+                                const int ech = g_region_edit_channel;
+                                regionScopeEditClose();
+                                regionPickOpenFor(ech);
+                            } else if (k == tm::Key::Backspace) {
+                                om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
+                                                  settings_draft_cursor};
+                                if (om::text::backspace(de)) {
+                                    settings_draft_len    = de.len;
+                                    settings_draft_cursor = de.cursor;
+                                }
+                            } else if (k == tm::Key::Left || k == tm::Key::Right || k == tm::Key::Home ||
+                                       k == tm::Key::End) {
+                                om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
+                                                  settings_draft_cursor};
+                                if (k == tm::Key::Left) om::text::left(de);
+                                else if (k == tm::Key::Right) om::text::right(de);
+                                else if (k == tm::Key::Home) om::text::home(de);
+                                else om::text::end(de);
+                                settings_draft_cursor = de.cursor;
+                            } else if (k == tm::Key::Enter) {
+                                const int ech = g_region_edit_channel;
+                                if (chatApplyTypedRegion(ech, settings_draft, nullptr, 0)) {
+                                    char msg[96];
+                                    chatScopeAppliedNotice(msg, sizeof(msg),
+                                                           ech >= 0 ? om::mc::channelName((size_t)ech) : "",
+                                                           settings_draft);
+                                    om::ui::noticeSet(msg, 3000);
+                                    regionScopeEditClose();
+                                } else {
+                                    om::ui::noticeSet("Region: 1-30 chars, letters/digits - $ #", 3000);
+                                }
+                            } else if (is_char && fieldAllows(ChatField::ScopeRegion, ch)) {
+                                om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
+                                                  settings_draft_cursor};
+                                if (om::text::insertChar(de, ch, meshcore::kScopeNameMax)) {
+                                    settings_draft_len    = de.len;
+                                    settings_draft_cursor = de.cursor;
+                                }
+                            }
+                        }
+                    } else if (g_region_pick_open) {
+                        // S552-H: the region quick-set sheet owns the list keys while it is up. Page keys
+                        // still route away (the portal resets the sheet when the page changes).
+                        if (tm::is_symbol(k)) {
+                            // core's page switch wins
+                        } else {
+                            handled = true;
+                            dirty   = true;
+                            const int rch       = g_region_pick_channel;
+                            const int count     = regionPickCount();
+                            const int saved_n   = count - 3;   // Default, No scope, saved..., New region...
+                            if (k == tm::Key::Esc) {
+                                regionPickClose();
+                            } else if (k == tm::Key::Up) {
+                                if (g_region_pick_focus > 0) --g_region_pick_focus;
+                                regionPickClamp();
+                            } else if (k == tm::Key::Down) {
+                                if (g_region_pick_focus + 1 < count) ++g_region_pick_focus;
+                                regionPickClamp();
+                            } else if (k == tm::Key::Enter && rch >= 0 && rch < (int)om::mc::channelCount()) {
+                                if (g_region_pick_focus == 0) {
+                                    if (om::mc::channelScopeSet((size_t)rch, "")) {
+                                        char msg[96];
+                                        chatScopeAppliedNotice(msg, sizeof(msg), om::mc::channelName((size_t)rch), "");
+                                        om::ui::noticeSet(msg, 3000);
+                                    } else {
+                                        om::ui::noticeSet("Scope not saved", 3000);
+                                    }
+                                    regionPickClose();
+                                } else if (g_region_pick_focus == 1) {
+                                    if (om::mc::channelScopeSet((size_t)rch, meshcore::kScopeNone)) {
+                                        char msg[96];
+                                        chatScopeAppliedNotice(msg, sizeof(msg), om::mc::channelName((size_t)rch),
+                                                               meshcore::kScopeNone);
+                                        om::ui::noticeSet(msg, 3000);
+                                    } else {
+                                        om::ui::noticeSet("Scope not saved", 3000);
+                                    }
+                                    regionPickClose();
+                                } else if (g_region_pick_focus >= 2 && g_region_pick_focus < 2 + saved_n) {
+                                    const int idx = g_region_pick_focus - 2;
+                                    const meshcore::RegionList& saved = om::regions::list();
+                                    if (idx >= 0 && idx < saved.count) {
+                                        const char* name = saved.name[idx];
+                                        if (om::mc::channelScopeSet((size_t)rch, name)) {
+                                            char msg[96];
+                                            chatScopeAppliedNotice(msg, sizeof(msg),
+                                                                   om::mc::channelName((size_t)rch), name);
+                                            om::ui::noticeSet(msg, 3000);
+                                        } else {
+                                            om::ui::noticeSet("Scope not saved", 3000);
+                                        }
+                                        regionPickClose();
+                                    }
+                                } else {
+                                    // New region...: keep the channel and reuse the ChatField::ScopeRegion
+                                    // field rules on the Chat page.
+                                    regionPickClose();
+                                    regionScopeEditOpen(rch);
+                                }
+                            } else if (k == tm::Key::Backspace && rch >= 0 &&
+                                       g_region_pick_focus >= 2 && g_region_pick_focus < 2 + saved_n) {
+                                const int idx = g_region_pick_focus - 2;
+                                const meshcore::RegionList& saved = om::regions::list();
+                                if (idx >= 0 && idx < saved.count) {
+                                    snprintf(g_confirm_region, sizeof(g_confirm_region), "%s", saved.name[idx]);
+                                    g_confirm_target = ConfirmTarget::RemoveSavedRegion;
+                                    snprintf(g_confirm_title, sizeof(g_confirm_title), "Remove saved region");
+                                    snprintf(g_confirm_text, sizeof(g_confirm_text),
+                                             "Remove #%.30s from saved regions? Channels using it keep their setting.",
+                                             g_confirm_region);
+                                    snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Remove");
+                                    g_confirm_danger = false;
+                                    settings_frame.beginConfirm(g_region_pick_focus);   // Cancel focused first
+                                }
                             }
                         }
                     } else if (k == tm::Key::Backspace) {
@@ -6133,6 +6597,8 @@ extern "C" void app_main(void) {
                     // S513/EST-430: Up/Down move inside a column, Left/Right switch column (landing on the nearest
                     // row, clamped to that column's last card), and an empty column cannot take focus. All of that
                     // is core/chat_cards::cardMoveFocus — this only hands it the counts.
+                    const bool is_char = (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD);
+                    const char ch      = is_char ? (char)ev.args_keyboard.ascii : '\0';
                     const bool is_move = k == tm::Key::Up || k == tm::Key::Down || k == tm::Key::Left ||
                                          k == tm::Key::Right;
                     if (is_move) {
@@ -6186,6 +6652,37 @@ extern "C" void app_main(void) {
                         }
                         handled = true;
                         dirty   = true;
+                    } else if (is_char && ch >= '1' && ch <= '8') {
+                        // S552-H: 1..8 opens channel 1..8 in the channel column's drawing order, exactly
+                        // what Enter on that card does, and leaves the list focus on the card for Back.
+                        handled = true;
+                        const int n     = ch - '0';
+                        const int chans = (int)om::mc::channelCount();
+                        if (n <= chans) {
+                            chat_col        = om::mc::kColChannels;
+                            chat_focus      = n - 1;
+                            chat_dm_open    = false;
+                            chat_open       = true;
+                            chat_scroll     = 0;    // always opens at the newest message
+                            chatCloseSelection();   // a fresh chat starts with no box
+                            om::mc::noteChannelRead((uint8_t)chat_focus);
+                            dirty = true;
+                        } else {
+                            char msg[24];
+                            snprintf(msg, sizeof(msg), "No channel %d", n);
+                            om::ui::noticeSet(msg, 2000);
+                            dirty = true;
+                        }
+                    } else if (is_char && ch >= '0' && ch <= '9') {
+                        handled = true;   // 9 and 0 do nothing on the Chat list
+                    } else if (is_char && (ch == 'r' || ch == 'R')) {
+                        // S552-H: R on a focused CHANNEL card opens its region picker; DM cards do nothing.
+                        handled = true;
+                        if (chat_col == om::mc::kColChannels && chat_focus >= 0 &&
+                            chat_focus < (int)om::mc::channelCount()) {
+                            regionPickOpenFor(chat_focus);
+                            dirty = true;
+                        }
                     }
                     }   // S524: the else that holds the list's normal keys
                 } else if (page_now == tm::Page::Rptr) {
@@ -7096,6 +7593,19 @@ extern "C" void app_main(void) {
                                         om::ui::noticeSet("Channel not removed", 3000);
                                     }
                                     closeChatPage();
+                                } else if (g_confirm_target == ConfirmTarget::RemoveSavedRegion) {
+                                    // S552-H: remove the name from the saved list only; channels using it keep
+                                    // their scope. Refresh the scope page so the row and focus update.
+                                    if (om::regions::remove(g_confirm_region)) {
+                                        char msg[80];
+                                        snprintf(msg, sizeof(msg), "Removed #%s from saved regions",
+                                                 g_confirm_region);
+                                        om::ui::noticeSet(msg, 3000);
+                                    } else {
+                                        om::ui::noticeSet("Saved region not removed", 3000);
+                                    }
+                                    g_confirm_region[0] = '\0';
+                                    if (g_chat_sub == ChatSub::Scope) refreshChatScopeFocus();
                                 } else if (g_confirm_target == ConfirmTarget::ShowKey) {
                                     uint8_t key[meshcore::kKeyBytes];
                                     if (g_confirm_channel >= 0 &&
@@ -7455,27 +7965,52 @@ extern "C" void app_main(void) {
                         } else if (settings_frame.subPage() && g_chat_sub != ChatSub::None) {
                             // A chat LIST page (channel / scope / add-by-key): the frame's own row arithmetic
                             // through settingsSubPageKey, and the same event vocabulary as the root.
-                            tm::SetKey sk = tm::SetKey::None;
-                            if (k == tm::Key::Up) sk = tm::SetKey::Up;
-                            else if (k == tm::Key::Down) sk = tm::SetKey::Down;
-                            else if (k == tm::Key::Enter) sk = tm::SetKey::Enter;
-                            else if (k == tm::Key::Esc) sk = tm::SetKey::Esc;
-                            else if (own_settings_key) sk = tm::SetKey::Settings;
-
                             int sn = 0;
                             const tm::SettingsSection* ss = chatSubSections(&sn);
-                            const tm::SettingsKeyResult r =
-                                tm::settingsSubPageKey(settings_frame, sk, ss, sn, &g_chat_sub_focus,
-                                                       &g_chat_sub_scroll,
-                                                       om::ui::kSetSubBodyH);
-                            if (r.event == tm::SettingsEvent::CloseSubPage) {
-                                closeChatPage();
-                            } else if (r.event == tm::SettingsEvent::OpenSubPage ||
-                                       r.event == tm::SettingsEvent::ActionRow) {
-                                const tm::SettingRow* row = tm::settingsRowAt(ss, sn, r.row);
-                                if (row != nullptr) chatSubAction(row->id);
+                            if (k == tm::Key::Backspace && g_chat_sub == ChatSub::Scope) {
+                                // S552-H: Backspace on a saved region row asks once through the one confirm
+                                // sheet; Cancel is focused first and only the saved list changes.
+                                const tm::SettingRow* row = tm::settingsRowAt(ss, sn, g_chat_sub_focus);
+                                if (row != nullptr && row->id >= kChatSubScopeSavedBase &&
+                                    row->id < kChatSubScopeSavedBase + meshcore::kRegionListMax) {
+                                    const int idx = (int)row->id - (int)kChatSubScopeSavedBase;
+                                    const meshcore::RegionList& saved = om::regions::list();
+                                    if (idx < saved.count) {
+                                        snprintf(g_confirm_region, sizeof(g_confirm_region), "%s",
+                                                 saved.name[idx]);
+                                        g_confirm_target = ConfirmTarget::RemoveSavedRegion;
+                                        snprintf(g_confirm_title, sizeof(g_confirm_title),
+                                                 "Remove saved region");
+                                        snprintf(g_confirm_text, sizeof(g_confirm_text),
+                                                 "Remove #%.30s from saved regions? Channels using it keep their setting.",
+                                                 g_confirm_region);
+                                        snprintf(g_confirm_apply, sizeof(g_confirm_apply), "Remove");
+                                        g_confirm_danger = false;
+                                        settings_frame.beginConfirm(g_chat_sub_focus);   // Cancel focused first
+                                    }
+                                }
+                                dirty = true;
+                            } else {
+                                tm::SetKey sk = tm::SetKey::None;
+                                if (k == tm::Key::Up) sk = tm::SetKey::Up;
+                                else if (k == tm::Key::Down) sk = tm::SetKey::Down;
+                                else if (k == tm::Key::Enter) sk = tm::SetKey::Enter;
+                                else if (k == tm::Key::Esc) sk = tm::SetKey::Esc;
+                                else if (own_settings_key) sk = tm::SetKey::Settings;
+
+                                const tm::SettingsKeyResult r =
+                                    tm::settingsSubPageKey(settings_frame, sk, ss, sn, &g_chat_sub_focus,
+                                                           &g_chat_sub_scroll,
+                                                           om::ui::kSetSubBodyH);
+                                if (r.event == tm::SettingsEvent::CloseSubPage) {
+                                    closeChatPage();
+                                } else if (r.event == tm::SettingsEvent::OpenSubPage ||
+                                           r.event == tm::SettingsEvent::ActionRow) {
+                                    const tm::SettingRow* row = tm::settingsRowAt(ss, sn, r.row);
+                                    if (row != nullptr) chatSubAction(row->id);
+                                }
+                                dirty = true;
                             }
-                            dirty = true;
                         } else if (settings_frame.subPage()) {
                             // Defensive: a sub-page whose own state is not one of the known ones. The own
                             // key still returns to the Settings root; any other key is swallowed there.
@@ -8919,6 +9454,16 @@ extern "C" void app_main(void) {
             // ticket: "written at most once a minute and on leaving"). It is still only written when the view
             // moved, so opening and closing the page without touching it writes nothing.
             if (page_now == tm::Page::Map && core.router().current() != tm::Page::Map) saveMapLastView(true);
+            // S552-H: the Chat list's region picker and New region field belong to the Chat page; any
+            // other way off the page must not leave either half-open for the next visit.
+            if (page_now == tm::Page::Chat && core.router().current() != tm::Page::Chat) {
+                g_region_pick_open    = false;
+                g_region_pick_channel = -1;
+                g_region_pick_focus   = 0;
+                g_region_pick_scroll  = 0;
+                g_region_edit_open    = false;
+                g_region_edit_channel = -1;
+            }
             // S529 M1: every ENTRY to RPTR starts the LIST at row 0 — focus and the page-local scroll. This
             // catches every door (symbol keys, Launcher, router history) after the switch and before the draw.
             // Map › Manage raises the keep-flag because landing on a named repeater is its whole purpose.

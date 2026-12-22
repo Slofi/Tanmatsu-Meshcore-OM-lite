@@ -65,6 +65,21 @@ struct ChatRowView {
     char        right[8] = "";     // the newest message's local HH:MM (list), or the age (messages)
     bool        outgoing = false;
     bool        unread = false;
+    // S552-H: the Chat list's quiet number key hint (1..8, channel cards only) and the channel's scope
+    // label ("#si" / "no scope"; empty for Default and for DM cards).
+    int         number = 0;
+    char        scope[40] = "";
+};
+
+// S552-H: the region picker sheet over the Chat list. Rows: Default, No scope, the saved regions (leading
+// '#'), New region... The sheet shows at most kChatRegionPickVisibleRows at once and scrolls with focus.
+constexpr int kChatRegionPickRows        = 16;   // 2 + kRegionListMax(12) + 1, with one spare
+constexpr int kChatRegionPickVisibleRows = 9;
+
+struct ChatRegionPickRow {
+    char label[36] = "";
+    char value[8] = "";   // "now" on the row matching the channel's current setting
+    bool dim = false;
 };
 
 struct ChatView {
@@ -161,6 +176,22 @@ struct ChatView {
     InfoRow    info[kMaxInfoRows];
     char       info_title[40] = "";
     char       info_sub[48] = "";
+
+    // ---- S552-H: the Chat list's region quick-set sheet and the New region text sheet
+    bool              region_pick_open = false;
+    int               region_pick_focus = 0;
+    int               region_pick_scroll = 0;
+    int               region_pick_count = 0;
+    char              region_pick_title[40] = "";
+    char              region_pick_sub[64] = "";
+    ChatRegionPickRow region_pick[kChatRegionPickRows];
+    bool        scope_edit_open = false;
+    char        scope_edit_title[32] = "";
+    char        scope_edit_hint[64] = "";
+    const char* scope_edit_text = "";
+    size_t      scope_edit_len = 0;
+    size_t      scope_edit_cursor = 0;
+    size_t      scope_edit_max = 0;
 
     // ---- chrome
     const char* clock = "--:--:--";

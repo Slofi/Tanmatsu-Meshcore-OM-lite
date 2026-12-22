@@ -1327,7 +1327,8 @@ def card_grid(box, gutter, header_h, card_h, gap):
                 visible=max(1, ((y1 - y0) - header_h + gap) // (card_h + gap)))
 
 
-def draw_channel_card(d, g, col, row, scroll, name, preview, stamp, unread, focused):
+def draw_channel_card(d, g, col, row, scroll, name, preview, stamp, unread, focused,
+                      number=0, scope=''):
     x = g['col_x'][col]
     y = g['cards_y'] + (row - scroll) * (g['card_h'] + g['gap'])
     w, h = g['col_w'], g['card_h']
@@ -1339,7 +1340,16 @@ def draw_channel_card(d, g, col, row, scroll, name, preview, stamp, unread, focu
         name_col = P['Ink']
 
     fn = font(FONT_SANS, TM['f_row'])
-    text(d, (x + 12, y + 9), name, fn, name_col)
+    fh = font(FONT_SANS, TM['f_hint'])
+    num_w = 16 if number else 0
+    # S552-H: the quiet key number at the left edge, then the name; a non-Default scope sits at the right
+    # end before the unread badge.
+    if number:
+        text(d, (x + 12, y + 9 + TM['f_row'] // 2 + 1), str(number), fh, P['Dim'], anchor='lm')
+    text(d, (x + 12 + num_w, y + 9), name, fn, name_col)
+    if scope:
+        badge_w = 26 if unread else 0
+        text(d, (x + w - 12 - badge_w, y + 9 + TM['f_row'] // 2 + 1), scope, fh, P['Dim'], anchor='rm')
     if unread:
         fb = font(FONT_MONO, 11)
         label = str(min(unread, 9))
@@ -1438,6 +1448,92 @@ def chat_dm_column():
 
     hint_bar(d, 'chat', [('Enter', 'open'), ('esc', 'back'), ('↑↓', 'move'), ('←→', 'column')])
     return save(img, '2026-11-18-chat-dm-column.png')
+
+
+# ---------------------------------------------------------------------------- S552-H: number keys + regions
+S552H_CHANNELS = [
+    # name, preview, local HH:MM, unread, number key, scope label
+    ('test-a', 'TEST-A1: morning, radio check', '09:12', 1, 1, '#si'),
+    ('test-b', 'LOCAL-KB: history save check', '09:41', 0, 2, '#europe'),
+    ('public', 'no messages yet', '', 0, 3, ''),
+]
+S552H_DMS = [
+    ('Alpha', 'see you at the repeater at six', '09:48', 0),
+    ('Mira', 'got the map pack, thanks', '09:31', 0),
+]
+
+
+def _s552h_chat_list_base(d, focus_col=0, focus_row=1):
+    """Shared Chat list render for the S552-H previews: numbers on channel cards, scope labels, DM cards."""
+    W, H, pad = TM['W'], TM['H'], TM['pad']
+    status_bar(d)
+    y = TM['status_h']
+    text(d, (pad, y + TM['head_h'] // 2), 'Chat', font(FONT_SANS, TM['f_title']), P['Ink'], anchor='lm')
+    text(d, (W - pad, y + TM['head_h'] // 2), '3 channels · 1 unread · 2 DM threads',
+         font(FONT_MONO, TM['f_meta']), P['Dimmer'], anchor='rm')
+    hline(d, 0, W, y + TM['head_h'], P['Line'])
+
+    g = card_grid((pad, y + TM['head_h'], W - pad, H - TM['hint_h']),
+                  TM['card_gutter'], TM['card_header_h'], TM['card_h'], TM['card_gap'])
+    fh = font(FONT_SANS, TM['f_meta'])
+    text(d, (g['col_x'][0], g['y0'] + 7), 'Channels', fh, P['Dimmer'])
+    text(d, (g['col_x'][1], g['y0'] + 7), 'Direct messages', fh, P['Dimmer'])
+
+    for i, (name, preview, stamp, unread, number, scope) in enumerate(S552H_CHANNELS):
+        draw_channel_card(d, g, 0, i, 0, name, preview, stamp, unread,
+                          focused=(focus_col == 0 and focus_row == i), number=number, scope=scope)
+    for i, (name, preview, stamp, unread) in enumerate(S552H_DMS):
+        draw_channel_card(d, g, 1, i, 0, name, preview, stamp, unread,
+                          focused=(focus_col == 1 and focus_row == i))
+    return g
+
+
+def s552h_chat_list():
+    """S552-H: the Chat list with 1..8 key numbers on channel cards and scope labels (#si/#europe)."""
+    img, d = new_screen()
+    _s552h_chat_list_base(d)
+    hint_bar(d, 'chat', [('Enter', 'open'), ('esc', 'back'), ('↑↓', 'move'), ('←→', 'column'),
+                         ('r', 'region')])
+    return save(img, 'S552-H-chat-list.png')
+
+
+def s552h_region_picker():
+    """S552-H: the region quick-set sheet over the Chat list (R on a focused channel card)."""
+    img, d = new_screen()
+    _s552h_chat_list_base(d)
+    W, H = TM['W'], TM['H']
+    for y in range(0, H, 2):
+        d.rectangle([0, y, W - 1, y], fill=P['Bg'])
+
+    rows = [('Default', ''), ('No scope', ''), ('#si', 'now'), ('#eu', ''), ('#europe', ''),
+            ('New region...', '')]
+    pad, head_h, row_h = 16, 56, 30
+    sheet_w = 620
+    sheet_h = 2 * pad + head_h + len(rows) * row_h
+    x0 = (W - sheet_w) // 2
+    x1 = x0 + sheet_w
+    y0 = H - TM['hint_h'] - 8 - sheet_h
+    plate(d, [x0, y0, x1 - 1, y0 + sheet_h - 1], P['Panel'], P['Acc'], r=0, w=2)
+    text(d, (x0 + 20, y0 + pad + 17), 'Region / scope', font(FONT_SANS, TM['f_title']), P['Ink'], anchor='lm')
+    text(d, (x0 + 20, y0 + pad + 34 + 11), 'test-b', font(FONT_SANS, TM['f_meta']), P['Dim'], anchor='lm')
+    hline(d, x0 + 1, x1 - 1, y0 + pad + head_h - 1, P['Line'])
+
+    ry = y0 + pad + head_h
+    for i, (label, value) in enumerate(rows):
+        focused = (i == 2)
+        if focused:
+            d.rectangle([x0 + 8, ry + 1, x1 - 8 - 1, ry + row_h - 3 - 1], fill=P['SelBg'])
+            d.rectangle([x0 + 8, ry + 1, x1 - 8 - 1, ry + row_h - 3 - 1], outline=P['Acc'], width=TM['ring_w'])
+        text(d, (x0 + 24, ry + row_h // 2), label, font(FONT_SANS, TM['f_row']),
+             P['AccInk'] if focused else P['Ink'], anchor='lm')
+        if value:
+            text(d, (x1 - 24, ry + row_h // 2), value, font(FONT_SANS, TM['f_hint']), P['Dim'], anchor='rm')
+        if i + 1 < len(rows):
+            hline(d, x0 + 8, x1 - 8, ry + row_h - 1, P['RowLine'])
+        ry += row_h
+
+    hint_bar(d, 'chat', [('↑↓', 'move'), ('Enter', 'apply'), ('backspace', 'remove'), ('esc', 'close')])
+    return save(img, 'S552-H-region-picker.png')
 
 
 # ---------------------------------------------------------------------------------------------- map
@@ -4216,7 +4312,9 @@ def splash(now=1100, status='Opening the map...'):
 RENDERERS = dict(chat_select=chat_select, chat_msg_menu=chat_msg_menu, chat_msg_info=chat_msg_info, map_nodes_z12=map_nodes_z12, map_nodes_z14=map_nodes_z14, nodes_views=nodes_views, nodes_hints=nodes_hints, nodes_sd_wording=nodes_sd_wording, node_menu_radio=node_menu_radio, launcher=launcher, nodes_fresh=nodes_fresh, hint_dots=hint_dots, menu=menu, nodes=nodes, nodes_search=nodes_search,
                  nodes_favourites=nodes_favourites, node_trace=node_trace, chat=chat, chat2=chat_cards,
                  chat_emoji=chat_emoji,
-                 chat_dm=chat_dm_column, chat_meta=chat_meta, dm_enter=dm_enter, map=map_page, rptr=rptr, rptr_list=rptr_list, rptr_status=rptr_status, rptr_settings=rptr_settings,
+                 chat_dm=chat_dm_column, chat_meta=chat_meta, dm_enter=dm_enter,
+                 s552h_chat_list=s552h_chat_list, s552h_region_picker=s552h_region_picker,
+                 map=map_page, rptr=rptr, rptr_list=rptr_list, rptr_status=rptr_status, rptr_settings=rptr_settings,
                  rptr_confirm=rptr_confirm, settings=settings,
                  settings_general=settings_general, settings_wifi=settings_wifi, settings_omlite=settings_omlite,
                  settings_opstoc=settings_opstoc, settings_chat=settings_chat,

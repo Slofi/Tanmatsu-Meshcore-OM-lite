@@ -47,6 +47,8 @@ idf_component_register(
         "message_led.cpp"
         # S525 r6: the screen brightness' one NVS byte (rule in core/brightness.h).
         "bright_store.cpp"
+        # S552-H: the saved region list's one NVS key (rules in core/region_list.*).
+        "region_store.cpp"
         # S526 rC: the REAL Wi-Fi probe task behind the status bar's Wi-Fi icon (rule in core/status_bar.h).
         "wifi_status.cpp"
         # S535 round V: the external GPS — UART1 on CATT/EXP pins, USB host/VCP, one mutex-protected snapshot, clock.

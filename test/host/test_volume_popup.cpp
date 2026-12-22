@@ -102,6 +102,20 @@ void test_popup_text() {
   CHECK_EQ(y, 390);
   // The message pop-up is at most 150 px tall and centred, so its lowest edge is 315: the two fit.
   CHECK(y > 315);
+
+  // S552-H: the same plate shows Ctrl + volume brightness, never Sound off/Muted.
+  tm::volume::popupText(t, sizeof(t), 70, true, tm::volume::PopupKind::Brightness);
+  CHECK_STR(t, "Brightness 70 %");
+  tm::volume::popupText(t, sizeof(t), 10, false, tm::volume::PopupKind::Brightness);
+  CHECK_STR(t, "Brightness 10 %");
+  tm::volume::VolumePopup bp;
+  bp.pressBrightness(1000, 70);
+  CHECK(bp.visible);
+  CHECK_EQ(bp.level, 70);
+  CHECK(bp.kind == tm::volume::PopupKind::Brightness);
+  bp.press(2000, 40);   // a normal volume press switches the label back
+  CHECK(bp.kind == tm::volume::PopupKind::Volume);
+  CHECK_EQ(bp.level, 40);
 }
 
 // ---------------------------------------------------------------------------- 3. coalesced NVS write

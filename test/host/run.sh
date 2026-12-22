@@ -86,6 +86,7 @@ SPLIT="$(mktemp /tmp/tm-msg-split.XXXXXX)"
 LIMITS="$(mktemp /tmp/tm-msg-limits.XXXXXX)"
 COUNTER="$(mktemp /tmp/tm-msg-counter.XXXXXX)"
 OUTBOX="$(mktemp /tmp/tm-msg-outbox.XXXXXX)"
+REGIONS="$(mktemp /tmp/tm-region-list.XXXXXX)"
 GPS="$(mktemp /tmp/tm-gps.XXXXXX)"
 SPLASH="$(mktemp /tmp/tm-boot-splash.XXXXXX)"
 WELCOME="$(mktemp /tmp/tm-welcome.XXXXXX)"
@@ -93,7 +94,7 @@ RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$GPS" "$SPLASH" "$WELCOME" "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$REGIONS" "$GPS" "$SPLASH" "$WELCOME" "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -563,6 +564,17 @@ ASAN_OPTIONS=detect_leaks=1 "$NODEOPSASAN"
     test_volume_popup.cpp \
     -o "$VOLUME"
 "$VOLUME"
+
+# SAVED REGIONS (S552-H): the quick-set list behind the Chat page picker and Settings > Chat > Region /
+# scope. Seed si/eu/europe, add newest-first, dedupe after canonicalisation, case matters, cap 12 drops the
+# oldest, remove keeps the rest, comma serialize/decode round-trip.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_region_list.cpp \
+    ../../core/region_list.cpp ../../core/channel_scope.cpp ../../core/mc_wire.cpp \
+    ../../core/mc_crypto_psa.cpp \
+    -lmbedcrypto \
+    -o "$REGIONS"
+"$REGIONS"
 
 # SCREEN BRIGHTNESS (S525 r6): the Settings › General row's pure rule — 10 % steps clamped 10..100 (never 0,
 # which would look like screen-off), Enter's wrap 100 -> 10, an ABSENT key giving today's 100 %, a stored 0/250

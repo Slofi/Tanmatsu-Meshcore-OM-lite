@@ -51,10 +51,20 @@ constexpr int kPopupGapAboveBar = 12;
 // One press: the row's clamped step.
 inline uint8_t step(uint8_t current, int delta) { return soundcfg::stepVolume(current, delta); }
 
+// S552-H: the same plate also serves Ctrl + volume = screen brightness. One slot, one look, a different
+// label; the volume tick sound is never played for the brightness kind. Default Volume keeps every older
+// caller and test unchanged.
+enum class PopupKind : uint8_t { Volume = 0, Brightness };
+
 // What the pop-up says. "Sound off" WINS over "Muted": the master switch is the bigger fact, and the bar
-// still shows the level the volume key just changed.
-inline void popupText(char* out, size_t cap, uint8_t level, bool master_on) {
+// still shows the level the volume key just changed. Brightness ignores the sound master entirely.
+inline void popupText(char* out, size_t cap, uint8_t level, bool master_on,
+                      PopupKind kind = PopupKind::Volume) {
   if (out == nullptr || cap == 0) return;
+  if (kind == PopupKind::Brightness) {
+    snprintf(out, cap, "Brightness %u %%", (unsigned)level);
+    return;
+  }
   if (!master_on)
     snprintf(out, cap, "Sound off");
   else if (level == 0)
@@ -76,15 +86,23 @@ inline void popupRect(int screen_w, int screen_h, int hint_h, int* x, int* y) {
 // The live pop-up. `until_ms` is an esp_timer millisecond count; the comparison is a signed difference so
 // the 32-bit wrap is measured correctly.
 struct VolumePopup {
-  bool     visible  = false;
-  uint32_t until_ms = 0;
-  uint8_t  level    = 0;
+  bool      visible  = false;
+  uint32_t  until_ms = 0;
+  uint8_t   level    = 0;
+  PopupKind kind     = PopupKind::Volume;
 
   // Every press re-arms the 1.5 s and redraws, even at a clamp (no change in level).
-  void press(uint32_t now_ms, uint8_t new_level) {
+  void pressKind(uint32_t now_ms, uint8_t new_level, PopupKind new_kind) {
     visible  = true;
     until_ms = now_ms + kPopupMs;
     level    = new_level;
+    kind     = new_kind;
+  }
+  void press(uint32_t now_ms, uint8_t new_level) {
+    pressKind(now_ms, new_level, PopupKind::Volume);
+  }
+  void pressBrightness(uint32_t now_ms, uint8_t new_level) {
+    pressKind(now_ms, new_level, PopupKind::Brightness);
   }
 
   bool showing(uint32_t now_ms) const {

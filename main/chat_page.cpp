@@ -27,10 +27,32 @@ void drawChatCard(Screen& s, const ChatRowView& r, const mc::CardRect& rect, boo
     const int pad  = 12;
     const int x0   = rect.x + pad;
     const int x1   = rect.x + rect.w - pad;
-    const int name_w = x1 - x0 - (r.unread ? 26 : 0);   // the badge owns the right end of the first line
+    const int badge_w = r.unread ? 26 : 0;   // the badge owns the right end of the first line
+    const int num_w   = r.number > 0 ? 16 : 0;   // S552-H: the quiet "1".."8" at the card's left edge
+    const Font* hf    = fontFor(Face::Hint);
+    int scope_w = 0;
+    if (r.scope[0] != '\0') {
+        scope_w = (hf != nullptr && hf->ready()) ? hf->textWidth(r.scope) + 8
+                                                 : (int)strlen(r.scope) * 6 + 8;
+    }
+    int name_w = x1 - x0 - num_w - badge_w - scope_w;
+    // If a very long scope would squeeze the channel name to nothing, drop the scope label from this
+    // card rather than hiding the name (the scope is still on the picker and in the open chat).
+    if (scope_w > 0 && name_w < 70) {
+        scope_w = 0;
+        name_w  = x1 - x0 - num_w - badge_w;
+    }
 
-    drawTextClipped(s, Face::Row, x0, textBaseline(s, Face::Row, rect.y + 6, 28), name_w, r.title,
+    if (r.number > 0) {
+        char num[12];
+        snprintf(num, sizeof(num), "%d", r.number);
+        drawText(s, Face::Hint, x0, textBaseline(s, Face::Hint, rect.y + 6, 28), num, kDim);
+    }
+    drawTextClipped(s, Face::Row, x0 + num_w, textBaseline(s, Face::Row, rect.y + 6, 28), name_w, r.title,
                     focused ? (uint16_t)kAccInk : (uint16_t)kInk);
+    if (scope_w > 0) {
+        drawTextRight(s, Face::Hint, x1 - badge_w, textBaseline(s, Face::Hint, rect.y + 6, 28), r.scope, kDim);
+    }
 
     if (r.unread) {
         // the L2's unread badge, unchanged: a filled red disc with the count, at the card's top-right
@@ -272,6 +294,56 @@ void drawChat(Screen& s, const ChatView& v) {
         if (v.dm_count == 0)
             drawText(s, Face::Body, g.col_x[mc::kColDms] + 12, textBaseline(s, Face::Body, g.cards_y, 24),
                      "No direct messages yet", kDim);
+
+        // S552-H: the region quick-set sheet. Same bottom-sheet look as the Chat menu/Info; the visible
+        // slice follows region_pick_scroll and the focused row carries the gold ring.
+        if (v.region_pick_open && v.region_pick_count > 0) {
+            SheetLine lines[kChatRegionPickVisibleRows];
+            const int count = v.region_pick_count > kChatRegionPickRows ? kChatRegionPickRows
+                                                                        : v.region_pick_count;
+            int       scroll = v.region_pick_scroll;
+            const int max_scroll = (count > kChatRegionPickVisibleRows) ? count - kChatRegionPickVisibleRows : 0;
+            if (scroll < 0) scroll = 0;
+            if (scroll > max_scroll) scroll = max_scroll;
+            int shown = count - scroll;
+            if (shown > kChatRegionPickVisibleRows) shown = kChatRegionPickVisibleRows;
+            for (int i = 0; i < shown; ++i) {
+                const ChatRegionPickRow& r = v.region_pick[scroll + i];
+                lines[i].label   = r.label;
+                lines[i].value   = r.value;
+                lines[i].dim     = r.dim;
+                lines[i].focused = (scroll + i == v.region_pick_focus);
+            }
+            drawChatSheet(s, v.region_pick_title, v.region_pick_sub, lines, shown, 16, 56, 30);
+        }
+
+        // S552-H: the New region text sheet (the same shared field painter the Settings scope page uses).
+        if (v.scope_edit_open) {
+            const int sheet_w = 620;
+            const int sheet_h = 190;
+            const int x0      = (W - sheet_w) / 2;
+            int       y0      = H - kTmHintH - 8 - sheet_h;
+            if (y0 < 4) y0 = 4;
+            for (int y = 0; y < H; y += 2) s.fillRect(0, y, W, 1, kBg);
+            s.fillRect(x0, y0, sheet_w, sheet_h, kPanel);
+            s.frame(x0, y0, sheet_w, sheet_h, 2, kAcc);
+            drawTextClipped(s, Face::Title, x0 + 20, textBaseline(s, Face::Title, y0 + 16, 34), sheet_w - 40,
+                            v.scope_edit_title, kInk);
+            const int fx = x0 + 20;
+            const int fy = y0 + 66;
+            const int fw = sheet_w - 40;
+            const int fh = 52;
+            s.fillRect(fx, fy, fw, fh, kFieldBg);
+            s.frame(fx, fy, fw, fh, 2, kAcc);
+            drawTextField(s, Face::Row, fx + 14, fy, fh, fw - 28, v.scope_edit_text, v.scope_edit_cursor,
+                          kInk, false);
+            char count[32];
+            snprintf(count, sizeof(count), "%u / %u", (unsigned)v.scope_edit_len,
+                     (unsigned)v.scope_edit_max);
+            drawText(s, Face::Meta, fx + 4, textBaseline(s, Face::Meta, fy + fh + 10, 24), count, kDim);
+            drawTextClipped(s, Face::Meta, fx + 4, textBaseline(s, Face::Meta, fy + fh + 38, 24), fw - 8,
+                            v.scope_edit_hint, kDimmer);
+        }
     }
 
     // ======================================================================================= one chat
@@ -469,7 +541,12 @@ void drawChat(Screen& s, const ChatView& v) {
     }
 
     // S516/EST-478: Settings is the diamond in the page-key cluster; the old `, settings` chip is gone.
-    static const HintItem hints_list[] = {{"Enter", "open"}, {"esc", "back"}, {"up/dn", "move"}, {"l/r", "column"}};
+    // S552-H: the channel column adds R = region quick-set; the number hints live on the cards themselves.
+    static const HintItem hints_list[] = {{"Enter", "open"}, {"esc", "back"}, {"up/dn", "move"},
+                                          {"l/r", "column"}, {"r", "region"}};
+    static const HintItem hints_region_pick[] = {{"up/dn", "move"}, {"Enter", "apply"},
+                                                 {"backspace", "remove"}, {"esc", "close"}};
+    static const HintItem hints_scope_edit[] = {{"type", "write"}, {"Enter", "apply"}, {"esc", "back"}};
     // S524: a focused DM card can be deleted with Backspace; the channel column has no delete, so it keeps the
     // normal bar. Same chip style as the rest. S524 r2: the `l/r column` chip belongs here too; this page has the
     // full bar since EST-482, so all five fit and none may be dropped.
@@ -500,10 +577,14 @@ void drawChat(Screen& s, const ChatView& v) {
     // A DM thread types and sends exactly like a channel (EST-439), so the two open states share one hint bar.
     if (picker_open)
         drawEmojiHintBar(s, tm::Page::Chat);
+    else if (!v.open && v.scope_edit_open)
+        drawHintBar(s, tm::Page::Chat, hints_scope_edit, 3);
+    else if (!v.open && v.region_pick_open)
+        drawHintBar(s, tm::Page::Chat, hints_region_pick, 4);
     else if (!v.open && v.focus_col == mc::kColDms && v.dm_count > 0)
         drawHintBar(s, tm::Page::Chat, hints_list_dm, 5);
     else if (!v.open)
-        drawHintBar(s, tm::Page::Chat, hints_list, 4);
+        drawHintBar(s, tm::Page::Chat, hints_list, 5);
     else if (v.info_open)
         drawHintBar(s, tm::Page::Chat, hints_info, 1);
     else if (v.menu_open)

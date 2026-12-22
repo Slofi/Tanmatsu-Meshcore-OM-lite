@@ -153,13 +153,14 @@ bool                    g_volume_master_on = true;
 void drawVolumePopup(Screen& s) {
     int x = 0, y = 0;
     tm::volume::popupRect(kTmW, kTmH, kTmHintH, &x, &y);
+    const bool bright = (g_volume.kind == tm::volume::PopupKind::Brightness);
+    const bool lit    = bright || g_volume_master_on;
     drawRoundedRect(s, x, y, tm::volume::kPopupW, tm::volume::kPopupH, 8, kPanel2);
-    s.frame(x, y, tm::volume::kPopupW, tm::volume::kPopupH, 2, g_volume_master_on ? kAcc : kLine);
+    s.frame(x, y, tm::volume::kPopupW, tm::volume::kPopupH, 2, lit ? kAcc : kLine);
 
     char text[32];
-    tm::volume::popupText(text, sizeof(text), g_volume.level, g_volume_master_on);
-    drawText(s, Face::Title, x + 18, textBaseline(s, Face::Title, y + 4, 26), text,
-             g_volume_master_on ? kInk : kDim);
+    tm::volume::popupText(text, sizeof(text), g_volume.level, g_volume_master_on, g_volume.kind);
+    drawText(s, Face::Title, x + 18, textBaseline(s, Face::Title, y + 4, 26), text, lit ? kInk : kDim);
 
     const int bx = x + 18;
     const int by = y + tm::volume::kPopupH - 18;
@@ -167,7 +168,7 @@ void drawVolumePopup(Screen& s) {
     const int bh = 8;
     s.fillRect(bx, by, bw, bh, kLine);
     const int fill = bw * (int)tm::volume::barPercent(g_volume.level) / 100;
-    if (fill > 0) s.fillRect(bx, by, fill, bh, g_volume_master_on ? kAcc : kDim);
+    if (fill > 0) s.fillRect(bx, by, fill, bh, lit ? kAcc : kDim);
     s.frame(bx, by, bw, bh, 1, kLine);
 }
 
@@ -332,6 +333,11 @@ bool statusIconsNeedsRepaint() {
 void volumePopupPress(uint32_t now_ms, uint8_t level, bool master_on) {
     g_volume.press(now_ms, level);
     g_volume_master_on = master_on;
+}
+
+void brightnessPopupPress(uint32_t now_ms, uint8_t level) {
+    g_volume.pressBrightness(now_ms, level);
+    g_volume_master_on = true;   // brightness is never "Sound off"
 }
 
 bool volumePopupTick(uint32_t now_ms) {
