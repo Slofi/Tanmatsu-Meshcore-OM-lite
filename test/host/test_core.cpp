@@ -754,6 +754,37 @@ void test_beacon_roundtrips() {
   CHECK_EQ(mv, 7);
 }
 
+// S552 M3a: after Stop, a page key's router answer is OfferStart and the core reports it through lastRoute();
+// the shell can then start the module and route to the requested page. Repeat twice (Stop/Start).
+void test_offer_start_is_reported_for_the_shell() {
+  printf("test  OfferStart: reported by lastRoute(), then start + route lands on the page (twice)\n");
+  g_om_block = nullptr;
+  static const tm::Module om = {"om-lite", "OM Lite", "mesh client", kAllOmPages, true,
+                                tm::Resource::Radio, om_start, om_stop_clean, nullptr, om_draw,
+                                om_key, nullptr, nullptr};
+  tm::Core core;
+  CHECK(core.registry().add(om));
+  for (int round = 0; round < 2; ++round) {
+    CHECK(core.start("om-lite"));
+    CHECK(core.stop("om-lite"));
+    CHECK(core.page() == tm::Page::Launcher);
+    CHECK(core.handleKey(tm::Key::SymTriangle));   // the page key is consumed by the core
+    CHECK(core.lastRoute().action == tm::RouteAction::OfferStart);
+    CHECK(core.lastRoute().module != nullptr && strcmp(core.lastRoute().module, "om-lite") == 0);
+    CHECK(core.lastRoute().page == tm::Page::Launcher);
+    CHECK(!core.registry().isRunning("om-lite"));   // the router itself never starts
+    // What main.cpp does: start the named module, then route to the key's page.
+    CHECK(core.start(core.lastRoute().module));
+    CHECK(core.goPage(tm::page_for_symbol(tm::Key::SymTriangle)).action == tm::RouteAction::Switched);
+    CHECK(core.page() == tm::Page::Nodes);
+    CHECK(core.handleKey(tm::Key::SymSquare));
+    CHECK(core.lastRoute().action == tm::RouteAction::Switched);
+    CHECK(core.page() == tm::Page::Chat);
+    CHECK(core.stop("om-lite"));
+  }
+  CHECK_EQ(core.alloc().total().blocks, 0);
+}
+
 }  // namespace
 
 int main() {
@@ -761,6 +792,7 @@ int main() {
   test_leak_is_reported_by_name();
   test_second_radio_owner_is_refused();
   test_symbol_keys_route_and_are_not_swallowed();
+  test_offer_start_is_reported_for_the_shell();
   test_own_symbol_key_returns_to_the_page_top();
   test_own_key_at_the_top_selects_the_first_row();
   test_states_and_one_drawing_owner();

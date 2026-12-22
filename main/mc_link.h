@@ -214,6 +214,10 @@ bool                nodeSaveToSd(const uint8_t pub[32]);
 om::mc::RadioResult nodeRemoveFromRadio(const uint8_t pub[32]);
 bool                nodeDeleteEverywhere(const uint8_t pub[32]);   // false: no row with that key
 size_t              nodeClearRadio();   // clears in_radio on every row; the archive keeps them all
+// S552 M1: clear the stored route to a node ("Reset path"). Takes the store lock, clears out_path_len/out_path
+// exactly as a failed direct DM does, marks contacts dirty (and forces the SD archive for this user action).
+// False when there is no such row or it has no stored route.
+bool                nodeResetPath(const uint8_t pub[32]);
 
 // S516/EST-472 item 6: the cap of the store the radio list is actually persisted to — kMaxRadio (300) while
 // /int is mounted, kMaxRadioNvs (32) on the NVS fallback. "Radio full", the Nodes head and Settings' Stored
@@ -307,6 +311,11 @@ void noteChannelRead(uint8_t ch);
 // S530 P8: the pending seen points are written ONLY on leave/goodbye or at most every 30 s while one
 // moved. `force` is the leave/goodbye path; `now_ms` is a monotonic millisecond clock.
 void flushSeenPoints(bool force);
+
+// S552 M3b: cooperative Stop of OM Lite. Drops unsent session work (split outbox, tx queue, pending DM
+// retries, node ops) and stops the node persist task with a bounded wait, so no task keeps writing or
+// holding the store lock after Stop. Called by omStop() after the radio task has exited.
+void quiesce();
 
 // The goodbye path's "no new write" flag (S525). A queued contact-table write started before this is
 // dropped by the persist task; nothing starts a new one after it.

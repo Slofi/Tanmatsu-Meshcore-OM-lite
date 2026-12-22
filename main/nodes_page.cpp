@@ -438,7 +438,9 @@ void drawNodeMenu(Screen& s, const mc::Contact& c, int focus, uint32_t now, bool
     for (int y = 0; y < H; y += 2) s.fillRect(0, y, W, 1, kBg);
 
     const int sheet_w = 560;
-    const int row_h   = row_count > 8 ? 36 : 42;   // S516: 9 rows at 42 px would leave the screen
+    // S516: 9 rows at 42 px would leave the screen; S552 M1: 10 rows (Reset path added) need 32 px to stay
+    // below the 26 px status bar (2*16 + 64 + 10*32 = 416; top 480-24-8-416 = 32). Same rule every draw.
+    const int row_h   = row_count > 9 ? 32 : (row_count > 8 ? 36 : 42);
     const int head_h  = 64;
     const int pad     = 16;
     const int sheet_h = 2 * pad + head_h + row_count * row_h;

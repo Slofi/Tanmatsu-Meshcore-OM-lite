@@ -143,7 +143,11 @@ struct ChatView {
     // S513: a transient line that replaces the head's right-hand status while it is set ("radio busy, not sent").
     // It lives in the same slot as "N messages" so the composer and the message list keep their geometry.
     const char* notice = nullptr;
-    bool        sending = false;   // a send is in flight (the log says when it lands)
+    // S552 M2: split-send progress (read-only). `sending` is true while the outbox still has parts to hand
+    // over, and `send_part`/`send_count` word the head's "sending i/N"; cleared when the last part goes out.
+    bool        sending = false;
+    int         send_part = 0;
+    int         send_count = 0;
 
     // ---- S515/EST-469: the selection box, the message menu and the Info sheet
     int sel = -1;                  // index into `msgs`, -1 = not selecting

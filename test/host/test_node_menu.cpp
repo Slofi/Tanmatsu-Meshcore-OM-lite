@@ -3,7 +3,7 @@
 //
 // What these pin:
 //   · the rows a node type actually gets — clients get DM, repeaters/rooms/sensors do not, and the actions that
-//     Ping and Trace are offered only under the L2's conditions (EST-456), Map/Reset path are not offered;
+//     Ping, Trace and Reset path (S552 M1) are offered only under the L2's conditions (EST-456);
 //   · the favourite row's value/accent, the focus clamp and the action Enter would run;
 //   · the favourites-first order against Filip's words: favourites by last heard (newest first), then everyone
 //     else by last heard, TIES STABLE, and the EST-449 search filter keeps that order inside its matches;
@@ -71,55 +71,61 @@ void addContact(om::mc::ContactStore& s, uint8_t seed, const char* name, uint8_t
 
 // ------------------------------------------------------------------------------ 1. rows per node type
 void test_rows_per_type() {
-  printf("test  rows: client -> DM/Info/Ping/Trace/Map/store/Favourite/Delete; repeater/room/sensor -> no DM; no key -> Info+Map\n");
+  printf("test  rows: client -> DM/Info/Ping/Trace/Reset/Map/store/Favourite/Delete; repeater/room/sensor -> no DM; no key -> Info+Map\n");
   om::ui::NodeMenuRow  rows[om::ui::kMaxNodeMenuRows];
   om::ui::NodeMenuContext c;
 
   c.advType   = om::ui::kNodeMenuAdvChat;
   c.hasKey    = true;
   c.pathKnown = true;   // EST-456: a stored route is what makes Trace offerable
-  CHECK_EQ(om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows), 8);
+  CHECK_EQ(om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows), 9);
   CHECK(rows[0].action == om::ui::NodeAction::DirectMessage);
   CHECK_STR(rows[0].label, "Direct message");
   CHECK(rows[1].action == om::ui::NodeAction::Info);
   CHECK(rows[2].action == om::ui::NodeAction::Ping);
   CHECK(rows[3].action == om::ui::NodeAction::Trace);
-  // S515/EST-466: the Map row, right after Trace and before the store row.
-  CHECK(rows[4].action == om::ui::NodeAction::Map);
-  CHECK_STR(rows[4].label, "Map");
-  CHECK_STR(rows[4].value, "no position");   // `hasPosition` is false in this context
-  CHECK(rows[4].dim);
-  CHECK(rows[5].action == om::ui::NodeAction::AddToRadio);   // S515/EST-465: an archive-only node
-  CHECK_STR(rows[5].label, "Add to radio");
-  CHECK(rows[6].action == om::ui::NodeAction::Favourite);
-  CHECK_STR(rows[6].value, "off");
-  CHECK(!rows[6].valueAccent);
-  CHECK(rows[7].action == om::ui::NodeAction::DeleteEverywhere);
-  CHECK_STR(rows[7].label, "Delete everywhere");
+  // S552 M1: Reset path right after Trace, only when the route is known.
+  CHECK(rows[4].action == om::ui::NodeAction::ResetPath);
+  CHECK_STR(rows[4].label, "Reset path");
+  // S515/EST-466: the Map row, right after Reset path and before the store row.
+  CHECK(rows[5].action == om::ui::NodeAction::Map);
+  CHECK_STR(rows[5].label, "Map");
+  CHECK_STR(rows[5].value, "no position");   // `hasPosition` is false in this context
+  CHECK(rows[5].dim);
+  CHECK(rows[6].action == om::ui::NodeAction::AddToRadio);   // S515/EST-465: an archive-only node
+  CHECK_STR(rows[6].label, "Add to radio");
+  CHECK(rows[7].action == om::ui::NodeAction::Favourite);
+  CHECK_STR(rows[7].value, "off");
+  CHECK(!rows[7].valueAccent);
+  CHECK(rows[8].action == om::ui::NodeAction::DeleteEverywhere);
+  CHECK_STR(rows[8].label, "Delete everywhere");
   // The actions that do not exist here are never offered.
-  for (int i = 0; i < 8; ++i) {
+  for (int i = 0; i < 9; ++i) {
     CHECK(rows[i].action != om::ui::NodeAction::None);
   }
 
-  // No stored route: the Trace row is ABSENT, not dimmed (EST-456).
+  // No stored route: the Trace and Reset path rows are ABSENT, not dimmed (EST-456, S552 M1).
   c.pathKnown = false;
   CHECK_EQ(om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows), 7);   // Map + store row + Favourite + Delete
-  for (int i = 0; i < 7; ++i) CHECK(rows[i].action != om::ui::NodeAction::Trace);
+  for (int i = 0; i < 7; ++i) {
+    CHECK(rows[i].action != om::ui::NodeAction::Trace);
+    CHECK(rows[i].action != om::ui::NodeAction::ResetPath);
+  }
   c.pathKnown = true;
 
   // Favourite on: the value is "on" AND the accent flag is set (never inferred from the word).
   c.favourite = true;
-  CHECK_EQ(om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows), 8);
-  CHECK_STR(rows[6].value, "on");
-  CHECK(rows[6].valueAccent);
+  CHECK_EQ(om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows), 9);
+  CHECK_STR(rows[7].value, "on");
+  CHECK(rows[7].valueAccent);
 
   // S515/EST-465: in the radio the store row flips to the remove wording, and never both. S515/EST-468: the
   // label says the SD copy stays.
   c.in_radio = true;
-  CHECK_EQ(om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows), 8);
-  CHECK(rows[5].action == om::ui::NodeAction::MoveToArchive);
-  CHECK_STR(rows[5].label, "Remove from radio (stays on SD)");
-  for (int i = 0; i < 8; ++i) CHECK(rows[i].action != om::ui::NodeAction::AddToRadio);
+  CHECK_EQ(om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows), 9);
+  CHECK(rows[6].action == om::ui::NodeAction::MoveToArchive);
+  CHECK_STR(rows[6].label, "Remove from radio (stays on SD)");
+  for (int i = 0; i < 9; ++i) CHECK(rows[i].action != om::ui::NodeAction::AddToRadio);
   c.in_radio = false;
 
   // A repeater, room and sensor can each hold a key but cannot take a text DM.
@@ -127,14 +133,15 @@ void test_rows_per_type() {
   for (uint8_t t : types) {
     c.advType = t;
     c.favourite = false;
-    CHECK_EQ(om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows), 7);
+    CHECK_EQ(om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows), 8);
     CHECK(rows[0].action == om::ui::NodeAction::Info);
     CHECK(rows[1].action == om::ui::NodeAction::Ping);
     CHECK(rows[2].action == om::ui::NodeAction::Trace);
-    CHECK(rows[3].action == om::ui::NodeAction::Map);   // S515/EST-466: a position is not a key
-    CHECK(rows[4].action == om::ui::NodeAction::AddToRadio);
-    CHECK(rows[5].action == om::ui::NodeAction::Favourite);
-    CHECK(rows[6].action == om::ui::NodeAction::DeleteEverywhere);
+    CHECK(rows[3].action == om::ui::NodeAction::ResetPath);
+    CHECK(rows[4].action == om::ui::NodeAction::Map);   // S515/EST-466: a position is not a key
+    CHECK(rows[5].action == om::ui::NodeAction::AddToRadio);
+    CHECK(rows[6].action == om::ui::NodeAction::Favourite);
+    CHECK(rows[7].action == om::ui::NodeAction::DeleteEverywhere);
   }
 
   // No full key: only Info is honest.
@@ -167,10 +174,12 @@ void test_focus_and_action() {
   const int n = om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows);
   CHECK(om::ui::nodeMenuActionAt(rows, n, 0) == om::ui::NodeAction::DirectMessage);
   CHECK(om::ui::nodeMenuActionAt(rows, n, 2) == om::ui::NodeAction::Ping);
-  CHECK(om::ui::nodeMenuActionAt(rows, n, 4) == om::ui::NodeAction::Map);   // S515/EST-466
-  CHECK(om::ui::nodeMenuActionAt(rows, n, 6) == om::ui::NodeAction::Favourite);
-  CHECK(om::ui::nodeMenuActionAt(rows, n, 7) == om::ui::NodeAction::DeleteEverywhere);
-  CHECK(om::ui::nodeMenuActionAt(rows, n, 8) == om::ui::NodeAction::None);
+  CHECK(om::ui::nodeMenuActionAt(rows, n, 4) == om::ui::NodeAction::ResetPath);   // S552 M1
+  CHECK(om::ui::nodeMenuActionAt(rows, n, 5) == om::ui::NodeAction::Map);   // S515/EST-466
+  CHECK(om::ui::nodeMenuActionAt(rows, n, 6) == om::ui::NodeAction::AddToRadio);
+  CHECK(om::ui::nodeMenuActionAt(rows, n, 7) == om::ui::NodeAction::Favourite);
+  CHECK(om::ui::nodeMenuActionAt(rows, n, 8) == om::ui::NodeAction::DeleteEverywhere);
+  CHECK(om::ui::nodeMenuActionAt(rows, n, 9) == om::ui::NodeAction::None);
   CHECK(om::ui::nodeMenuActionAt(rows, n, -1) == om::ui::NodeAction::None);
   CHECK(om::ui::nodeMenuActionAt(nullptr, n, 0) == om::ui::NodeAction::None);
 }
@@ -301,9 +310,37 @@ void test_focus_follows() {
   CHECK_EQ(om::ui::nodeMenuFocusFollow(nullptr, n, 0), -1);
 }
 
+// S552 M1: Reset path clears the stored route with the same field rule a failed direct DM uses (a zero-hop
+// route is a real route too), refuses when there is none, and pins the confirm and notice words.
+void test_reset_path_action() {
+  printf("test  reset path: clear under the store rule, no-route refusal, exact words\n");
+  om::mc::Contact c;
+  c.out_path_len   = 2;   // two hops
+  c.out_path[0]    = 0xAA;
+  c.out_path[1]    = 0xBB;
+  CHECK(om::mc::contactHasOutPath(c));
+  CHECK(om::mc::contactClearOutPath(c));
+  CHECK(!om::mc::contactHasOutPath(c));
+  CHECK_EQ(c.out_path_len, om::mc::kOutPathUnknown);
+  for (unsigned i = 0; i < sizeof(c.out_path); ++i) CHECK_EQ(c.out_path[i], 0);
+  CHECK(!om::mc::contactClearOutPath(c));   // already clear: nothing to do
+
+  c.out_path_len = 0;   // direct neighbour: a real route, not "unknown"
+  CHECK(om::mc::contactHasOutPath(c));
+  CHECK(om::mc::contactClearOutPath(c));
+  CHECK_EQ(c.out_path_len, om::mc::kOutPathUnknown);
+
+  CHECK_STR(om::ui::nodeResetPathNotice(), "Path cleared, the next message will flood");
+  char buf[128];
+  om::ui::nodeResetPathConfirmText(buf, sizeof(buf), "TEST-A1");
+  CHECK(strstr(buf, "TEST-A1") != nullptr);
+  om::ui::nodeResetPathConfirmText(buf, sizeof(buf), "");
+  CHECK(strstr(buf, "this node") != nullptr);
+}
+
 }  // namespace
 
-// S516 (Claude): "Save to SD" only on a session-only row, above "Add to radio"; nine rows fit the array.
+// S516 (Claude) + S552 M1: "Save to SD" only on a session-only row, above "Add to radio"; ten rows fit.
 static void testSaveToSdRow() {
     om::ui::NodeMenuContext c;
     c.advType = om::ui::kNodeMenuAdvChat;
@@ -312,7 +349,7 @@ static void testSaveToSdRow() {
     c.session_only = true;
     om::ui::NodeMenuRow rows[om::ui::kMaxNodeMenuRows];
     const int n = om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows);
-    CHECK(n == 9);
+    CHECK(n == 10);
     int save = -1, add = -1;
     for (int i = 0; i < n; ++i) {
         if (rows[i].action == om::ui::NodeAction::SaveToSd) save = i;
@@ -321,12 +358,13 @@ static void testSaveToSdRow() {
     CHECK(save >= 0 && add == save + 1);
     c.session_only = false;
     const int m = om::ui::nodeMenuRows(c, rows, om::ui::kMaxNodeMenuRows);
-    CHECK(m == 8);
+    CHECK(m == 9);
     for (int i = 0; i < m; ++i) CHECK(rows[i].action != om::ui::NodeAction::SaveToSd);
 }
 
 int main() {
     testSaveToSdRow();
+  test_reset_path_action();
   test_rows_per_type();
   test_focus_and_action();
   test_notice();

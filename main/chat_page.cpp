@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "chrome.h"
+#include "msg_outbox.h"      // S552 M2: split-send progress text ("sending i/N")
 #include "emoji_sheet.h"     // S529 M3: the Super key's picker sheet
 #include "launcher_page.h"   // drawText* / textBaseline
 #include "nodes_page.h"      // drawTextClipped
@@ -216,7 +217,16 @@ void drawChat(Screen& s, const ChatView& v) {
             snprintf(head_right, sizeof(head_right), "%d message%s", v.msg_count, v.msg_count == 1 ? "" : "s");
         // S513: a refused send wins the slot for a few seconds — the composer still holds the text, and this is
         // the one place on the page that already says something short-lived.
-        if (v.notice != nullptr && v.notice[0] != '\0') snprintf(head_right, sizeof(head_right), "%s", v.notice);
+        if (v.notice != nullptr && v.notice[0] != '\0') {
+            snprintf(head_right, sizeof(head_right), "%s", v.notice);
+        } else if (v.sending) {
+            // S552 M2: while a long message's remaining parts are still going out, the open chat head says so
+            // ("sending 2/5"). Read-only; hidden on the last hand-over and on a give-up (the failure notice
+            // still comes from the shared notice slot).
+            char progress[24];
+            om::mc::outboxProgressText(progress, sizeof(progress), v.sending, v.send_part, v.send_count);
+            if (progress[0] != '\0') snprintf(head_right, sizeof(head_right), "%s", progress);
+        }
         // S513/EST-440: the open CHANNEL's send scope leads the head's right text when it is not unscoped.
         // "scope #si · 12 messages" / "no scope · ..."; drawPageHead already draws this line in the dim face.
         // A DM thread has no channel scope, and an unscoped channel leaves the head exactly as it was.
