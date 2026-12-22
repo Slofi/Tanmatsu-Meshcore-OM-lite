@@ -28,7 +28,7 @@ bool setVolume(uint8_t volume);
 // rendered samples go to I2S exactly as renderSound() produced them.
 bool setEvenOut(bool on);
 // S551-G: "Welcome sound". Stored in the v3 blob (v1/v2 saves decode with it ON); Off silences the
-// Tanmatsu-only "Space Dawn" welcome at the end of the boot splash.
+// Tanmatsu-only "Power up" welcome at the end of the boot splash.
 bool setWelcome(bool on);
 bool setChoice(tm::soundcfg::Event ev, uint8_t id);
 

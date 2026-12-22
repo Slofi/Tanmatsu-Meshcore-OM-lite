@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
-// S551-G/S552-P: the two Tanmatsu-only fixed phrases, "Space Dawn" and "Space Dusk".
+// S553-B: the two Tanmatsu-only fixed phrases, "Power up" and "Power down".
 // See welcome_sound.h for the note lists and the split.
 //
 // The renderer follows the shared library's shape (firmware/src/sound_synth.cpp): one pass over a fixed
-// note table, sine partials with a smoothstep attack + exponential decay + linear release, a gentle
+// note table, band-limited partials with a linear attack, flat sustain and linear release, a gentle
 // one-pole low-pass, then a short tail fade to exactly zero. Unlike the shared library's per-note bound
-// each phrase has one fixed, levelled design scale: its loudest 50 ms window lands at ~-11 dBFS, the same
-// loudness the shared normal sounds get from Even out volumes, and the peak (~18.5k) is well below the
-// shared kPeakTarget (28000). A final rescale keeps the headroom promise if a table changes.
+// each phrase has one fixed, levelled design scale: its loudest 50 ms window lands at ~7.4k RMS (0.8x
+// the shared Even out target), and the peak is well below the shared kPeakTarget (28000). A final
+// rescale keeps the headroom promise if a table changes.
 #include "welcome_sound.h"
 
 #include <math.h>
@@ -18,35 +18,30 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kLowpassHz = 6500.0f;   // gentle, the same as the shared synth
-constexpr float kAliasMaxHz = 7200.0f;  // skip a partial above this (Nyquist is 8 kHz)
+constexpr float kAliasMaxHz = 7000.0f;  // drop a partial above ~7 kHz (Nyquist is 8 kHz)
 constexpr int kTailFadeMs = 3;          // final ramp to exactly zero (no click at the end)
-constexpr float kDawnScale = 0.725f;    // Space Dawn: levelled for ~-11 dBFS loudest window, peak ~18.5k
-// Space Dusk is levelled independently to the same target (see test/host/test_welcome_sound.cpp).
-constexpr float kDuskScale = 0.687f;
+// Both phrases are levelled to the same ~7.4k loudest-50 ms RMS (0.8x the shared Even out target);
+// the values are tuned from the host render (test/host/test_welcome_sound.cpp). Power down is levelled
+// independently, so one table change cannot make one phrase louder than the other.
+constexpr float kPowerUpScale = 0.2998f;
+constexpr float kPowerDownScale = 0.2993f;
 
-enum class Voice : uint8_t { Soft = 0, Kalimba, Chime, Bell, Count };
+enum class Voice : uint8_t { Beep = 0, Count };
 
 struct VoiceDef {
-  float attackMs;
-  float releaseMs;
-  float tauMs;      // exponential decay time constant
-  float sustain;    // level the exponential decay aims at
-  float gain;
+  float attackMs;    // linear ramp from 0
+  float releaseMs;   // linear ramp to 0 at the note's end
   uint8_t parts;
   float ratio[3];
   float amp[3];
-  float upperDecay[3];   // p > 0: extra decay (1 = same as the fundamental)
 };
 
-// Soft: slow attack, long sustain, one clean sine. Kalimba: sine + a weak 2nd partial, fast decay.
-// Chime: sine + a weak 3rd partial, medium decay. Bell: sine + inharmonic ~2.76x and ~5.4x partials,
-// exponential decay. The 5.4x of E6 is 7123 Hz, under the 7200 Hz alias guard.
+// Beep: a plain device beep, NOT musical. A square-ish odd-harmonic stack: sine fundamental + 1/3 of
+// the 3rd + 1/5 of the 5th (band-limited; anything above kAliasMaxHz is dropped). 3 ms linear attack,
+// flat sustain, 6 ms linear release. No decay ring, no bell, no pad, no reverb, no vibrato.
 constexpr VoiceDef kVoices[(int)Voice::Count] = {
-    // attack, release, tau, sustain, gain, parts, ratios, amps, upper decay
-    {35.0f, 120.0f, 380.0f, 0.30f, 0.55f, 1, {1.00f, 0.00f, 0.00f}, {1.00f, 0.00f, 0.00f}, {1.0f, 1.0f, 1.0f}},
-    {2.0f, 18.0f, 35.0f, 0.00f, 0.70f, 2, {1.00f, 2.00f, 0.00f}, {1.00f, 0.14f, 0.00f}, {1.0f, 2.2f, 1.0f}},
-    {5.0f, 28.0f, 80.0f, 0.00f, 0.64f, 2, {1.00f, 3.00f, 0.00f}, {1.00f, 0.10f, 0.00f}, {1.0f, 1.8f, 1.0f}},
-    {3.0f, 85.0f, 140.0f, 0.00f, 0.64f, 3, {1.00f, 2.76f, 5.40f}, {1.00f, 0.28f, 0.13f}, {1.0f, 1.7f, 2.6f}},
+    // attack, release, parts, ratios, amps
+    {3.0f, 6.0f, 3, {1.0f, 3.0f, 5.0f}, {1.0f, 1.0f / 3.0f, 1.0f / 5.0f}},
 };
 
 struct Note {
@@ -54,63 +49,43 @@ struct Note {
   uint16_t durMs;
   uint16_t hz;
   Voice voice;
-  uint8_t level;   // 0..255, relative loudness inside the phrase
 };
 
-constexpr Note kDawnNotes[] = {
-    {0, 600, 330, Voice::Soft, 150},       // E4 pad: the dark sky
-    {120, 160, 494, Voice::Kalimba, 165},  // B4: first star
-    {240, 160, 659, Voice::Chime, 175},    // E5
-    {360, 160, 831, Voice::Chime, 175},    // G#5
-    {480, 200, 988, Voice::Chime, 180},    // B5: the shooting star rising
-    {650, 500, 1319, Voice::Bell, 255},    // E6: the landing (gold ring)
-    {700, 450, 494, Voice::Soft, 140},     // B4: warm fifth under the landing, fading out
+// Power up (the welcome): three short rising beeps, a fifth then a fourth.
+constexpr Note kPowerUpNotes[] = {
+    {0, 60, 660, Voice::Beep},
+    {100, 60, 990, Voice::Beep},
+    {200, 120, 1320, Voice::Beep},
 };
-constexpr int kDawnNoteCount = (int)(sizeof(kDawnNotes) / sizeof(kDawnNotes[0]));
+constexpr int kPowerUpNoteCount = (int)(sizeof(kPowerUpNotes) / sizeof(kPowerUpNotes[0]));
 
-// S552-P: the mirror of Space Dawn. The same E-major notes and the same voices, reversed in time:
-// the gold bell rings out first while the chimes and the kalimba walk down to the E4 pad that closes
-// the dark sky. Levels keep the start (bell + bed) at the same loudness as Dawn's landing bell, with
-// the falling chimes a little under it so nothing pokes out on the small speaker.
-constexpr Note kDuskNotes[] = {
-    {0, 450, 1319, Voice::Bell, 255},      // E6: the gold ring rings out
-    {0, 400, 659, Voice::Soft, 120},       // E5: quiet bed under the bell
-    {150, 180, 988, Voice::Chime, 170},    // B5
-    {300, 180, 831, Voice::Chime, 170},    // G#5
-    {450, 200, 659, Voice::Chime, 175},    // E5
-    {600, 220, 494, Voice::Kalimba, 160},  // B4
-    {750, 650, 330, Voice::Soft, 150},     // E4 pad: the dark sky closing, a slow fade to silence
+// Power down: the exact mirror of Power up, falling; the last beep is a bit longer so it reads as "off".
+constexpr Note kPowerDownNotes[] = {
+    {0, 60, 1320, Voice::Beep},
+    {100, 60, 990, Voice::Beep},
+    {200, 160, 660, Voice::Beep},
 };
-constexpr int kDuskNoteCount = (int)(sizeof(kDuskNotes) / sizeof(kDuskNotes[0]));
+constexpr int kPowerDownNoteCount = (int)(sizeof(kPowerDownNotes) / sizeof(kPowerDownNotes[0]));
 
 const char* voiceName(Voice v) {
   switch (v) {
-    case Voice::Soft: return "soft";
-    case Voice::Kalimba: return "kalimba";
-    case Voice::Chime: return "chime";
-    case Voice::Bell: return "bell";
+    case Voice::Beep: return "beep";
     default: return "";
   }
 }
 
-// Soft attack (smoothstep, zero slope at both ends), exponential decay toward the voice's sustain,
-// linear release over the last releaseMs. Exactly zero at the note's end. The shared synth's envelope.
-float envelopeAt(const VoiceDef& v, float tSec, float durSec, float releaseSec) {
+// Linear attack over attackMs, flat sustain, linear release over releaseMs. Exactly zero at the
+// note's start and end.
+float envelopeAt(const VoiceDef& v, float tSec, float durSec) {
   if (tSec < 0.0f || tSec >= durSec) return 0.0f;
   const float aSec = v.attackMs / 1000.0f;
+  const float rSec = v.releaseMs / 1000.0f;
   float a = 1.0f;
-  if (tSec < aSec) {
-    a = tSec / aSec;
-    a = a * a * (3.0f - 2.0f * a);
-  }
-  float d = 1.0f;
-  if (tSec > aSec) {
-    const float tau = v.tauMs / 1000.0f;
-    d = v.sustain + (1.0f - v.sustain) * expf(-(tSec - aSec) / tau);
-  }
+  if (tSec < aSec) a = tSec / aSec;
   const float rem = durSec - tSec;
-  const float r = rem < releaseSec ? rem / releaseSec : 1.0f;
-  return a * d * r;
+  float r = 1.0f;
+  if (rem < rSec) r = rem / rSec;
+  return a < r ? a : r;
 }
 
 // The shared one-pass renderer for both phrases. notes[] is fixed, totalMs is the phrase's length,
@@ -135,18 +110,15 @@ int renderPhrase(const Note* notes, int count, int totalMs, float designScale, i
       const float noteDur = (float)nn.durMs / 1000.0f;
       if (noteT < 0.0f || noteT >= noteDur) continue;
       const VoiceDef& v = kVoices[(int)nn.voice];
-      const float env = envelopeAt(v, noteT, noteDur, v.releaseMs / 1000.0f);
+      const float env = envelopeAt(v, noteT, noteDur);
       if (env <= 0.0f) continue;
-      const float level = (float)nn.level / 255.0f;
       float note = 0.0f;
       for (int p = 0; p < (int)v.parts; ++p) {
         const float f = (float)nn.hz * v.ratio[p];
         if (f <= 0.0f || f >= kAliasMaxHz) continue;
-        float decay = 1.0f;
-        if (p > 0) decay = expf(-noteT * v.upperDecay[p] / (v.tauMs / 1000.0f));
-        note += v.amp[p] * decay * sinf(2.0f * kPi * f * noteT);
+        note += v.amp[p] * sinf(2.0f * kPi * f * noteT);
       }
-      sum += note * env * level * v.gain;
+      sum += note * env;
     }
     lp += lpA * (sum - lp);
     float value = lp;
@@ -185,20 +157,20 @@ bool noteInfoOf(const Note* notes, int count, int index, NoteInfo* out) {
 
 }  // namespace
 
-int noteCount() { return kDawnNoteCount; }
+int noteCount() { return kPowerUpNoteCount; }
 
-bool note(int index, NoteInfo* out) { return noteInfoOf(kDawnNotes, kDawnNoteCount, index, out); }
+bool note(int index, NoteInfo* out) { return noteInfoOf(kPowerUpNotes, kPowerUpNoteCount, index, out); }
 
 int render(int16_t* out, int cap) {
-  return renderPhrase(kDawnNotes, kDawnNoteCount, kTotalMs, kDawnScale, out, cap);
+  return renderPhrase(kPowerUpNotes, kPowerUpNoteCount, kTotalMs, kPowerUpScale, out, cap);
 }
 
-int duskNoteCount() { return kDuskNoteCount; }
+int duskNoteCount() { return kPowerDownNoteCount; }
 
-bool duskNote(int index, NoteInfo* out) { return noteInfoOf(kDuskNotes, kDuskNoteCount, index, out); }
+bool duskNote(int index, NoteInfo* out) { return noteInfoOf(kPowerDownNotes, kPowerDownNoteCount, index, out); }
 
 int renderDusk(int16_t* out, int cap) {
-  return renderPhrase(kDuskNotes, kDuskNoteCount, kDuskTotalMs, kDuskScale, out, cap);
+  return renderPhrase(kPowerDownNotes, kPowerDownNoteCount, kDuskTotalMs, kPowerDownScale, out, cap);
 }
 
 }  // namespace welcome

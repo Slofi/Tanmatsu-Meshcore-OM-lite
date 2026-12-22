@@ -256,7 +256,7 @@ inline bool shouldPlay(const SoundSettings& s, Event ev, bool own_echo, bool dup
   return choiceAudible(s, ev);
 }
 
-// S551-G: the Tanmatsu-only welcome sound ("Space Dawn") follows the same sound settings as every other
+// S551-G: the Tanmatsu-only welcome sound ("Power up") follows the same sound settings as every other
 // sound: master On, not Muted (volume 0), the Welcome sound switch On, and it is NOT dnd-exempt — when a
 // Do not disturb mode exists, welcome is silenced like Message/Dm. (This build has no DND state of its
 // own; the parameter pins the rule host-side and gives a future DND flag one place to land.)

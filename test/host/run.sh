@@ -813,10 +813,12 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
     -o "$SPLASH"
 "$SPLASH"
 
-# S551-G: the Tanmatsu-only welcome sound "Space Dawn" (core/welcome_sound.cpp). Pins the 7 notes/order/voices
-# (E major rising to the bell), length <= the shared kMaxSamples, determinism (two renders identical), the
-# shared peak headroom (<= kPeakTarget, no clipped sample), loudness near the shared -11 dBFS normal-sound
-# target, zero edges (no click), truncated-buffer fade without overrun, and the phrase <= 1500 ms.
+# S553-B: the Tanmatsu-only beep phrases "Power up" (welcome) and "Power down" (goodbye) in
+# core/welcome_sound.cpp. Pins the 3 notes each (660/990/1320 Hz rising, the falling mirror with a longer
+# last beep), 360/400 ms lengths and 5760/6400 samples, determinism, peak <= kPeakTarget, the ~7.4k RMS
+# target (0.8x the shared Even out target), silent gaps between the beeps, the 3 ms tail-fade contract on a
+# short buffer, the beep-like 3rd harmonic (Goertzel), and an ARMED mirror check that fails if the
+# shut-down phrase is not the mirror.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
     test_welcome_sound.cpp \
     ../../core/welcome_sound.cpp \
