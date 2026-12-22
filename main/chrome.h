@@ -12,6 +12,7 @@
 #include "font.h"        // S526 rG: Face for the shared text-field painter
 #include "msg_popup.h"   // S515/EST-467: the pop-up's decisions (pure, host-tested)
 #include "pages.h"
+#include "ui_hints.h"    // S552 K3: the pure hint-bar specs the panel converts to HintItem
 #include "screen.h"
 
 namespace om {
@@ -42,6 +43,15 @@ void statusBarGpsSet(bool visible, bool lit, const char* text);
 // statusIconsNeedsRepaint() pattern, so the number updates on every page (the Map included) with no extra repaints.
 bool statusBarGpsNeedsRepaint();
 
+// S552 K4: the LoRa radio's health in a fixed slot in the status bar's free middle area. Nothing is drawn while
+// the link is started and in RX; "radio FAIL" (error colour) or "radio off" (dim) shows on every page otherwise.
+void statusBarRadioSet(bool started, const char* state);
+bool statusBarRadioNeedsRepaint();
+
+// S552 K5: draw the status-bar clock in the dimmer colour while the time is only the stored floor.
+void statusBarClockFloorSet(bool floor);
+bool statusBarClockFloorNeedsRepaint();
+
 // Page-head band: title left, right-hand text right, and the line under it. Returns the y of the line.
 int drawPageHead(Screen& s, const char* title, const char* right_text);
 
@@ -50,6 +60,10 @@ int drawPageHead(Screen& s, const char* title, const char* right_text);
 // were no use there, and the freed width means no page drops a chip.
 // S513/EST-435: it also draws the app's ONE notice, just above itself, when one is live — see noticeSet().
 void drawHintBar(Screen& s, tm::Page active, const HintItem* hints, int hint_count);
+
+// S552 K3: the same bar fed from the pure HintSpec tables in core/ui_hints.h, so the host tests and the
+// glass read ONE list.
+void drawHintBarSpecs(Screen& s, tm::Page active, const HintSpec* hints, int hint_count);
 
 // One key cap, the hint bar's own style (S514/EST-444): dark plate, 1 px outline, dim ink. The bar's chips and
 // the Chat composer's Enter cap both call this, so "the same key-cap style" is one function, not two lookalikes.

@@ -17,6 +17,7 @@
 #include "volume_popup.h"    // S516/EST-478: the volume pop-up's text and placement (pure, host-tested)
 #include "status_bar.h"      // S526 rC: battery text + the Wi-Fi icon's pure rules
 #include "wifi_status.h"     // S526 rC: the REAL Wi-Fi probe result, cached off the draw path
+#include "radio_health.h"    // S552 K4: the status bar's honest radio-health marker
 #include "tm_theme.h"
 #include "../../firmware/src/ui/theme.h"   // the L2 palette: one source of truth, never copied
 
@@ -556,6 +557,33 @@ bool statusBarGpsNeedsRepaint() {
     return true;   // one repaint per CHANGE, so the number cannot cost a frame per loop pass
 }
 
+// S552 K4: radio health uses the same change-only rule as the GPS cell. The marker sits in a fixed slot
+// (x = 210), clear of the clock/icons/GPS on the left and the battery/Wi-Fi block on the right.
+RadioHealth g_radio_health = RadioHealth::Ok;   // until the first loop pass publishes the real state
+
+void statusBarRadioSet(bool started, const char* state) {
+    g_radio_health = radioHealth(started, state);
+}
+
+bool statusBarRadioNeedsRepaint() {
+    static RadioHealth seen = RadioHealth::Ok;   // the boot default before any set: force the first pass
+    if (seen == g_radio_health) return false;
+    seen = g_radio_health;
+    return true;
+}
+
+// S552 K5: dim the clock while it is only the stored floor.
+bool g_status_clock_floor = false;
+
+void statusBarClockFloorSet(bool floor) { g_status_clock_floor = floor; }
+
+bool statusBarClockFloorNeedsRepaint() {
+    static bool seen = false;
+    if (seen == g_status_clock_floor) return false;
+    seen = g_status_clock_floor;
+    return true;
+}
+
 // A 13 x 13 satellite: a square body, one wing left and one right, and a dot in the body. The hint face has no
 // satellite glyph, so this is drawn as strokes like the battery and the Wi-Fi arcs.
 void drawGpsStatusIcon(Screen& s, int cx, int cy, uint16_t ink) {
@@ -571,7 +599,8 @@ void drawStatusBar(Screen& s, const char* clock, int battery_pct, bool charging)
     const int W = kTmW;
     s.fillRect(0, 0, W, kTmStatusH, kBar);
     s.hline(0, W, kTmStatusH, kLine);
-    drawText(s, Face::Hint, kTmPad, textBaseline(s, Face::Hint, 0, kTmStatusH), clock, kDim);
+    drawText(s, Face::Hint, kTmPad, textBaseline(s, Face::Hint, 0, kTmStatusH), clock,
+             g_status_clock_floor ? (uint16_t)kDimmer : (uint16_t)kDim);
 
     // S516/EST-482: the notification icons, in FIXED slots next to the clock. Their positions never depend on
     // the mask, so an icon coming or going moves nothing else in the bar (clock, radio, battery, gear).
@@ -585,6 +614,14 @@ void drawStatusBar(Screen& s, const char* clock, int battery_pct, bool charging)
         if (g_gps_text[0] != '\0')
             drawText(s, Face::Hint, kStatusGpsTextX, textBaseline(s, Face::Hint, 0, kTmStatusH), g_gps_text,
                      gps_ink);
+    }
+    // S552 K4: fixed slot in the free middle area; nothing drawn while the radio is fine.
+    {
+        const char* radio_mark = radioHealthText(g_radio_health);
+        if (radio_mark[0] != '\0') {
+            drawText(s, Face::Hint, 210, textBaseline(s, Face::Hint, 0, kTmStatusH), radio_mark,
+                     g_radio_health == RadioHealth::Fail ? (uint16_t)kBad : (uint16_t)kDim);
+        }
     }
 
     int right = W - kTmPad;
@@ -740,6 +777,15 @@ void drawTextField(Screen& s, Face face, int x, int y0, int h, int max_w, const 
     if (caret_h > h - 4) caret_h = h - 4;
     if (caret_h < 4) caret_h = 4;
     s.fillRect(caret_x, y0 + (h - caret_h) / 2, 2, caret_h, colour);
+}
+
+void drawHintBarSpecs(Screen& s, tm::Page active, const HintSpec* hints, int hint_count) {
+    HintItem tmp[12];
+    int      n = hint_count;
+    if (n > (int)(sizeof(tmp) / sizeof(tmp[0]))) n = (int)(sizeof(tmp) / sizeof(tmp[0]));
+    for (int i = 0; i < n; ++i)
+        tmp[i] = HintItem{hints[i].key, hints[i].label, hints[i].on};
+    drawHintBar(s, active, tmp, n);
 }
 
 void drawHintBar(Screen& s, tm::Page active, const HintItem* hints, int hint_count) {

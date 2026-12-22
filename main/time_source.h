@@ -54,5 +54,11 @@ bool haveTime();
 // Where the boot time came from: "rtc", "stored" or "none". For the log; later for a Settings row.
 const char* bootSource();
 
+// S552 K5: where the clock's CURRENT value came from ("rtc", "stored", "GPS", "mesh" or "none"). Updated
+// whenever GPS or two-advert mesh agreement sets the clock, so Settings > Time source cannot stay on the
+// boot label. `currentSourceIsFloor()` is true only while the time is the stored floor (not a verified time).
+const char* currentSource();
+bool        currentSourceIsFloor();
+
 }  // namespace time_source
 }  // namespace om

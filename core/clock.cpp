@@ -36,6 +36,33 @@ bool formatClockText(char* out, size_t cap, bool have_time, int hour, int minute
     return true;
 }
 
+bool formatHhmm(char* out, size_t cap, bool have_time, int hour, int minute) {
+    if (out == nullptr || cap == 0) return false;
+    if (!have_time) {
+        if (cap < kHhmmTextBytes) {
+            out[0] = '\0';
+            return false;
+        }
+        for (size_t i = 0; i < kHhmmTextBytes; i++) out[i] = kHhmmNoTime[i];
+        return true;
+    }
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+        out[0] = '\0';
+        return false;
+    }
+    if (cap < kHhmmTextBytes) {
+        out[0] = '\0';
+        return false;
+    }
+    out[0] = (char)('0' + hour / 10);
+    out[1] = (char)('0' + hour % 10);
+    out[2] = ':';
+    out[3] = (char)('0' + minute / 10);
+    out[4] = (char)('0' + minute % 10);
+    out[5] = '\0';
+    return true;
+}
+
 Start chooseStart(uint32_t rtc, uint32_t stored) {
     const bool rtc_ok    = plausible(rtc);
     const bool stored_ok = plausible(stored);

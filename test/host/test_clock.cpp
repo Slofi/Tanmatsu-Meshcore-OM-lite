@@ -344,6 +344,35 @@ void test_clock_text() {
   CHECK(strcmp(exact, "23:59:59") == 0);
 }
 
+// S552 K2: the chat time formatter. An unknown time is "--:--", never 00:00/01:00 from epoch 0.
+void test_hhmm_text() {
+  char b[16] = "";
+  CHECK(om::clock::formatHhmm(b, sizeof(b), true, 0, 0));
+  CHECK(strcmp(b, "00:00") == 0);
+  CHECK(om::clock::formatHhmm(b, sizeof(b), true, 9, 5));
+  CHECK(strcmp(b, "09:05") == 0);
+  CHECK(om::clock::formatHhmm(b, sizeof(b), true, 23, 59));
+  CHECK(strcmp(b, "23:59") == 0);
+  CHECK(om::clock::formatHhmm(b, sizeof(b), false, 1, 0));
+  CHECK(strcmp(b, om::clock::kHhmmNoTime) == 0);
+  CHECK(strcmp(b, "--:--") == 0);
+  // A plausibility check is the caller's job; the formatter refuses an out-of-range reading.
+  CHECK(!om::clock::formatHhmm(b, sizeof(b), true, 24, 0));
+  CHECK(b[0] == '\0');
+  CHECK(!om::clock::formatHhmm(b, sizeof(b), true, 23, 60));
+  CHECK(b[0] == '\0');
+  // Exactly 6 bytes is enough; shorter is refused without a partial write.
+  char exact[om::clock::kHhmmTextBytes];
+  CHECK(om::clock::formatHhmm(exact, sizeof(exact), true, 23, 59));
+  CHECK(strcmp(exact, "23:59") == 0);
+  char tiny[5];
+  memset(tiny, 'x', sizeof(tiny));
+  CHECK(!om::clock::formatHhmm(tiny, sizeof(tiny), false, 0, 0));
+  CHECK(tiny[0] == '\0');
+  CHECK(tiny[1] == 'x');
+  CHECK(!om::clock::formatHhmm(nullptr, 0, true, 0, 0));
+}
+
 }  // namespace
 
 int main() {
@@ -355,6 +384,7 @@ int main() {
   test_advert_floor();
   test_mesh_agreement();
   test_clock_text();
+  test_hhmm_text();
 
   printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

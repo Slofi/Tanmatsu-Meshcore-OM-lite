@@ -11,6 +11,7 @@
 #include "map_nodes.h"       // S515/EST-466: positionDrawable, the Map row's state
 #include "node_menu.h"       // S514/EST-455: the rows the node menu offers
 #include "nodes_search.h"    // S514/EST-449: the "N of M" text (one home for the rule)
+#include "nodes_empty.h"     // S552 K1: the live empty-page advert wording
 #include "tm_theme.h"
 #include "../../core/text_clip.h"   // S530 P3: the one-pass clip rule (host-tested)
 #include "../../firmware/src/ui/theme.h"
@@ -273,8 +274,10 @@ void drawNodes(Screen& s, const NodesView& v) {
     if (v.store == nullptr || v.store->count == 0) {
         drawText(s, Face::Title, rx, textBaseline(s, Face::Title, work_top, 44), "No nodes yet", kInk);
         drawText(s, Face::Body, rx, work_top + 80, "An advert from another node fills this page.", kDim);
-        drawText(s, Face::Body, rx, work_top + 104, "Ours goes out at start and every 3 hours;", kDimmer);
-        drawText(s, Face::Body, rx, work_top + 128, "\"a\" forces one now.", kDimmer);
+        char advert_line[48];
+        nodeEmptyAdvertLine(v.advert_interval_s, advert_line, sizeof(advert_line));
+        drawText(s, Face::Body, rx, work_top + 104, advert_line, kDimmer);
+        drawText(s, Face::Body, rx, work_top + 128, nodeEmptyAdvertHint(), kDimmer);
     } else if (v.order_count == 0) {
         // The FILTER matched nothing. The list area already says "No matching nodes"; the detail pane stays
         // quiet instead of claiming the contact table is empty.

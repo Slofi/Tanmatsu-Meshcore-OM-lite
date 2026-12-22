@@ -45,6 +45,10 @@ om::clock::Warned    g_warned;   // main task only: "this sender was already rep
 // Where this boot's time came from: rules (a) and (b) differ by it. Set in begin(), read in service().
 om::clock::Source g_boot_kind = om::clock::Source::None;
 
+// S552 K5: the CURRENT source, for Settings > Time source. Set from the boot choice, then moved to GPS /
+// mesh whenever a later adoption sets the clock.
+om::clock::CurrentSource g_current_source = om::clock::CurrentSource::None;
+
 // Our knowledge of the coprocessor's RTC: its value at `s_rtc_us` and the monotonic time then, so we can tell
 // how far off it is without reading the CH32 on every loop.
 uint32_t g_rtc_epoch = 0;
@@ -133,17 +137,28 @@ void isoUtc(char* out, size_t n, uint32_t epoch) {
     }
 }
 
-// Local time, for the status bar and for a log line a human reads.
+// Local time, for the status bar and for a log line a human reads. S552 K2: an unset or implausible epoch
+// is not a time: it formats as "--:--" instead of epoch 0's local clock reading.
 void localHhmm(char* out, size_t n, uint32_t epoch) {
+    if (out == nullptr || n == 0) return;
+    if (!om::clock::plausible(epoch)) {
+        (void)om::clock::formatHhmm(out, n, false, 0, 0);
+        return;
+    }
     time_t    t = (time_t)epoch;
     struct tm tm_local;
     localtime_r(&t, &tm_local);
-    snprintf(out, n, "%02d:%02d", tm_local.tm_hour, tm_local.tm_min);
+    (void)om::clock::formatHhmm(out, n, true, tm_local.tm_hour, tm_local.tm_min);
 }
 
 // S524 r8: the HEARD Details sheet's "heard at" line. S551-F: the status bar uses the same
-// "HH:MM:SS" through the pure rule in core/clock.h.
+// "HH:MM:SS" through the pure rule in core/clock.h. S552 K2: unset epochs also stay honest here.
 void localHhmmss(char* out, size_t n, uint32_t epoch) {
+    if (out == nullptr || n == 0) return;
+    if (!om::clock::plausible(epoch)) {
+        (void)om::clock::formatClockText(out, n, false, 0, 0, 0);
+        return;
+    }
     time_t    t = (time_t)epoch;
     struct tm tm_local;
     localtime_r(&t, &tm_local);
@@ -162,6 +177,9 @@ void begin() {
     const uint32_t stored = g_stored;
     const om::clock::Start s = om::clock::chooseStart(rtc, stored);
     g_boot_kind = s.source;   // rules (a) and (b) in service() differ by where this boot's time came from
+    g_current_source = (s.source == om::clock::Source::Rtc)    ? om::clock::CurrentSource::Rtc
+                       : (s.source == om::clock::Source::Stored) ? om::clock::CurrentSource::Stored
+                                                                 : om::clock::CurrentSource::None;
 
     char rtc_iso[24] = "unreadable";
     if (r == ESP_OK) isoUtc(rtc_iso, sizeof(rtc_iso), rtc);
@@ -248,6 +266,7 @@ bool setFromGps(uint32_t epoch) {
         ESP_LOGW(TAG, "GPS clock: could not set the coprocessor RTC");
     }
     storeEpoch(epoch);
+    g_current_source = om::clock::CurrentSource::Gps;
     ESP_LOGI(TAG, "clock: GPS set %s (%s local) -> %s (%s local)", old_iso, old_local, new_iso, new_local);
     return true;
 }
@@ -304,6 +323,7 @@ void service() {
         const uint32_t now = systemNow();
         if (om::clock::decideAdoption(snap, g_boot_kind, now, g_stored, mono_now, &agreed)) {
             setSystemTime(agreed);
+            g_current_source = om::clock::CurrentSource::Mesh;
             char iso[24], local[8];
             isoUtc(iso, sizeof(iso), agreed);
             localHhmm(local, sizeof(local), agreed);
@@ -354,6 +374,9 @@ void hhmmssOf(uint32_t epoch, char* out, size_t n) { localHhmmss(out, n, epoch);
 bool haveTime() { return om::clock::plausible(systemNow()); }
 
 const char* bootSource() { return g_boot_source; }
+
+const char* currentSource() { return om::clock::currentSourceLabel(g_current_source); }
+bool currentSourceIsFloor() { return om::clock::currentSourceIsFloor(g_current_source); }
 
 }  // namespace time_source
 }  // namespace om
