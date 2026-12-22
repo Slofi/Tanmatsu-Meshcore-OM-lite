@@ -5316,6 +5316,7 @@ extern "C" void app_main(void) {
                      (pg == tm::Page::Nodes && nodes_bar) ||
                      (pg == tm::Page::Rptr && g_rptr_mode == 1) ||
                      g_rptr_set_edit || g_rptr_region_name_edit || g_radio_freq_edit ||
+                     g_region_edit_open ||   // S552 merge (Claude): H's "New region..." field on the Chat list
                      (pg == tm::Page::Settings && settings_frame.subPage() && g_chat_field != ChatField::None);
         b.popup = settings_frame.confirmOpen() || leave_confirm_open || g_emoji_picker.open ||
                   g_radio_pick_kind != RadioPickKind::None ||
@@ -5323,7 +5324,8 @@ extern "C" void app_main(void) {
                   (pg == tm::Page::Nodes && (node_menu_open || node_trace_shown)) ||
                   (pg == tm::Page::Chat && (chat_menu_open || chat_info_open)) ||
                   (pg == tm::Page::Map && (map_menu_open || map_sheet != 0)) ||
-                  g_rptr_region_pick || g_rptr_region_menu || g_rptr_region_parent_pick;
+                  g_rptr_region_pick || g_rptr_region_menu || g_rptr_region_parent_pick ||
+                  g_region_pick_open;   // S552 merge (Claude): H's region picker sheet on the Chat list
         b.mapGesture = (pg == tm::Page::Map && map_pick);
         om::ui::MsgPopupView pv;
         b.toast = om::ui::msgPopupView(&pv);
@@ -6308,6 +6310,11 @@ extern "C" void app_main(void) {
                 if (page_now == tm::Page::Chat && chat_open) {
                     own.composer       = true;
                     own.mention_picker = chat_mention;
+                }
+                if (page_now == tm::Page::Chat) {
+                    // S552 merge (Claude): H's region picker / "New region..." field own their keys too.
+                    if (g_region_edit_open) own.text_field = true;
+                    if (g_region_pick_open || chat_menu_open || chat_info_open) own.sheet = true;
                 }
                 if (page_now == tm::Page::Nodes) {
                     own.search = nodes_bar;
