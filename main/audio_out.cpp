@@ -45,6 +45,12 @@ constexpr int kQueueLen = 3;   // one playing + a couple waiting; a full queue d
 constexpr int kStageFrames = 256;
 // kAmpSettleMs is the header's: a caller that must not cut a phrase short (the S525 shutdown) waits for it too.
 constexpr int kTailSilenceMs = 30;
+// S552-P: the audio task is normally below the radio (5) and persist (3) tasks, which is fine for a short
+// notification but NOT for the long goodbye: a packet's Ed25519 verify or an async flash write can hold the
+// CPU past the I2S DMA ring and cut a glitch into the phrase. Space Dusk (and only it) runs at 6 until the
+// amplifier is off; the hold path's Soft Lo keeps its existing priority/scheduling.
+constexpr UBaseType_t kAudioTaskPriority = 2;
+constexpr UBaseType_t kGoodbyePriority   = 6;
 // S516/EST-478: the volume tick's own floor. The key repeat is capped at ~6/s, so this is only a guard
 // against a repeat arriving twice; it is separate from the 400 ms notification gate.
 constexpr uint32_t kVolumeTickGapMs = 100;
@@ -80,6 +86,14 @@ constexpr uint8_t kWelcomeEvent = 0xFE;
 int16_t*          s_welcomeBuf  = nullptr;
 int               s_welcomeN    = 0;
 int               s_welcomePeak = 0;
+// S552-P: "Space Dusk", the long goodbye, pre-rendered ONCE at begin() into its own PSRAM buffer. Its
+// request byte plays this buffer through the same queue, like the short shutdown and the welcome. The I2S
+// DMA ring size is measured once too, so the tail can flush every queued descriptor before amp off.
+constexpr uint8_t kDuskEvent = 0xFD;
+int16_t*          s_duskBuf  = nullptr;
+int               s_duskN    = 0;
+int               s_duskPeak = 0;
+int               s_dmaRingFrames = 0;
 
 uint32_t nowMs() { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -88,8 +102,10 @@ bool enqueue(uint8_t sound, uint8_t event) {
   const PlayRequest req{sound, event};
   if (xQueueSend(s_queue, &req, 0) != pdTRUE) {
     ++s_dropped;
-    const char* what = (event == kWelcomeEvent) ? "welcome"
-                                                 : tm::soundcfg::eventKey((tm::soundcfg::Event)event);
+    const char* what = (event == kWelcomeEvent)       ? "welcome"
+                       : (event == kPrerenderedEvent) ? "shutdown"
+                       : (event == kDuskEvent)        ? "shutdown dusk"
+                                                      : tm::soundcfg::eventKey((tm::soundcfg::Event)event);
     ESP_LOGW(TAG, "queue full, dropped %s sound %u (%lu dropped)", what, (unsigned)sound,
              (unsigned long)s_dropped);
     return false;
@@ -133,9 +149,18 @@ bool writeMono(const int16_t* mono, int n, bool diag = false, int64_t t0_us = 0)
 
 // Keep the amplifier on until the DMA has actually played the last sample, then give the hardware a
 // moment of quiet before the amp goes off (no click at the end).
+//
+// S552-P (the "short/weird bloob"): the I2S channel runs a ring of DMA descriptors continuously, so
+// i2s_channel_write() returns once the samples are copied into the ring, NOT once they have been played.
+// The old 30 ms of zeros fitted in the ring and returned at once; bsp_audio_set_amplifier(false) then
+// cut off the phrase's last ~45-60 ms (the end of Soft Lo's second note — literally a short bloob).
+// Write one whole DMA ring of silence first: that write cannot finish until the descriptors holding the
+// phrase's tail have completed, so the phrase really is out of the speaker; then wait kTailSilenceMs of
+// real quiet before switching the amplifier off.
 void writeTailSilence() {
   static int16_t zeros[kStageFrames * 2];
-  int frames = (int)((om::sound::kRate * (uint32_t)kTailSilenceMs) / 1000u);
+  const int ring = s_dmaRingFrames > 0 ? s_dmaRingFrames : (6 * 240);   // the BSP/IDF 16 kHz default
+  int frames = ring;
   while (frames > 0) {
     const int chunk = frames > kStageFrames ? kStageFrames : frames;
     size_t    written = 0;
@@ -144,7 +169,26 @@ void writeTailSilence() {
     if (err != ESP_OK || written == 0) break;
     frames -= chunk;
   }
+  vTaskDelay(pdMS_TO_TICKS(kTailSilenceMs));
 }
+
+// S552-P: raise the audio task above the radio (5) for Space Dusk, and put it back when the iteration
+// ends (including on the skip/continue paths). A tiny RAII guard keeps every exit honest.
+struct TaskPriorityLift {
+  bool        active = false;
+  UBaseType_t old    = 0;
+  explicit TaskPriorityLift(bool lift) {
+    if (!lift) return;
+    old = uxTaskPriorityGet(nullptr);
+    if (old < kGoodbyePriority) {
+      vTaskPrioritySet(nullptr, kGoodbyePriority);
+      active = true;
+    }
+  }
+  ~TaskPriorityLift() {
+    if (active) vTaskPrioritySet(nullptr, old);
+  }
+};
 
 void audioTask(void*) {
   PlayRequest req{};
@@ -152,35 +196,48 @@ void audioTask(void*) {
     if (xQueueReceive(s_queue, &req, portMAX_DELAY) != pdTRUE) continue;
     const uint8_t soundId = req.sound;
     const bool    welcome = (req.event == kWelcomeEvent);
+    const bool    dusk    = (req.event == kDuskEvent);
+    // S552-P: Space Dusk alone gets the goodbye priority until this iteration ends (see TaskPriorityLift).
+    TaskPriorityLift lift(dusk);
     if (welcome) {
       if (s_welcomeBuf == nullptr || s_welcomeN <= 0) {
         ESP_LOGW(TAG, "welcome sound skipped: not pre-rendered");
         continue;
       }
+    } else if (dusk) {
+      if (s_duskBuf == nullptr || s_duskN <= 0) {
+        ESP_LOGW(TAG, "shutdown dusk skipped: not pre-rendered");
+        continue;
+      }
     } else if (!om::sound::validSound(soundId)) {
       continue;
     }
-    // S525 r4: the shutdown phrase only. These four lines (dequeued, amp on, first write returned, last write
+    // S525 r4: the shutdown phrases only. These four lines (dequeued, amp on, first write returned, last write
     // returned) say whether the phrase started before the CH32 cut (~550 ms after the hold). Behaviour is
-    // unchanged: logging only.
+    // unchanged: logging only. The long Space Dusk on the Esc paths logs the same timings.
     // Claude, S525 review: keyed on the goodbye REQUEST, not the id: "Soft Lo" (70) is also the New node default.
-    const bool shutDiag = (req.event == kPrerenderedEvent);
+    const bool shutDiag = (req.event == kPrerenderedEvent) || dusk;
     const int64_t t_deq = esp_timer_get_time();
     if (shutDiag)
       ESP_LOGI(TAG, "shutdown diag: request dequeued at %lld ms", (long long)(t_deq / 1000));
 
     om::sound::RenderInfo info{};
     const int64_t renderStart = esp_timer_get_time();
-    const bool    preShut = (shutDiag && s_shutBuf != nullptr && s_shutN > 0);
+    const bool    preShut = (req.event == kPrerenderedEvent && s_shutBuf != nullptr && s_shutN > 0);
+    const bool    preDusk = (dusk && s_duskBuf != nullptr && s_duskN > 0);
     const bool    preWelc = (welcome && s_welcomeBuf != nullptr && s_welcomeN > 0);
-    const bool    pre     = preShut || preWelc;
-    const int16_t* src    = preShut ? s_shutBuf : preWelc ? s_welcomeBuf : s_buf;
+    const bool    pre     = preShut || preDusk || preWelc;
+    const int16_t* src    = preShut ? s_shutBuf : preDusk ? s_duskBuf : preWelc ? s_welcomeBuf : s_buf;
     const int n = preShut ? s_shutN
-                          : preWelc ? s_welcomeN
-                                    : om::sound::renderSound(soundId, s_buf, s_bufSamples, &info);
+                          : preDusk ? s_duskN
+                                    : preWelc ? s_welcomeN
+                                              : om::sound::renderSound(soundId, s_buf, s_bufSamples, &info);
     if (preShut) {
       info.samples = s_shutN;
       info.peak    = s_shutPeak;   // S526 rB: the real peak of the pre-rendered buffer, not the unused RenderInfo's 0
+    } else if (preDusk) {
+      info.samples = s_duskN;
+      info.peak    = s_duskPeak;
     } else if (preWelc) {
       info.samples = s_welcomeN;
       info.peak    = s_welcomePeak;
@@ -221,9 +278,11 @@ void audioTask(void*) {
 
     ++s_played;
     const char* what = preShut ? "shutdown"
+                       : preDusk ? "shutdown"
                        : preWelc ? "welcome"
                                  : tm::soundcfg::eventKey((tm::soundcfg::Event)req.event);
-    const char* name = preWelc ? "Space Dawn"
+    const char* name = preDusk ? "Space Dusk"
+                       : preWelc ? "Space Dawn"
                        : (om::sound::soundName(soundId) != nullptr ? om::sound::soundName(soundId) : "?");
     ESP_LOGI(TAG, "play %s sound=%u \"%s\" samples=%d peak=%d even_q15=%lu render_us=%lld stack=%u",
              what, (unsigned)soundId, name, info.samples, info.peak, (unsigned long)evenGainQ,
@@ -275,6 +334,17 @@ bool begin() {
   }
   bsp_audio_set_volume(tm::soundcfg::bspVolumeForRegister(tm::soundcfg::volumeRegister(om::soundstore::settings().volume)));
   bsp_audio_set_amplifier(false);   // no hiss while nothing is playing
+  // S552-P: the I2S DMA ring's total size (bytes), needed by writeTailSilence() so the amplifier stays on
+  // until the phrase's last queued descriptor has really been played. 16-bit stereo -> 4 bytes per frame.
+  {
+    i2s_chan_info_t ci{};
+    if (i2s_channel_get_info(s_i2s, &ci) == ESP_OK && ci.total_dma_buf_size > 0) {
+      s_dmaRingFrames = (int)(ci.total_dma_buf_size / (2u * sizeof(int16_t)));
+    }
+    if (s_dmaRingFrames <= 0) s_dmaRingFrames = 6 * 240;   // I2S_CHANNEL_DEFAULT_CONFIG (6 x 240 frames)
+    ESP_LOGI(TAG, "i2s dma ring: %d frames (%d ms at %u Hz)", s_dmaRingFrames,
+             (int)((s_dmaRingFrames * 1000u) / (unsigned)om::sound::kRate), (unsigned)om::sound::kRate);
+  }
 
   s_buf = (int16_t*)heap_caps_malloc((size_t)om::sound::kMaxSamples * sizeof(int16_t),
                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -298,7 +368,7 @@ bool begin() {
     s_i2s   = nullptr;
     return false;
   }
-  if (xTaskCreate(audioTask, "om-audio", 4096, nullptr, 2, nullptr) != pdPASS) {
+  if (xTaskCreate(audioTask, "om-audio", 4096, nullptr, kAudioTaskPriority, nullptr) != pdPASS) {
     ESP_LOGW(TAG, "audio unavailable, running silent (task)");
     heap_caps_free(s_buf);
     vQueueDelete(s_queue);
@@ -352,6 +422,30 @@ bool begin() {
     ESP_LOGI(TAG, "welcome phrase %s (%d samples, peak %d, %d ms)",
              s_welcomeN > 0 ? "pre-rendered" : "NOT pre-rendered", s_welcomeN, s_welcomePeak,
              om::welcome::kTotalMs);
+  }
+  // S552-P: "Space Dusk", the long goodbye, rendered ONCE here into its own PSRAM buffer (the welcome has
+  // its own buffer above, the short Soft Lo has s_shutBuf, s_buf is the library scratch). If PSRAM refuses,
+  // one log line; playShutdownDusk() then falls back to the short phrase rather than going silent.
+  {
+    const int cap = om::welcome::kDuskSamples;
+    s_duskBuf = (int16_t*)heap_caps_malloc((size_t)cap * sizeof(int16_t),
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_duskBuf != nullptr) {
+      s_duskN = om::welcome::renderDusk(s_duskBuf, cap);
+      if (s_duskN <= 0) {
+        heap_caps_free(s_duskBuf);
+        s_duskBuf = nullptr;
+        s_duskN   = 0;
+      }
+    }
+    s_duskPeak = 0;
+    for (int i = 0; i < s_duskN; ++i) {
+      const int v = s_duskBuf[i] < 0 ? -(int)s_duskBuf[i] : (int)s_duskBuf[i];
+      if (v > s_duskPeak) s_duskPeak = v;
+    }
+    ESP_LOGI(TAG, "power-off phrase %s (%d samples, peak %d, %d ms)",
+             s_duskN > 0 ? "pre-rendered" : "NOT pre-rendered", s_duskN, s_duskPeak,
+             om::welcome::kDuskTotalMs);
   }
   s_lastPlayMs = nowMs() - tm::soundcfg::kSoundMinGapMs;
   s_ready      = true;
@@ -425,6 +519,28 @@ uint32_t playShutdown() {
   const uint32_t ms = (uint32_t)om::sound::soundMs(id);
   ESP_LOGI(TAG, "shutdown sound queued: sound=%u \"%s\" %lu ms", (unsigned)id,
            om::sound::soundName(id) != nullptr ? om::sound::soundName(id) : "?", (unsigned long)ms);
+  return ms;
+}
+
+// S552-P: the long goodbye "Space Dusk" on the two exits that have time. Same skip rules as playShutdown()
+// (ready, Sound master switch and volume 0; the Welcome switch does NOT silence it), no 400 ms gate, and
+// the same return contract: the phrase's length in ms when queued, 0 when not. If the PSRAM buffer was not
+// pre-rendered, fall back to the short Soft Lo so a power-off/reboot still has a goodbye.
+uint32_t playShutdownDusk() {
+  if (!s_ready) return 0;
+  const tm::soundcfg::SoundSettings& st = om::soundstore::settings();
+  if (!st.master || st.volume == 0) {
+    ESP_LOGI(TAG, "shutdown sound skipped (%s)", !st.master ? "Sound off" : "volume 0");
+    return 0;
+  }
+  if (s_duskBuf == nullptr || s_duskN <= 0) {
+    ESP_LOGW(TAG, "shutdown dusk skipped: not pre-rendered; using the short goodbye");
+    return playShutdown();
+  }
+  if (!enqueue(0, kDuskEvent)) return 0;
+  s_lastPlayMs = nowMs();
+  const uint32_t ms = (uint32_t)om::welcome::kDuskTotalMs;
+  ESP_LOGI(TAG, "shutdown sound queued: \"Space Dusk\" %lu ms (%d samples)", (unsigned long)ms, s_duskN);
   return ms;
 }
 

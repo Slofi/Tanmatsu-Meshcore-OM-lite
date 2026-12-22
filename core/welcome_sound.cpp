@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
-// S551-G: the Tanmatsu-only welcome sound, "Space Dawn". See welcome_sound.h for the phrase and the split.
+// S551-G/S552-P: the two Tanmatsu-only fixed phrases, "Space Dawn" and "Space Dusk".
+// See welcome_sound.h for the note lists and the split.
 //
 // The renderer follows the shared library's shape (firmware/src/sound_synth.cpp): one pass over a fixed
 // note table, sine partials with a smoothstep attack + exponential decay + linear release, a gentle
 // one-pole low-pass, then a short tail fade to exactly zero. Unlike the shared library's per-note bound
-// this phrase has one fixed, levelled design scale (0.725): its loudest 50 ms window lands at ~-11 dBFS,
-// the same loudness the shared normal sounds get from Even out volumes, and the peak (~18.5k) is well
-// below the shared kPeakTarget (28000). A final rescale keeps the headroom promise if the table changes.
+// each phrase has one fixed, levelled design scale: its loudest 50 ms window lands at ~-11 dBFS, the same
+// loudness the shared normal sounds get from Even out volumes, and the peak (~18.5k) is well below the
+// shared kPeakTarget (28000). A final rescale keeps the headroom promise if a table changes.
 #include "welcome_sound.h"
 
 #include <math.h>
@@ -19,7 +20,9 @@ constexpr float kPi = 3.14159265358979323846f;
 constexpr float kLowpassHz = 6500.0f;   // gentle, the same as the shared synth
 constexpr float kAliasMaxHz = 7200.0f;  // skip a partial above this (Nyquist is 8 kHz)
 constexpr int kTailFadeMs = 3;          // final ramp to exactly zero (no click at the end)
-constexpr float kDesignScale = 0.725f;  // levelled for ~-11 dBFS loudest window, peak ~18.5k
+constexpr float kDawnScale = 0.725f;    // Space Dawn: levelled for ~-11 dBFS loudest window, peak ~18.5k
+// Space Dusk is levelled independently to the same target (see test/host/test_welcome_sound.cpp).
+constexpr float kDuskScale = 0.687f;
 
 enum class Voice : uint8_t { Soft = 0, Kalimba, Chime, Bell, Count };
 
@@ -54,7 +57,7 @@ struct Note {
   uint8_t level;   // 0..255, relative loudness inside the phrase
 };
 
-constexpr Note kNotes[] = {
+constexpr Note kDawnNotes[] = {
     {0, 600, 330, Voice::Soft, 150},       // E4 pad: the dark sky
     {120, 160, 494, Voice::Kalimba, 165},  // B4: first star
     {240, 160, 659, Voice::Chime, 175},    // E5
@@ -63,7 +66,22 @@ constexpr Note kNotes[] = {
     {650, 500, 1319, Voice::Bell, 255},    // E6: the landing (gold ring)
     {700, 450, 494, Voice::Soft, 140},     // B4: warm fifth under the landing, fading out
 };
-constexpr int kNoteCount = (int)(sizeof(kNotes) / sizeof(kNotes[0]));
+constexpr int kDawnNoteCount = (int)(sizeof(kDawnNotes) / sizeof(kDawnNotes[0]));
+
+// S552-P: the mirror of Space Dawn. The same E-major notes and the same voices, reversed in time:
+// the gold bell rings out first while the chimes and the kalimba walk down to the E4 pad that closes
+// the dark sky. Levels keep the start (bell + bed) at the same loudness as Dawn's landing bell, with
+// the falling chimes a little under it so nothing pokes out on the small speaker.
+constexpr Note kDuskNotes[] = {
+    {0, 450, 1319, Voice::Bell, 255},      // E6: the gold ring rings out
+    {0, 400, 659, Voice::Soft, 120},       // E5: quiet bed under the bell
+    {150, 180, 988, Voice::Chime, 170},    // B5
+    {300, 180, 831, Voice::Chime, 170},    // G#5
+    {450, 200, 659, Voice::Chime, 175},    // E5
+    {600, 220, 494, Voice::Kalimba, 160},  // B4
+    {750, 650, 330, Voice::Soft, 150},     // E4 pad: the dark sky closing, a slow fade to silence
+};
+constexpr int kDuskNoteCount = (int)(sizeof(kDuskNotes) / sizeof(kDuskNotes[0]));
 
 const char* voiceName(Voice v) {
   switch (v) {
@@ -95,23 +113,11 @@ float envelopeAt(const VoiceDef& v, float tSec, float durSec, float releaseSec) 
   return a * d * r;
 }
 
-}  // namespace
-
-int noteCount() { return kNoteCount; }
-
-bool note(int index, NoteInfo* out) {
-  if (out == nullptr || index < 0 || index >= kNoteCount) return false;
-  const Note& n = kNotes[index];
-  out->atMs = n.atMs;
-  out->durMs = n.durMs;
-  out->hz = n.hz;
-  out->voice = voiceName(n.voice);
-  return true;
-}
-
-int render(int16_t* out, int cap) {
+// The shared one-pass renderer for both phrases. notes[] is fixed, totalMs is the phrase's length,
+// designScale is that phrase's levelled scale. Deterministic and allocation-free.
+int renderPhrase(const Note* notes, int count, int totalMs, float designScale, int16_t* out, int cap) {
   if (out == nullptr || cap <= 0) return 0;
-  const int total = kSamples;
+  const int total = (int)((om::sound::kRate * (uint32_t)totalMs) / 1000u);
   const int n = cap < total ? cap : total;
 
   const float lpA = 1.0f - expf(-2.0f * kPi * kLowpassHz / (float)om::sound::kRate);
@@ -123,8 +129,8 @@ int render(int16_t* out, int cap) {
   for (int i = 0; i < n; ++i) {
     const float tSec = (float)i / (float)om::sound::kRate;
     float sum = 0.0f;
-    for (int k = 0; k < kNoteCount; ++k) {
-      const Note& nn = kNotes[k];
+    for (int k = 0; k < count; ++k) {
+      const Note& nn = notes[k];
       const float noteT = tSec - (float)nn.atMs / 1000.0f;
       const float noteDur = (float)nn.durMs / 1000.0f;
       if (noteT < 0.0f || noteT >= noteDur) continue;
@@ -145,7 +151,7 @@ int render(int16_t* out, int cap) {
     lp += lpA * (sum - lp);
     float value = lp;
     if (fadeN > 0 && i >= n - fadeN) value *= (float)(n - 1 - i) / (float)fadeN;
-    int s = (int)lroundf(value * kDesignScale * 32767.0f);
+    int s = (int)lroundf(value * designScale * 32767.0f);
     if (s > 32767) s = 32767;
     if (s < -32768) s = -32768;
     const int mag = s < 0 ? -s : s;
@@ -165,6 +171,34 @@ int render(int16_t* out, int cap) {
     }
   }
   return n;
+}
+
+bool noteInfoOf(const Note* notes, int count, int index, NoteInfo* out) {
+  if (out == nullptr || index < 0 || index >= count) return false;
+  const Note& n = notes[index];
+  out->atMs = n.atMs;
+  out->durMs = n.durMs;
+  out->hz = n.hz;
+  out->voice = voiceName(n.voice);
+  return true;
+}
+
+}  // namespace
+
+int noteCount() { return kDawnNoteCount; }
+
+bool note(int index, NoteInfo* out) { return noteInfoOf(kDawnNotes, kDawnNoteCount, index, out); }
+
+int render(int16_t* out, int cap) {
+  return renderPhrase(kDawnNotes, kDawnNoteCount, kTotalMs, kDawnScale, out, cap);
+}
+
+int duskNoteCount() { return kDuskNoteCount; }
+
+bool duskNote(int index, NoteInfo* out) { return noteInfoOf(kDuskNotes, kDuskNoteCount, index, out); }
+
+int renderDusk(int16_t* out, int cap) {
+  return renderPhrase(kDuskNotes, kDuskNoteCount, kDuskTotalMs, kDuskScale, out, cap);
 }
 
 }  // namespace welcome

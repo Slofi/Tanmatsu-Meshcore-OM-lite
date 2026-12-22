@@ -457,10 +457,12 @@ void screenLightsOn() {
 }
 
 static void leaveToLauncher() {
-    // S526 (Filip: "no sound when restarting tanmatsu via Esc - Reboot.. Screen is ok, but no sound. and make it
-    // still a 1s longer"): the same pre-rendered goodbye as power off, queued FIRST (it plays on the P4's I2S, not
-    // the C6 that is cycled below), and the frame held 2.5 s from its blit (was 1.5 s), measured and logged.
-    const uint32_t goodbye_ms = om::audioout::playShutdown();
+    // S552-P: the long goodbye "Space Dusk" is queued AFTER the save/unmount and the frame blit, not first.
+    // The ESC power-off "weird bloob" investigation found two ways the old order hurt the phrase: the
+    // amplifier was cut before the DMA ring had played the phrase's tail (fixed in audio_out.cpp), and the
+    // storage flush/unmount ran while the phrase played (flash cache stalls can starve the audio task).
+    // With the sound queued here, the 2.5 s frame hold below covers the whole 1.4 s phrase, and it still
+    // plays on the P4's I2S, unaffected by the C6 cycle that follows.
     // S515/EST-468: hand the LEDs back BEFORE the handover, like the backlight: all dark, then automatic mode,
     // so the launcher's Wi-Fi/power indicators are not left dim or off.
     om::led::restoreAutomatic();
@@ -501,13 +503,23 @@ static void leaveToLauncher() {
     drawTextCentred(g_screen, Face::Body, kTmW / 2, 300, "So long, and thanks for all the fish.", kAcc);
     const bool    shown       = g_screen.present();
     const int64_t t_blit_us   = esp_timer_get_time();
+    // S552-P: the long goodbye is queued now that every storage write is done and the words are on the glass.
+    const uint32_t goodbye_ms = om::audioout::playShutdownDusk();
+    const int64_t  t_sound_us = esp_timer_get_time();
     ESP_LOGI(TAG, "back-to-the-menu frame drawn (panel blit %s), goodbye sound %lu ms", shown ? "ok" : "REFUSED",
              (unsigned long)goodbye_ms);
     powerCycleC6();          // hand the launcher a C6 it can attach to; the message stays on screen
     // S501: long enough to read (600 ms was missed on glass); S526: 2.5 s from the blit, the C6 cycle included.
+    // S552-P: and never hand over before the phrase length + amplifier settle + margin, even if the frame
+    // hold was consumed by a slow C6 cycle or a slow earlier save.
     constexpr uint32_t kRebootFrameMs = 2500;
     const uint32_t     spent_ms       = (uint32_t)((esp_timer_get_time() - t_blit_us) / 1000);
     if (spent_ms < kRebootFrameMs) vTaskDelay(pdMS_TO_TICKS(kRebootFrameMs - spent_ms));
+    if (goodbye_ms > 0) {
+        const uint32_t want_sound_ms = goodbye_ms + om::audioout::kAmpSettleMs + om::audioout::kPhraseMarginMs;
+        const uint32_t since_sound_ms = (uint32_t)((esp_timer_get_time() - t_sound_us) / 1000);
+        if (since_sound_ms < want_sound_ms) vTaskDelay(pdMS_TO_TICKS(want_sound_ms - since_sound_ms));
+    }
     ESP_LOGI(TAG, "back-to-the-menu frame held %lu ms (want %lu)",
              (unsigned long)((esp_timer_get_time() - t_blit_us) / 1000), (unsigned long)kRebootFrameMs);
     g_screen.clear(0x0000);
@@ -6025,24 +6037,29 @@ extern "C" void app_main(void) {
         dirty = true;
     };
 
-    // ---- S525: the one goodbye. Called from the hold tick and from the Launcher's "Power off" button.
-    // ORDER matters: the CH32 may cut ~300 ms after the hold, so the sound is queued FIRST, then the lights,
-    // then ONE full-screen frame, then the write flag, then the wait and the power-off call.
-    //  * `clean` is the Launcher path: a full save + unmount of /int happens BEFORE the sound (it writes).
-    //  * the hold path does NOT call nodeStorageShutdown: the cut may land mid-write, and the files are
-    //    cut-safe by design; it only stops the main task from STARTING a new write.
+    // ---- S525/S552-P: the one goodbye. Called from the hold tick and from the Launcher's "Power off" button.
+    // ORDER matters:
+    //  * the HOLD path (`clean == false`) is cut by the CH32 ~550 ms after the press, so its short 250 ms
+    //    "Soft Lo" is queued FIRST, then the lights, then ONE full-screen frame, then the write flag, then
+    //    the existing 300-400 ms wait and the power-off call. It does NOT call nodeStorageShutdown (the cut
+    //    may land mid-write). Its timing is unchanged.
+    //  * the SHEET path (`clean == true`) has time: it plays the 1.4 s "Space Dusk", keeps the frame's 3 s
+    //    minimum, and does its storage save + /int unmount AFTER the phrase has finished, so no flash/SD
+    //    write can starve the audio task or share the bus with the phrase.
     auto powerOffSequence = [&](bool clean) {
         if (powering_off) return;
         const int64_t t0_us = esp_timer_get_time();
         // a. the goodbye phrase FIRST, before even the log line (v89 on the glass: the hold queued it 60 ms after
-        //    its own log, and the cut came before a sample played). It is pre-rendered since v90.
-        const uint32_t sound_ms = om::audioout::playShutdown();
-        // S525 r6: a brightness step from the last seconds must survive the cut. One u8, written BEFORE the
-        // "no new NVS write" flag below; NVS is crash-safe by design.
-        om::brightstore::flush();
-        // S530 P8: the goodbye path's last write, BEFORE the flag; the seen point must be durable too.
-        om::mc::flushSeenPoints(true);
-        if (!clean) om::mc::stopNewWrites();   // S530 P7: drop any queued contact write; no new flash starts
+        //    its own log, and the cut came before a sample played). Both phrases are pre-rendered.
+        const uint32_t sound_ms = clean ? om::audioout::playShutdownDusk() : om::audioout::playShutdown();
+        // S525 r6 / S530 P8: the last NVS/SD writes before the "no new NVS write" flag. On the HOLD path they
+        // stay here (the CH32 may cut at any moment). On the SHEET path they wait until the phrase has been
+        // played (step d): flash writes disable the cache / stall the audio task and must not overlap it.
+        if (!clean) {
+            om::brightstore::flush();
+            om::mc::flushSeenPoints(true);
+            om::mc::stopNewWrites();   // S530 P7: drop any queued contact write; no new flash starts
+        }
         powering_off = true;   // no new SD/NVS write from the main task past this line
         ESP_LOGI(TAG, "[power] %s: powering off", clean ? "sheet" : "hold");
         // b. if the screen was off, light it: the frame below is for the user, not for a dark panel.
@@ -6062,16 +6079,29 @@ extern "C" void app_main(void) {
         const bool    shown    = g_screen.present();
         const int64_t t_blit_us = esp_timer_get_time();   // S526 rB: the frame's hold is measured from HERE
         ESP_LOGI(TAG, "power-off frame drawn (panel blit %s)", shown ? "ok" : "REFUSED");
-        // d. the sheet path saves AFTER the words are on the glass (say it first, the leaveToLauncher rule), so
-        //    the sheet never sits frozen during the save. The hold path does not save (see above).
+        // d. the sheet path saves AFTER the words are on the glass AND after the phrase has finished (say it
+        //    first, then do the slow work underneath the words, without touching the audio). The hold path
+        //    does not save (see above).
         if (clean) {
+            if (sound_ms > 0) {
+                const uint32_t phrase_ms = sound_ms + om::audioout::kAmpSettleMs + om::audioout::kPhraseMarginMs;
+                const uint32_t played_ms = (uint32_t)((esp_timer_get_time() - t0_us) / 1000);
+                if (played_ms < phrase_ms) vTaskDelay(pdMS_TO_TICKS(phrase_ms - played_ms));
+            }
+            om::brightstore::flush();
+            om::mc::flushSeenPoints(true);
             om::mc::nodeStorageShutdown();
             ESP_LOGI(TAG, "[power] sheet: storage shut down (full save, /int unmounted)");
         }
         // e. let the phrase play, then ask the CH32 to cut. If the hold's own ~550 ms cut comes first, this
         //    function never returns and the bsp_power_off line never appears — that is the expected case.
         //    S525 review: at least 300 ms from the start, so the frame is readable with the sound off too.
-        uint32_t want_ms = sound_ms > 0 ? sound_ms + om::audioout::kAmpSettleMs + 30u : 0u;
+        //    S552-P: the sheet path also waits at least phrase + amplifier settle + margin (the 3 s frame
+        //    minimum still wins for Space Dusk); the hold path keeps its exact old 300-400 ms cap.
+        uint32_t want_ms = sound_ms > 0
+                               ? sound_ms + om::audioout::kAmpSettleMs +
+                                     (clean ? om::audioout::kPhraseMarginMs : 30u)
+                               : 0u;
         if (clean) {
             // S526 rB (the user: 1.5 s was too short to read): the sheet path has no CH32 cut behind it, so the
             // frame stays 3 s. The hold path below keeps its 300-400 ms cap: the CH32 cuts it anyway.

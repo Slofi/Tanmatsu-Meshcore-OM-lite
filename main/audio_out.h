@@ -45,6 +45,11 @@ void setVolume(uint8_t percent);
 // waits for it too: one number, not two.
 constexpr uint32_t kAmpSettleMs = 30;
 
+// S552-P: the extra margin the exits add on top of the phrase length + kAmpSettleMs before they save,
+// hand over or cut power. It covers the audio task's dequeue + amplifier command latency and the DMA
+// tail drain, so the whole phrase has certainly been played. One number for both exit paths.
+constexpr uint32_t kPhraseMarginMs = 150;
+
 // S516/EST-478: a volume key changed the level. Apply the new codec volume and play ONE short tick at it
 // through the existing queue/synth path ("Soft Tick", the L2's Sent default). Nothing is played when the
 // level is 0 (Muted) or the Sound master switch is Off — the volume still moves; the caller's pop-up says
@@ -52,12 +57,21 @@ constexpr uint32_t kAmpSettleMs = 30;
 // events' 400 ms gate.
 bool volumeTick(uint8_t percent);
 
-// S525: the goodbye phrase on a power-off hold, queued FIRST (before the screen and the frame) because the CH32
-// may cut power ~300 ms later. The L2's fixed "Soft Lo" (sound_events.h::kShutdownSound), bypassing the 400 ms
-// notification gate (this is an explicit state change, not a burst) but NOT the Sound master switch or volume 0.
-// Returns the phrase's length in ms when it was queued, and 0 when it was not (not ready, Sound off, volume 0,
-// or a full queue): the caller waits exactly that long plus the amp settle and then powers off.
+// S525: the short goodbye phrase on a power-off HOLD, queued FIRST (before the screen and the frame) because the
+// CH32 may cut power ~300 ms later. The L2's fixed "Soft Lo" (sound_events.h::kShutdownSound), bypassing the
+// 400 ms notification gate (this is an explicit state change, not a burst) but NOT the Sound master switch or
+// volume 0. Returns the phrase's length in ms when it was queued, and 0 when it was not (not ready, Sound off,
+// volume 0, or a full queue): the caller waits exactly that long plus the amp settle and then powers off.
+// The hold path keeps this 250 ms phrase unchanged (S552-P: it is too short for Space Dusk).
 uint32_t playShutdown();
+
+// S552-P: the long goodbye "Space Dusk" on the two exits that have time (the Launcher sheet's Power off and
+// Esc > Reboot to the launcher). Pre-rendered once at begin() into its own PSRAM buffer, queued through the
+// same audio task, bypassing the 400 ms notification gate but following the SAME skip rules as playShutdown()
+// (Sound master switch and volume 0; the Welcome sound switch does NOT silence the goodbye). Returns the
+// phrase's length in ms when it was queued, and 0 when it was not (not ready, Sound off, volume 0, or a full
+// queue). If its buffer was not pre-rendered it falls back to the short Soft Lo rather than going silent.
+uint32_t playShutdownDusk();
 
 // S551-G: the Tanmatsu-only "Space Dawn" welcome, pre-rendered once at begin() into its own PSRAM buffer
 // and queued when the boot splash ends (normal start, or the first-start preset picker). Bypasses the
