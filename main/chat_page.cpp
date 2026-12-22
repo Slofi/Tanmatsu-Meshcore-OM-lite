@@ -552,10 +552,9 @@ void drawChat(Screen& s, const ChatView& v) {
     // full bar since EST-482, so all five fit and none may be dropped.
     static const HintItem hints_list_dm[] = {{"Enter", "open"}, {"esc", "back"},      {"up/dn", "move"},
                                              {"l/r", "column"}, {"backspace", "delete"}};
-    // S529 M3: the composer bar names Super = emoji. The width was measured on sans_hint11 (see the S529
-    // round M notes): the four chips fit the full 800 px bar, so none is dropped.
-    static const HintItem hints_open[] = {{"Enter", "send"}, {"esc", "back"}, {"type", "write"},
-                                          {"Super", "emoji"}};
+    // S529 M3: the composer bar names Super = emoji. S552 K3: it also names Up = select, the first step of
+    // every message action (reply, copy, DM, map, node, info). The five chips fit the full 800 px bar.
+    // The list is core/ui_hints.h's kChatOpenHints, host-tested.
     // S529 M3: while the picker is up it owns the keys. S529 M4: the bar itself is drawEmojiHintBar(), the
     // same one Settings/Nodes/RPTR use, so the sheet's keys are named once.
     // S515/EST-469: three states of the open chat, each with the keys that actually work there. Up/Down no
@@ -594,7 +593,7 @@ void drawChat(Screen& s, const ChatView& v) {
     else if (v.mention_active)
         drawHintBar(s, tm::Page::Chat, hints_mention, 4);
     else
-        drawHintBar(s, tm::Page::Chat, hints_open, 4);
+        drawHintBarSpecs(s, tm::Page::Chat, kChatOpenHints, kChatOpenHintCount);
 }
 
 }  // namespace ui

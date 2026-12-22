@@ -226,27 +226,47 @@ void drawSettings(Screen& s, const SettingsView& v) {
     // a sub-page it returns to the Settings root.
     // S529 M4: the picker is drawn over the page but under the bar, and it owns the bar while it is up. A text
     // page shows "Super emoji" ONLY when the one field decision (fieldTakesEmoji) said this field takes one.
+    // S552 K3: list sub-pages get list keys, text pages keep typing keys, stepper rows name l/r change, and the
+    // radio/GPS picker pop-up names its own keys. The choice is core/ui_hints.h::settingsHintKind (host-tested).
     const bool picker_open = v.picker != nullptr && v.picker->open;
     if (picker_open) {
         drawEmojiSheet(s, *v.picker);
         drawEmojiHintBar(s, tm::Page::Settings);
-    } else if (v.sub_page) {
-        static const HintItem hints[] = {{"type", "write"}, {"Enter", "apply"}, {"esc", "back"}};
-        static const HintItem hints_emoji[] = {{"type", "write"}, {"Super", "emoji"}, {"Enter", "apply"},
-                                               {"esc", "back"}};
-        if (v.sub_emoji)
-            drawHintBar(s, tm::Page::Settings, hints_emoji, 4);
-        else
-            drawHintBar(s, tm::Page::Settings, hints, 3);
-    } else if (v.volume_row) {
-        // S514/EST-451: the Volume row adds '+' / '-'. The six-key page cluster leaves even less room than
-        // the old five, so on this row the bar carries only the three keys that matter here.
-        static const HintItem hints[] = {{"+/-", "volume"}, {"Enter", "change"}, {"esc", "back"}};
-        drawHintBar(s, tm::Page::Settings, hints, 3);
-    } else {
-        static const HintItem hints[] = {{"Enter", "open/change"}, {"esc", "back"}, {"l/r", "tab"},
-                                         {"up/dn", "row"}};
-        drawHintBar(s, tm::Page::Settings, hints, 4);
+        return;
+    }
+    switch (om::ui::settingsHintKind(false, v.radio_picker_open, v.sub_page,
+                                     v.sections != nullptr && v.section_count > 0, v.info_list, v.volume_row,
+                                     v.stepper_row)) {
+        case om::ui::SettingsHintKind::Picker:
+            drawHintBarSpecs(s, tm::Page::Settings, kSettingsPickerHints, kSettingsPickerHintCount);
+            break;
+        case om::ui::SettingsHintKind::ListSubPage:
+            drawHintBarSpecs(s, tm::Page::Settings, kSettingsListHints, kSettingsListHintCount);
+            break;
+        case om::ui::SettingsHintKind::InfoListSubPage:
+            drawHintBarSpecs(s, tm::Page::Settings, kSettingsInfoListHints, kSettingsInfoListHintCount);
+            break;
+        case om::ui::SettingsHintKind::TextSubPage:
+            if (v.sub_emoji)
+                drawHintBarSpecs(s, tm::Page::Settings, kSettingsTextEmojiHints,
+                                 kSettingsTextEmojiHintCount);
+            else
+                drawHintBarSpecs(s, tm::Page::Settings, kSettingsTextHints, kSettingsTextHintCount);
+            break;
+        case om::ui::SettingsHintKind::VolumeRow:
+            // S514/EST-451: the Volume row adds '+' / '-'. The six-key page cluster leaves even less room
+            // than the old five, so on this row the bar carries only the keys that matter here.
+            drawHintBarSpecs(s, tm::Page::Settings, kSettingsVolumeHints, kSettingsVolumeHintCount);
+            break;
+        case om::ui::SettingsHintKind::StepperRow:
+            // S552 K3: Left/Right changes Screen brightness and TX power (like '+'/'-'), and no longer
+            // switches the tab while the row is focused.
+            drawHintBarSpecs(s, tm::Page::Settings, kSettingsStepperHints, kSettingsStepperHintCount);
+            break;
+        case om::ui::SettingsHintKind::Root:
+        default:
+            drawHintBarSpecs(s, tm::Page::Settings, kSettingsRootHints, kSettingsRootHintCount);
+            break;
     }
 }
 

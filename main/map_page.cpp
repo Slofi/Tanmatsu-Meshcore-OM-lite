@@ -20,6 +20,8 @@
 #include "nodes_page.h"   // drawTextClipped, drawTextRightClipped, nodeTypeColour
 #include "rx_path.h"      // S524 r5: hash -> positioned hop (whole-route rule)
 #include "time_source.h"  // hhmmOf: the panel row's HH:MM
+#include "diag_log.h"     // S552 K7: gate the per-frame view log on a USB host
+#include "driver/usb_serial_jtag.h"   // S552 K7: is a host attached to the USB console?
 #include "trace_anim.h"   // S525 r3: the live animated traces (pure, host-tested)
 #include "rx_menu.h"      // S526 v100: rxHopBadge / rxCopiesMark (host-tested)
 #include "type_colour.h"  // S526 rA: the Map's colours by MeshCore payload type (OM's table)
@@ -1153,7 +1155,7 @@ void drawMap(Screen& s, const MapView& v) {
     drawTransmissionOverlay(s, v);
     ms_step(g_map_split.rest_us);   // zoom chip, credits, overlay sheets
 
-    if (composed_us > 0) {
+    if (composed_us > 0 && om::ui::mapViewLogAllowed(usb_serial_jtag_is_connected())) {
         char ztext[8];
         om::map::zoomText(v.z2, ztext, sizeof(ztext));
         ESP_LOGI("tm/map",
@@ -1169,22 +1171,22 @@ void drawMap(Screen& s, const MapView& v) {
         static const HintItem hints[] = {
             {"dpad", "move"}, {"+/-", "zoom"}, {"Enter", "save"}, {"esc", "cancel"}};
         drawHintBar(s, tm::Page::Map, hints, 4);
-    } else if (v.menu_open || v.sheet != 0) {
-        static const HintItem hints[] = {{"up/dn", "move"}, {"Enter", "choose"}, {"esc", "back"}};
-        drawHintBar(s, tm::Page::Map, hints, 3);
+    } else if (v.sheet != 0) {
+        // S552 K3 (bug B3): the Hop list / Details / Ping sheets are modal; only Esc works there.
+        drawHintBarSpecs(s, tm::Page::Map, kMapSheetHints, kMapSheetHintCount);
+    } else if (v.menu_open) {
+        drawHintBarSpecs(s, tm::Page::Map, kMapMenuHints, kMapMenuHintCount);
     } else if (v.panel_open && v.list_focus) {
         // S526 rA: Esc's label says which of its two jobs it will do here (clear a selection / close), and
-        // t/l are ON chips. Enter only exists while something is selected; the chip stays so the bar keeps its
-        // width and the row a user has just selected shows the same keys as before.
-        static const HintItem hints[] = {{"up/dn", "pick"}, {"Enter", "menu"}, {"tab", "map"}, {"esc", "close"},
-                                         {"t", "traces", false}, {"a", "all", false}, {"l", "names", false}};
-        HintItem bar[7];   // S531: + `a all` (7 chips; the MAP-focus row fits 9)
-        for (int i = 0; i < 7; ++i) bar[i] = hints[i];
-        if (v.sel_fp != 0) bar[3].label = "clear";
-        bar[4].on = v.traces;
-        bar[5].on = v.show_all;
-        bar[6].on = v.show_names;
-        drawHintBar(s, tm::Page::Map, bar, 7);
+        // t/l are ON chips. S552 K3: Left/Right switch the HEARD / NODES tab and are named here. The 8 chips
+        // end at x=668 of the 774 px limit (measured on sans_hint11).
+        HintSpec bar[kMapListHintCount];
+        for (int i = 0; i < kMapListHintCount; ++i) bar[i] = kMapListHints[i];
+        if (v.sel_fp != 0) bar[4].label = "clear";
+        bar[5].on = v.traces;
+        bar[6].on = v.show_all;
+        bar[7].on = v.show_names;
+        drawHintBarSpecs(s, tm::Page::Map, bar, kMapListHintCount);
     } else if (v.panel_open) {
         // S529 N2: 9 chips now — the 8 above plus `c centre` (which reads "follow" in gold while FOLLOW is on).
         // Measured on the shipped sans_hint11 advances with chrome.cpp's own rule (kw = max(textWidth(key)+10,
@@ -1206,17 +1208,15 @@ void drawMap(Screen& s, const MapView& v) {
         if (v.follow) bar[8].label = "follow";   // the ON chip says FOLLOW, in gold
         drawHintBar(s, tm::Page::Map, bar, 9);
     } else {
-        // S529 N2: the `c centre` chip (5 -> 6). Measured the same way: the 5 above end at x = 444; with
-        // `c centre` they end at x = 532 (242 px spare), and with the ON label `c follow` at x = 529.
-        static const HintItem hints[] = {{"dpad", "pan"}, {"+/-", "zoom"}, {"t", "traces", false},
-                                         {"l", "names", false}, {"d", "heard"}, {"c", "centre", false}};
-        HintItem on[6];
-        for (int i = 0; i < 6; ++i) on[i] = hints[i];
+        // S529 N2: the `c centre` chip (5 -> 6). S552 K3: `p my pos` is named too; the 7 chips end at x = 626
+        // of the 774 px limit, and with the ON label `c follow` still leave 148 px spare.
+        HintSpec on[kMapClosedHintCount];
+        for (int i = 0; i < kMapClosedHintCount; ++i) on[i] = kMapClosedHints[i];
         on[2].on = v.traces;
         on[3].on = v.show_names;
         on[5].on = v.follow;
         if (v.follow) on[5].label = "follow";
-        drawHintBar(s, tm::Page::Map, on, 6);
+        drawHintBarSpecs(s, tm::Page::Map, on, kMapClosedHintCount);
     }
     ms_step(g_map_split.rest_us);   // the hint bar
 }

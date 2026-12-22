@@ -49,5 +49,8 @@ int lastSnrDb();
 // The status bar's short radio text, e.g. "radio 869.618 · RX" (the CURRENT plan) or "radio FAIL".
 const char* statusText();
 
+// S552 K4: the raw driver state ("RX", "off", "FAIL (...)") for the status bar's radio-health marker.
+const char* stateText();
+
 }  // namespace radio
 }  // namespace om

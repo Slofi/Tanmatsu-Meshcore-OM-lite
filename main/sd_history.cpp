@@ -11,6 +11,8 @@
 #include "esp_log.h"
 
 #include "mc_history.h"
+#include "chrome.h"           // S552 K6: the task-safe one-shot notice
+#include "sd_history_notice.h" // S552 K6: the transition rule and its exact words
 #include "../../firmware/src/history/history_log.h"   // findWindowStart: the L2's own window rule
 
 namespace om {
@@ -29,6 +31,15 @@ constexpr const char* kDir = "/sdcard/om-lite/history";
 constexpr long kReadBytes = 32 * 1024;
 
 bool g_ready = false;
+
+// S552 K6: a mid-run failure stops SD history, and every later message would be kept only in RAM. Raise the
+// one-shot notice on the true -> false transition; subsequent calls see g_ready already false and stay quiet.
+void disableMidRun() {
+    const bool was_ready = g_ready;
+    g_ready = false;
+    if (om::ui::sdHistoryStopNeedsNotice(was_ready))
+        om::ui::noticeSet(om::ui::kSdHistoryStoppedNotice, 5000);
+}
 
 void pathFor(char* out, size_t cap, uint8_t hash, const char* name) {
     char file[64];
@@ -141,7 +152,7 @@ bool append(uint8_t channel, uint8_t hash, const char* name, const mc::Message& 
     char path[96];
     pathFor(path, sizeof(path), hash, name);
     if (!appendRecord(path, rec, n)) {
-        g_ready = false;   // a card that disappeared mid-run: stop trying on every message
+        disableMidRun();   // a card that disappeared mid-run: stop trying on every message
         return false;
     }
     (void)channel;   // the file IS the channel
@@ -213,7 +224,7 @@ bool appendDm(const uint8_t pub[32], const mc::DmMessage& m, uint32_t log_id) {
     char path[96];
     pathForDm(path, sizeof(path), pub);
     if (!appendRecord(path, rec, n)) {
-        g_ready = false;
+        disableMidRun();
         return false;
     }
     return true;
@@ -258,7 +269,7 @@ bool appendDmState(const uint8_t pub[32], uint32_t log_id, om::ui::DmState state
     char path[96];
     pathForDm(path, sizeof(path), pub);
     if (!appendRecord(path, rec, n)) {
-        g_ready = false;
+        disableMidRun();
         return false;
     }
     return true;

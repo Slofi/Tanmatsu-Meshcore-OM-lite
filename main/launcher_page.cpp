@@ -117,8 +117,8 @@ void drawLauncher(Screen& s, const LauncherView& v) {
         } else if (!c.available) {
             drawText(s, Face::Body, ix, textBaseline(s, Face::Body, top + 126, 24), "coming later", kDim);
         } else {
-            drawText(s, Face::Body, ix, textBaseline(s, Face::Body, top + 126, 24), "stopped \xc2\xb7 ret starts it",
-                     kDim);
+            drawText(s, Face::Body, ix, textBaseline(s, Face::Body, top + 126, 24),
+                     "stopped \xc2\xb7 Enter starts it", kDim);
         }
     }
 
@@ -134,8 +134,14 @@ void drawLauncher(Screen& s, const LauncherView& v) {
     // The panel's generated faces are the L2 subset (ASCII + Latin-1/Extended-A, tools/mkfonts.py), so the
     // key chips say "l/r" and "Enter" exactly like every other page's hint bar; the preview draws ←→ / Enter in
     // desktop DejaVu. Settings is now the diamond in the page-key cluster, not a left-hand chip.
-    static const HintItem hints[] = {{"l/r", "select"}, {"Enter", "open"}, {"esc", "quit"}};
-    drawHintBar(s, tm::Page::Launcher, hints, 3);
+    // S552 K3: name the Stop key only while the focused card is running, and the Advert key while OM Lite's
+    // radio task exists. The chip widths were measured on sans_hint11 against the page-key cluster.
+    const bool focused_running = count > 0 && focused >= 0 && focused < count &&
+                                 v.cards[focused].available && v.cards[focused].running;
+    const bool advert_available = count > 0 && v.cards[0].available && v.cards[0].running;
+    HintSpec hints[4];
+    const int hn = launcherHints(focused_running, advert_available, hints, 4);
+    drawHintBarSpecs(s, tm::Page::Launcher, hints, hn);
 }
 
 }  // namespace ui

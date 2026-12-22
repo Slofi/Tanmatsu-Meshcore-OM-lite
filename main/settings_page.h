@@ -56,6 +56,12 @@ struct SettingsView {
   // S514/EST-451: the Volume row is focused, so the hint bar carries the '+' / '-' keys. The shell sets
   // this from the focused row's id; the panel only chooses the hints.
   bool volume_row = false;
+  // S552 K3: Screen brightness and TX power are stepper rows too (Left/Right and +/- change them).
+  bool stepper_row = false;
+  // S552 K3: the shared radio/GPS picker pop-up owns the keys while it is up, so the bar names its keys.
+  bool radio_picker_open = false;
+  // S552 K8: the Keys & shortcuts list is informational; its rows have no Enter action.
+  bool info_list = false;
 
   // S534 round S: the FIRST-START preset picker. It is a whole screen of its own (no tabs), with this title
   // and this one line above the 27-row list. Esc is not offered as a way out; the shell owns that rule.

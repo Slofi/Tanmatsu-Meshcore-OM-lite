@@ -87,6 +87,7 @@ extern "C" {
 #include "screen.h"
 #include "boot_splash.h"     // S551-D: the animated boot splash (rules in core/boot_splash_logic.*)
 #include "settings.h"        // EST-445: the Settings frame + General rules (host-tested)
+#include "keys_help.h"       // S552 K8: the Keys & shortcuts manual (host-tested) and the '?' decision
 #include "settings_page.h"   // EST-445: the Settings drawing
 #include "channel_admin.h"   // S514/EST-446: hashtag/base64 rules + the safe NVS rewrite order
 #include "channel_scope.h"   // S513/EST-440: the scope modes and the region-name rule the CHAT rows use
@@ -540,15 +541,19 @@ bool omStart(tm::Core& core) {
     // A radio fault is reported, not fatal: the module's screens must still come up (step 4) and the
     // status bar shows "radio FAIL" instead of pretending.
     // S534: the plan is the user's current setting (migrated values on an old install: exactly kSloPlan).
-    if (om::radio::begin(om::radiosettings::plan())) {
-        om::mc::begin();   // step 3b slice 2: load the channel table (NVS) before any packet arrives
-        om::rptrlink::begin();   // S514/EST-453: remembered repeater passwords (NVS "mcrp")
+    const bool radio_ok = om::radio::begin(om::radiosettings::plan());
+    // S552 K4: even a failed radio start loads the channels/identity and reports the fault; the old
+    // failure branch skipped mc::begin/rptrlink::begin and only logged a warning.
+    om::mc::begin();   // step 3b slice 2: load the channel table (NVS) before any packet arrives
+    om::rptrlink::begin();   // S514/EST-453: remembered repeater passwords (NVS "mcrp")
+    if (radio_ok) {
         // 12 KiB, not 4: this task now verifies Ed25519 signatures (an incoming advert), and 4 KB panicked
         // with a stack protection fault the first time our own advert came back (S501). The task logs its
         // own low-water mark after the work, so the number is measured rather than assumed.
         xTaskCreate(radioTask, "om-radio", 12288, nullptr, 5, &g_radio_task);
     } else {
-        ESP_LOGW(TAG, "OM Lite started without the radio: %s", om::radio::statusText());
+        ESP_LOGE(TAG, "OM Lite started WITHOUT the LoRa radio: %s", om::radio::statusText());
+        om::ui::noticeSet("LoRa radio failed to start", 5000);
     }
     return true;
 }
@@ -601,6 +606,8 @@ enum : uint16_t {
     kSetRowRadioCoding,
     kSetRowRadioApply,
     kSetRowRadioDiscard,
+    // S552 K8: the Keys & shortcuts list in General › DEVICE.
+    kSetRowKeysHelp = 70,
 };
 
 // S535 round U: everything staged here is RAM only. Nothing touches NVS or the radio until Apply.
@@ -708,8 +715,9 @@ const char* gsetTimeZoneValue(tm::Core&) {
     return tm::kTimeZones[om::radiosettings::timeZoneIndex()].name;
 }
 const char* gsetTime(tm::Core&) {
+    // S552 K5: the CURRENT source, not the boot label; updated when GPS or mesh adoption sets the clock.
     snprintf(gset_time, sizeof(gset_time), "%s · %s", om::time_source::hhmmss(),
-             om::time_source::bootSource());
+             om::time_source::currentSource());
     return gset_time;
 }
 const char* gsetSd(tm::Core&) {
@@ -1388,9 +1396,12 @@ int buildGeneralRadioRows() {
 }
 
 static const tm::SettingRow kGeneralDeviceRows[] = {
-    {tm::SettingKind::Info, 0, "Time", "", gsetTime, nullptr},
+    // S552 K5: the row shows the CURRENT source (GPS / mesh / stored / rtc / none).
+    {tm::SettingKind::Info, 0, "Time source", "", gsetTime, nullptr},
     // S534: the POSIX-zone picker; the default is today's CET string.
     {tm::SettingKind::SubPage, kSetRowTimeZone, "Time zone", "", gsetTimeZoneValue, nullptr},
+    // S552 K8: the static Keys & shortcuts manual.
+    {tm::SettingKind::SubPage, kSetRowKeysHelp, "Keys & shortcuts", "", nullptr, nullptr},
     {tm::SettingKind::Info, 0, "SD card", "", gsetSd, nullptr},
     {tm::SettingKind::Info, 0, "Contacts", "", gsetContacts, nullptr},
     {tm::SettingKind::Info, 0, "App version", "", gsetVersion, nullptr},
@@ -1887,6 +1898,35 @@ constexpr size_t    kNodesSettingsRows = 64;
 char                g_nodes_names[kNodesSettingsRows][om::mc::kNameBytes];
 char                g_nodes_meta[kNodesSettingsRows][32];
 tm::SettingRow      g_nodes_sub_rows[kNodesSettingsRows];
+
+// S552 K8: the Keys & shortcuts manual sub-page. A static list built once from core/keys_help.h, its own
+// focus/scroll (the same arithmetic every list sub-page uses), and whether '?' opened it (so Esc returns to
+// the page it was opened from instead of the Settings root).
+bool    g_keys_help_sub           = false;
+bool    g_keys_help_from_shortcut = false;
+int     g_keys_help_focus         = -1;
+int     g_keys_help_scroll        = 0;
+tm::Page g_keys_help_return       = tm::Page::Launcher;
+
+const tm::SettingsSection* keysHelpSections(int* count) {
+    static tm::SettingRow      rows[128];
+    static tm::SettingsSection secs[tm::keyshelp::kGroupCount];
+    static bool                built = false;
+    if (!built) {
+        built = true;
+        int r = 0;
+        for (int g = 0; g < tm::keyshelp::kGroupCount; ++g) {
+            const tm::keyshelp::KeyHelpGroup& grp = tm::keyshelp::kGroups[g];
+            const int start = r;
+            for (int j = 0; j < grp.count && r < 128; ++j, ++r) {
+                rows[r] = tm::SettingRow(tm::SettingKind::Info, 0, grp.rows[j].label, grp.rows[j].keys);
+            }
+            secs[g] = tm::SettingsSection(grp.header, &rows[start], r - start);
+        }
+    }
+    if (count != nullptr) *count = tm::keyshelp::kGroupCount;
+    return secs;
+}
 
 // S515/EST-463: the order buffers the Nodes page sorts into. File scope, never a task stack frame: 2,000 ints is
 // 8 KB, and the loop task has 16 KB. The store lock is held across each use.
@@ -3052,7 +3092,8 @@ extern "C" void app_main(void) {
     //   ADVERT .. mcid/advint (om::mc::advertIntervalSeconds) mapped by core/settings.h
     //   RADIO ... om::radiosettings::plan/txPower/pathHash, the exact values radio_link.cpp pushes and the
     //             advert/channel frames are built with (NVS mcrad; migrated to kSloPlan / 2 B on an old install)
-    //   DEVICE .. time_source::hhmmss/bootSource, g_sd_mounted + sdhistory::ready, mc_store's contact count,
+    //   DEVICE .. time_source::hhmmss/currentSource (S552 K5), g_sd_mounted + sdhistory::ready, mc_store's
+    //             contact count,
     //             tm::kAppVersion, om::radiosettings::timeZoneIndex, heap_caps_get_free_size (internal / PSRAM)
     tm::SettingsFrame settings_frame;
     g_settings_frame = &settings_frame;   // S516/EST-478: the own-key hook's handle (see its comment)
@@ -3111,12 +3152,18 @@ extern "C" void app_main(void) {
         sv.scroll        = settings_frame.scroll;
         sv.sub_page      = settings_frame.subPage();
         // S514/EST-451: the Volume row's hint bar carries '+' / '-'. Only a ROOT row can be the Volume row:
-        // a sub-page has its own focus index into a different list.
-        sv.volume_row = false;
+        // a sub-page has its own focus index into a different list. S552 K3: Screen brightness and TX power
+        // are stepper rows too (Left/Right changes them, so the bar says so instead of "l/r tab").
+        sv.volume_row  = false;
+        sv.stepper_row = false;
         if (!settings_frame.subPage() && settings_frame.tab == tm::kSettingsGeneralTab) {
             const tm::SettingRow* frow = tm::settingsRowAt(sections, n, settings_frame.focus);
-            sv.volume_row = (frow != nullptr && frow->id == kSetRowSoundVolume);
+            sv.volume_row  = (frow != nullptr && frow->id == kSetRowSoundVolume);
+            sv.stepper_row = (frow != nullptr &&
+                              (frow->id == kSetRowScreenBright || frow->id == kSetRowTxPower));
         }
+        sv.radio_picker_open = (g_radio_pick_kind != RadioPickKind::None);
+        sv.info_list         = false;
         sv.sub_title     = "Node name";
         sv.draft         = settings_draft;
         sv.draft_len     = settings_draft_len;
@@ -3195,6 +3242,15 @@ extern "C" void app_main(void) {
             sv.sub_title     = g_chat_title;
             sv.focus         = g_chat_sub_focus;
             sv.scroll        = g_chat_sub_scroll;
+        } else if (settings_frame.subPage() && g_keys_help_sub) {
+            // S552 K8: the static Keys & shortcuts manual. Informational list: no Enter action.
+            int sn = 0;
+            sv.sections      = keysHelpSections(&sn);
+            sv.section_count = sn;
+            sv.sub_title     = "Keys & shortcuts";
+            sv.focus         = g_keys_help_focus;
+            sv.scroll        = g_keys_help_scroll;
+            sv.info_list     = true;
         }
         sv.confirm       = settings_frame.confirmOpen();
         sv.confirm_title = g_confirm_title;
@@ -3237,6 +3293,7 @@ extern "C" void app_main(void) {
     // logged, and the tab rows read names/scopes from the live table on every draw.
     auto closeChatPage = [&]() {
         settings_frame.closeSubPage();
+        g_keys_help_sub = false;   // S552 K8: only one sub-page state is live
         g_sound_sub    = false;   // S514/EST-450
         g_chat_sub     = ChatSub::None;
         g_chat_field   = ChatField::None;
@@ -3251,6 +3308,7 @@ extern "C" void app_main(void) {
     auto openChatList = [&](ChatSub sub) {
         g_chat_sub   = sub;
         g_chat_field = ChatField::None;
+        g_keys_help_sub = false;   // S552 K8
         g_sound_sub  = false;   // S514/EST-450: only one sub-page's state may be live
         g_radio_sub  = RadioSub::None;   // S534
         if (!settings_frame.subPage()) settings_frame.openSubPage();
@@ -3275,6 +3333,7 @@ extern "C" void app_main(void) {
     // chat pages' focus/scroll (and vice versa); the frame's sub-page depth is shared, as it is for every page.
     auto closeNodesPage = [&]() {
         settings_frame.closeSubPage();
+        g_keys_help_sub    = false;   // S552 K8
         g_sound_sub        = false;   // S514/EST-450
         g_nodes_list       = false;
         g_nodes_sub_focus  = -1;
@@ -3286,6 +3345,7 @@ extern "C" void app_main(void) {
     };
     auto openNodesPage = [&]() {
         g_nodes_list = true;
+        g_keys_help_sub = false;   // S552 K8
         g_chat_sub   = ChatSub::None;
         g_chat_field = ChatField::None;
         g_chat_channel = -1;
@@ -3799,6 +3859,7 @@ extern "C" void app_main(void) {
             nv.archive_count = om::mc::contacts().count - nv.unsaved_count;
             nv.sd_mounted  = g_sd_mounted;
             nv.radio_cap   = om::mc::radioCapacity();   // S516: 300 over /int, 32 on the NVS fallback
+            nv.advert_interval_s = om::mc::advertIntervalSeconds();   // S552 K1: the live automatic-advert choice
             if (nodes_focus >= nv.order_count) nodes_focus = nv.order_count > 0 ? nv.order_count - 1 : 0;
             if (nodes_focus < 0) nodes_focus = 0;
             // S514/EST-455: the menu belongs to a STORE row; after a toggle (or an advert) the focus follows it,
@@ -5272,6 +5333,7 @@ extern "C" void app_main(void) {
             // The shell's Settings branch performs this too; this is the same decision for the core's route.
             if (g_settings_frame == nullptr || !g_settings_frame->subPage()) return false;
             g_settings_frame->closeSubPage();
+            g_keys_help_sub    = false;
             g_sound_sub        = false;
             g_nodes_list       = false;
             g_chat_sub         = ChatSub::None;
@@ -5344,6 +5406,10 @@ extern "C" void app_main(void) {
         g_chat_sub   = ChatSub::None;
         g_chat_field = ChatField::None;
         g_chat_channel = -1;
+        g_keys_help_sub = false;   // S552 K8
+        g_keys_help_from_shortcut = false;
+        g_keys_help_focus = -1;
+        g_keys_help_scroll = 0;
         if (!cards[0].running) {
             const tm::StartResult r = core.start("om-lite");
             ESP_LOGI(TAG, "settings: start om-lite: code=%d busy=%s", (int)r.code, tm::resource_name(r.busy));
@@ -5369,6 +5435,21 @@ extern "C" void app_main(void) {
             om::ui::noticeSet("OM Lite is not running", 3000);
         }
         dirty = true;
+    };
+    // S552 K8: open the Keys & shortcuts manual (a Settings › General › DEVICE sub-page). `shortcut` is the
+    // '?' path: Esc closes the manual back to the page it was opened from instead of the Settings root.
+    auto openKeysHelp = [&](tm::Page from, bool shortcut) {
+        openSettings(from);
+        if (core.router().current() != tm::Page::Settings) return;
+        settings_frame.openSubPage();
+        g_keys_help_sub           = true;
+        g_keys_help_from_shortcut = shortcut;
+        g_keys_help_return        = from;
+        int sn = 0;
+        const tm::SettingsSection* ss = keysHelpSections(&sn);
+        g_keys_help_focus  = tm::settingsFirstFocusable(ss, sn);
+        g_keys_help_scroll = 0;
+        dirty              = true;
     };
     // S530 P4: key handlers resolve the focused row with rptrFocusRow() (by the full 6-byte row key)
     // against the shared list; the draw's sorted copy only decides WHICH key is focused.
@@ -6038,6 +6119,42 @@ extern "C" void app_main(void) {
                     dirty = true;
                 }
                 k = tm::Key::None;   // consumed here; no page branch below may see it
+            }
+            // S552 K8: '?' (Shift+/) opens the Keys & shortcuts manual from any page that is not a text
+            // field, composer, search, mention picker, picker, sheet, confirm or pick mode. In every text
+            // field the page branch still sees the '?' character and types it.
+            if (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD && ev.args_keyboard.ascii == '?') {
+                tm::keyshelp::HelpKeyOwners own;
+                own.picker  = g_emoji_picker.open || g_radio_pick_kind != RadioPickKind::None;
+                own.confirm = settings_frame.confirmOpen() || leave_confirm_open;
+                if (page_now == tm::Page::Chat && chat_open) {
+                    own.composer       = true;
+                    own.mention_picker = chat_mention;
+                }
+                if (page_now == tm::Page::Nodes) {
+                    own.search = nodes_bar;
+                    own.sheet  = node_menu_open || node_trace_shown;
+                }
+                if (page_now == tm::Page::Map) {
+                    own.pick_mode = map_pick;
+                    own.sheet     = map_menu_open || map_sheet != 0;
+                }
+                if (page_now == tm::Page::Rptr) {
+                    own.text_field = g_rptr_mode == 1 || g_rptr_set_edit || g_rptr_region_name_edit;
+                    own.sheet = g_rptr_region_pick || g_rptr_region_menu || g_rptr_region_parent_pick;
+                }
+                if (page_now == tm::Page::Settings && settings_frame.subPage()) {
+                    const bool list_sub = g_sound_sub || g_nodes_list || g_radio_sub != RadioSub::None ||
+                                          g_chat_sub != ChatSub::None || g_keys_help_sub;
+                    const bool text_sub = g_chat_field != ChatField::None || g_radio_freq_edit || !list_sub;
+                    if (text_sub) own.text_field = true;
+                    if (g_radio_pick_kind != RadioPickKind::None) own.sheet = true;
+                }
+                if (tm::keyshelp::keysHelpShortcutAllowed(own) &&
+                    !(page_now == tm::Page::Settings && g_keys_help_sub)) {
+                    openKeysHelp(page_now, true);
+                    k = tm::Key::None;
+                }
             }
             if (k != tm::Key::None) {
                 // S529 M4: the picker belongs to the field it was opened on. If that field is gone (a page
@@ -8011,11 +8128,37 @@ extern "C" void app_main(void) {
                                 }
                                 dirty = true;
                             }
+                        } else if (settings_frame.subPage() && g_keys_help_sub) {
+                            // S552 K8: the Keys & shortcuts list scrolls with the same sub-page arithmetic.
+                            // Esc closes it; when '?' opened it from another page, Esc returns there.
+                            tm::SetKey sk = tm::SetKey::None;
+                            if (k == tm::Key::Up) sk = tm::SetKey::Up;
+                            else if (k == tm::Key::Down) sk = tm::SetKey::Down;
+                            else if (k == tm::Key::Enter) sk = tm::SetKey::Enter;
+                            else if (k == tm::Key::Esc) sk = tm::SetKey::Esc;
+                            else if (own_settings_key) sk = tm::SetKey::Settings;
+
+                            int sn = 0;
+                            const tm::SettingsSection* ss = keysHelpSections(&sn);
+                            const tm::SettingsKeyResult r =
+                                tm::settingsSubPageKey(settings_frame, sk, ss, sn, &g_keys_help_focus,
+                                                       &g_keys_help_scroll, om::ui::kSetSubBodyH);
+                            if (r.event == tm::SettingsEvent::CloseSubPage) {
+                                g_keys_help_sub = false;
+                                if (g_keys_help_from_shortcut) {
+                                    g_keys_help_from_shortcut = false;
+                                    const tm::Page back = g_keys_help_return;
+                                    if (back != tm::Page::Settings && back != tm::Page::Count)
+                                        core.goPage(back);
+                                }
+                            }
+                            dirty = true;
                         } else if (settings_frame.subPage()) {
                             // Defensive: a sub-page whose own state is not one of the known ones. The own
                             // key still returns to the Settings root; any other key is swallowed there.
                             if (own_settings_key) {
                                 settings_frame.closeSubPage();
+                                g_keys_help_sub    = false;
                                 g_sound_sub        = false;
                                 g_nodes_list       = false;
                                 g_chat_sub         = ChatSub::None;
@@ -8096,6 +8239,22 @@ extern "C" void app_main(void) {
                                         const tm::SettingsSection* ss = radioTimeZoneSections(&sn);
                                         g_radio_sub_focus  = tm::settingsFirstFocusable(ss, sn);
                                         g_radio_sub_scroll = 0;
+                                    } else if (row != nullptr && row->id == kSetRowKeysHelp) {
+                                        // S552 K8: the static Keys & shortcuts manual (the frame has
+                                        // already opened the sub-page).
+                                        g_keys_help_sub           = true;
+                                        g_keys_help_from_shortcut = false;
+                                        g_sound_sub  = false;
+                                        g_nodes_list = false;
+                                        g_chat_sub   = ChatSub::None;
+                                        g_chat_field = ChatField::None;
+                                        g_chat_channel = -1;
+                                        g_radio_sub  = RadioSub::None;
+                                        g_radio_freq_edit = false;
+                                        int sn = 0;
+                                        const tm::SettingsSection* ss = keysHelpSections(&sn);
+                                        g_keys_help_focus  = tm::settingsFirstFocusable(ss, sn);
+                                        g_keys_help_scroll = 0;
                                     } else if (row != nullptr &&
                                                row->id >= kSetRowSoundEventBase &&
                                                row->id <
@@ -9588,9 +9747,13 @@ extern "C" void app_main(void) {
             if (!powering_off) om::mc::flushSeenPoints(false);
             // S502: apply a time the radio task heard (and correct the CH32 RTC / store the floor), then show it.
             // S525: the floor is an NVS write; no NEW write after the goodbye has started.
+            char old_source[16];
+            snprintf(old_source, sizeof(old_source), "%s", om::time_source::currentSource());
             if (!powering_off) om::time_source::service();
             // S535 round V: freshness first-fix/fix-lost logs, the minute summary, and the GPS clock rule.
             if (!powering_off && om::gpslink::service()) dirty = true;
+            // S552 K5: a GPS or mesh adoption changes the source label; repaint it even on Settings.
+            if (strcmp(old_source, om::time_source::currentSource()) != 0) dirty = true;
             if (strcmp(old_right, view.right_head) != 0 || old_batt != view.battery_pct ||
                 old_charging != view.charging)
                 dirty = true;
@@ -9845,6 +10008,12 @@ extern "C" void app_main(void) {
             // it, so the icon appears at the next 250 ms pass. The GPS number/lit uses the same change-only rule.
             if (om::ui::statusIconsNeedsRepaint()) dirty = true;
             if (om::ui::statusBarGpsNeedsRepaint()) dirty = true;
+            // S552 K4: the LoRa radio's honest marker on every page, in a fixed slot.
+            om::ui::statusBarRadioSet(om::radio::started(), om::radio::stateText());
+            if (om::ui::statusBarRadioNeedsRepaint()) dirty = true;
+            // S552 K5: dim the clock while the time is only the stored floor.
+            om::ui::statusBarClockFloorSet(om::time_source::currentSourceIsFloor());
+            if (om::ui::statusBarClockFloorNeedsRepaint()) dirty = true;
         }
         {
             const tm::Page pnow   = core.router().current();

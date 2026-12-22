@@ -57,6 +57,27 @@ constexpr size_t kClockTextBytes = 9;
 inline constexpr char kClockNoTime[] = "--:--:--";
 bool formatClockText(char* out, size_t cap, bool have_time, int hour, int minute, int second);
 
+// S552 K2: the chat cards' and open messages' HH:MM formatter. Like the clock above, a time that is not known
+// is written as the honest placeholder "--:--" (6 bytes with the NUL), never formatted from epoch 0.
+constexpr size_t kHhmmTextBytes = 6;
+inline constexpr char kHhmmNoTime[] = "--:--";
+bool formatHhmm(char* out, size_t cap, bool have_time, int hour, int minute);
+
+// S552 K5: where the clock's CURRENT value came from, for Settings > Time source. Rtc/Stored are the boot
+// choices; Gps and Mesh are adopted later; None is an unset clock. Only Stored is a floor, not a real time.
+enum class CurrentSource : uint8_t { None = 0, Rtc, Stored, Gps, Mesh };
+constexpr const char* currentSourceLabel(CurrentSource s) {
+    switch (s) {
+        case CurrentSource::Rtc:    return "rtc";
+        case CurrentSource::Stored: return "stored";
+        case CurrentSource::Gps:    return "GPS";
+        case CurrentSource::Mesh:   return "mesh";
+        case CurrentSource::None:
+        default:                    return "none";
+    }
+}
+constexpr bool currentSourceIsFloor(CurrentSource s) { return s == CurrentSource::Stored; }
+
 // Which time to believe at boot. Both the RTC and the stored value mean "this was true at some moment in the
 // past", so the true current time is >= both: the LATER one is the better estimate. The RTC wins a tie because
 // it is the clock that kept running.

@@ -11,6 +11,7 @@
 
 #include "radio_plan.h"   // core/: the numbers live there, not here
 #include "chat_meta.h"    // S524: signalDbmFromRaw, the SX126x stats misread
+#include "radio_health.h" // S552 K4/K5: the status marker and the "last" RSSI label
 
 extern "C" {
 #include "lora.h"
@@ -213,17 +214,14 @@ const char* statusText() {
     // Called once per UI refresh (2 s): the numbers stay live without the radio task having to
     // touch the screen.
     // 96, not 48: -Werror=format-truncation is right — the state can be 23 chars and two counters
-    // can be 10 digits each.
+    // can be 10 digits each. S552 K5: the RSSI is explicitly the LAST packet's value.
     static char out[96];
-    if (s_rx > 0) {
-        snprintf(out, sizeof(out), "radio %.3f · %s · %u/%u · %d dBm",
-                 (double)s_plan.freq_hz / 1000000.0, s_state, (unsigned)s_tx, (unsigned)s_rx, s_last_rssi);
-    } else {
-        snprintf(out, sizeof(out), "radio %.3f · %s · %u/%u",
-                 (double)s_plan.freq_hz / 1000000.0, s_state, (unsigned)s_tx, (unsigned)s_rx);
-    }
+    (void)om::ui::radioHeadText(out, sizeof(out), s_plan.freq_hz, s_state, s_tx, s_rx, s_last_rssi);
     return out;
 }
+
+// S552 K4: the raw driver state ("RX", "off" or "FAIL (...)") for the status bar's fixed-slot marker.
+const char* stateText() { return s_state; }
 
 }  // namespace radio
 }  // namespace om
