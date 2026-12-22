@@ -8,6 +8,9 @@ BUILD ?= build/$(DEVICE)
 FAT ?= 0
 SDKCONFIG_DEFAULTS ?= sdkconfigs/general;sdkconfigs/$(DEVICE)
 SDKCONFIG ?= sdkconfig_$(DEVICE)
+# S552-N: the launcher maps at most 50 x 64 KB = 3200 KB of an AppFS app (docs/PLAN.md section 6.3).
+# IDF's build checks partition_tables/esp32p4-16mb-sizecheck.csv (4096K merged ota_0), not this real limit.
+APPFS_LIMIT_BYTES ?= 3276800
 
 # SDK
 IDF_PATH ?= $(shell if [ -f .IDF_PATH ]; then cat .IDF_PATH; elif [ -d "`pwd`/esp-idf" ]; then echo "`pwd`/esp-idf"; else echo '$(HOME)/.espressif/$(IDF_VERSION)/esp-idf'; fi)
@@ -159,11 +162,26 @@ checkbuildenv:
 	if [ -z "$(IDF_PATH)" ]; then echo "IDF_PATH is not set!"; exit 1; fi
 	if [ -z "$(IDF_TOOLS_PATH)" ]; then echo "IDF_TOOLS_PATH is not set!"; exit 1; fi
 
+# S552-N: ESP-IDF only applies SDKCONFIG_DEFAULTS when generating sdkconfig; an existing sdkconfig keeps old
+# values. If $(SDKCONFIG) still names a different partition CSV (e.g. from before the Tanmatsu-only
+# size-check table), remove it so the build regenerates from SDKCONFIG_DEFAULTS (the same guard spirit as
+# the reference build.sh; it fires only when the partition CSV line disagrees).
+.PHONY: check-partition-csv
+check-partition-csv:
+	@want="$$(grep -m1 '^CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=' 'sdkconfigs/$(DEVICE)' || true)"; \
+	if [ -n "$$want" ] && [ -f "$(SDKCONFIG)" ] && ! grep -qxF "$$want" "$(SDKCONFIG)"; then \
+		echo "S552-N: $(SDKCONFIG) has a stale partition CSV; regenerating it from SDKCONFIG_DEFAULTS"; \
+		rm -f "$(SDKCONFIG)"; \
+	fi
+
 # Building
 
 .PHONY: build
-build: check-sdk icons checkbuildenv
+build: check-sdk check-partition-csv icons checkbuildenv
 	source "$(IDF_SOURCE)" >/dev/null && idf.py $(IDF_PARAMS) build
+ifeq ($(DEVICE), tanmatsu)
+	python3 tools/check-appfs-size.py "$(BUILD)/application.bin" --limit-bytes $(APPFS_LIMIT_BYTES)
+endif
 
 .PHONY: reconfigure
 reconfigure: check-sdk checkbuildenv

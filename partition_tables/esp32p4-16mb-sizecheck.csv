@@ -1,0 +1,21 @@
+# ESP-IDF Partition Table — Tanmatsu BUILD ONLY (never flash this table).
+#
+# S552-N: the app is installed into the launcher's AppFS partition (0x420000), not into ota_0/ota_1.
+# ESP-IDF's app_check_size compares application.bin with the SMALLEST app partition in the build's table,
+# which was the launcher's 2048K ota_0, and failed the build above 2048K. The real ceiling is the launcher's
+# AppFS mapping limit: 50 x 64 KB = 3200 KB (docs/PLAN.md § 6.3); the Makefile enforces that ceiling.
+#
+# This table exists ONLY for the build-time size check. Every device offset and size that matters is
+# IDENTICAL to partition_tables/esp32p4-16mb.csv: nvs, otadata, phy_init, appfs and locfd do not move.
+# The two launcher OTA slots (0x20000..0x420000) are merged into one 4096K ota_0 so IDF's check has 4 MB
+# of headroom while the Makefile catches anything over the real 3200 KB AppFS limit. We upload only
+# application.bin (tools/install-badgelink.sh), so the device keeps its own bootloader/partition table;
+# and even an accidental write of this table could not move nvs, appfs or locfd.
+#
+# Name,   Type, SubType, Offset,   Size,   Flags
+nvs,	data,	nvs,	0x19000,	16K,
+otadata,	data,	ota,	0x1D000,	8K,
+phy_init,	data,	phy,	0x1F000,	4K,
+ota_0,	0,	ota_0,	0x20000,	4096K,
+appfs,	0x43,	3,	0x420000,	8192K,
+locfd,	data,	fat,	0xC20000,	3968K,
