@@ -92,10 +92,11 @@ inline constexpr HintSpec kMapClosedHints[] = {
     {"d", "heard"},  {"c", "centre"}, {"p", "position"}};
 inline constexpr int kMapClosedHintCount = (int)(sizeof(kMapClosedHints) / sizeof(kMapClosedHints[0]));
 
-// S552-Q: the Map's 'p' Position source pop-up owns the bar while it is up: move/Enter choose, the two
-// fast keys g GPS and p pick, Esc closes with no change.
+// S552-Q / S553-A: the Map's 'p' Position source pop-up owns the bar while it is up: Up/Down move, Enter
+// chooses the focused row, g is GPS at once, and p (pressed again) or Esc closes with no change. The four
+// chips end at x = 383 of the 774 px limit (measured on sans_hint11: 97 + 102 + 75 + 91 from x = 18).
 inline constexpr HintSpec kMapPosSourceHints[] = {
-    {"up/dn", "select"}, {"Enter", "choose"}, {"g", "GPS"}, {"p", "pick"}, {"esc", "back"}};
+    {"up/dn", "select"}, {"Enter", "choose"}, {"g", "GPS"}, {"p/esc", "close"}};
 inline constexpr int kMapPosSourceHintCount =
     (int)(sizeof(kMapPosSourceHints) / sizeof(kMapPosSourceHints[0]));
 

@@ -118,6 +118,9 @@ struct RadioPickerItem {
   const char* label = "";
   const char* hint = "";
   bool        current = false;
+  // S553-A2: optional text whose width sizes the fitted panel while `hint` is still the DRAWN text. The
+  // Map sets this to the widest possible GPS status so live GPS changes never resize the open pop-up.
+  const char* measure_hint = nullptr;
 };
 struct RadioPickerView {
   const char* title = "";
@@ -125,6 +128,10 @@ struct RadioPickerView {
   int count = 0;
   int focus = 0;
   int scroll = 0;
+  // S553-A: false = the fixed Settings box (x 96..W-96, y 92..388), exactly as before. true = size the panel
+  // to the rows (title bar + rows + inner padding), centred in the area above the hint bar, using the real
+  // text widths; the Map's two-row Position source pop-up sets it.
+  bool fit = false;
 };
 
 // Draws a whole Settings frame into `s` (does not present it).

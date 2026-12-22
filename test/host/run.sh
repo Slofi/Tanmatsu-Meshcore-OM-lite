@@ -860,9 +860,12 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
     -o "$TASKSTOP"
 "$TASKSTOP"
 
-# S552-Q: the Map's 'p' Position source pop-up. Pins p -> popup, g, p p, Up/Down/Enter, Esc no change,
-# SavePick from the pop-up -> Picked, SavePick from the Settings door -> pos_choice unchanged, CancelPick
-# -> unchanged, plus the armed rule that fails if the SavePick-from-popup rule is removed.
+# S552-Q / S553-A / S553-A2: the Map's 'p' Position source pop-up. Pins p -> popup, g GPS, p/P closes
+# unchanged (never ChoosePick), Down + Enter -> pick, Esc no change, SavePick from the pop-up -> Picked,
+# SavePick from the Settings door -> pos_choice unchanged, CancelPick -> unchanged, the fitted vs default
+# panel rectangles (32 px width step), a width identical for every live statusShortText output (GPS row
+# measured with the widest real candidate), plus two armed rules: SavePick-from-popup -> Picked, and
+# p/P -> Close rather than ChoosePick.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
     test_pos_source_pick.cpp \
     ../../core/gps.cpp ../../core/clock.cpp \

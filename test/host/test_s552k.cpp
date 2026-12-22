@@ -96,11 +96,15 @@ void testK3Hints() {
     CHECK(hasHint(kMapListHints, kMapListHintCount, "l/r", "tab"));
     CHECK_EQ(kMapClosedHintCount, 7);
     CHECK(hasHint(kMapClosedHints, kMapClosedHintCount, "p", "position"));
-    // S552-Q: the Map Position source pop-up owns a truthful 5-chip bar.
-    CHECK_EQ(kMapPosSourceHintCount, 5);
+    // S552-Q / S553-A: the Map Position source pop-up owns a truthful 4-chip bar. 'p' is no longer a
+    // fast pick: it closes with Esc, while Up/Down + Enter chooses the focused row and g is GPS at once.
+    CHECK_EQ(kMapPosSourceHintCount, 4);
+    CHECK(hasHint(kMapPosSourceHints, kMapPosSourceHintCount, "up/dn", "select"));
+    CHECK(hasHint(kMapPosSourceHints, kMapPosSourceHintCount, "Enter", "choose"));
     CHECK(hasHint(kMapPosSourceHints, kMapPosSourceHintCount, "g", "GPS"));
-    CHECK(hasHint(kMapPosSourceHints, kMapPosSourceHintCount, "p", "pick"));
-    CHECK(hasHint(kMapPosSourceHints, kMapPosSourceHintCount, "esc", "back"));
+    CHECK(hasHint(kMapPosSourceHints, kMapPosSourceHintCount, "p/esc", "close"));
+    CHECK(!hasHint(kMapPosSourceHints, kMapPosSourceHintCount, "p", "pick"));
+    CHECK(!hasHint(kMapPosSourceHints, kMapPosSourceHintCount, "esc", "back"));
     CHECK_EQ(kMapSheetHintCount, 1);
     CHECK_STR(kMapSheetHints[0].key, "esc");
     CHECK_STR(kMapSheetHints[0].label, "back");

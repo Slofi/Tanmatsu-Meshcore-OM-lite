@@ -8865,8 +8865,9 @@ extern "C" void app_main(void) {
                     };
 
                     if (map_pos_popup) {
-                        // S552-Q: the 'p' Position source pop-up owns every key while it is up (page keys
-                        // included): Up/Down move, Enter chooses, g/p choose at once, Esc closes unchanged.
+                        // S552-Q / S553-A: the 'p' Position source pop-up owns every key while it is up
+                        // (page keys included): Up/Down move, Enter chooses, g chooses GPS at once, and
+                        // p/P or Esc closes unchanged (pressing 'p' again must not pick or select).
                         const om::ui::PosSourceAction pa =
                             om::ui::posSourceKeyAction(k, ch, map_pos_popup_focus);
                         handled = true;
@@ -8894,7 +8895,7 @@ extern "C" void app_main(void) {
                                         (om::gps::Source)om::gpslink::settings().source, gfix,
                                         (uint32_t)(esp_timer_get_time() / 1000));
                                     om::ui::noticeSet(om::ui::posSourceGpsNotice(fresh), 3000);
-                                    ESP_LOGI(TAG, "map: position source -> GPS ('p')");
+                                    ESP_LOGI(TAG, "map: position source -> GPS");
                                 } else {
                                     om::ui::noticeSet(om::ui::kPosSourceNotSavedNotice, 3000);
                                 }
@@ -9331,8 +9332,9 @@ extern "C" void app_main(void) {
                                 break;
                             }
                             case MapAction::SetMyPosition:
-                                // S552-Q: 'p' first asks the position SOURCE. The pop-up owns the keys until
-                                // Enter / g / p / Esc; choosing Pick on map then enters the old pick mode.
+                                // S552-Q / S553-A: 'p' first asks the position SOURCE. The pop-up owns the
+                                // keys until Enter / g / p / P / Esc; choosing Pick on map (Down + Enter)
+                                // then enters the old pick mode, while p/P closes it unchanged.
                                 map_pos_popup       = true;
                                 map_pos_popup_focus = om::ui::posSourceInitialFocus(
                                     om::gpslink::settings().pos_choice != 0);

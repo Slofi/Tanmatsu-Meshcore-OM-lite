@@ -42,6 +42,22 @@ constexpr uint16_t kMapVoid = rgb565(0x1A1A18);
 // With the HEARD panel open, a whole-level tile used to be copied under the panel and then painted over.
 int g_tile_x1 = kMapAreaX + kMapAreaW;
 
+// S553-A2: the GPS row's fitted-width text is the widest string statusShortText can return, measured once in
+// the real Meta face. The picker still DRAWS the live value; only the measurement stays fixed, so an open
+// pop-up cannot change width when the fix text changes ("3D fix, 9 sats" -> "3D fix, 10 sats").
+const char* mapGpsFitText() {
+    static char s_text[kPosSourceGpsStatusBuf] = "";
+    static bool s_measured                       = false;
+    if (!s_measured) {
+        const Font* hf = fontFor(Face::Meta);
+        if (hf == nullptr || !hf->ready()) return "";
+        posSourceWidestGpsStatusText(s_text, sizeof(s_text),
+                                     [hf](const char* text) { return hf->textWidth(text); });
+        s_measured = true;
+    }
+    return s_text;
+}
+
 // Place one decoded tile into the framebuffer, clipped to the map area. Direct writes: the panel is blitted once
 // after the whole page is composed, so there is no flicker to hide.
 void blitTile(Screen& s, const uint16_t* px, int tw, int th, int dx, int dy) {
@@ -1170,20 +1186,27 @@ void drawMap(Screen& s, const MapView& v) {
 
     // S552-Q: the 'p' Position source pop-up, using the ONE shared picker look over the page and under
     // the hint bar. Row 0 is GPS, row 1 is Pick on map; the current pos_choice row carries the '*' mark.
+    // S553-A: fit = true, so the panel is only as tall as its title + two rows and as wide as the widest
+    // real text, centred in the map area above the hint bar (Filip: the fixed Settings box was mostly empty).
+    // S553-A2: the GPS row is MEASURED with the widest possible status text while the live value is still
+    // drawn, and the Pick on map row keeps measuring its real value (it changes only on a save, panel closed).
     if (v.pos_source_open) {
         RadioPickerItem items[kPosSourceRowCount];
-        items[0].label   = kPosSourceGpsLabel;
-        items[0].hint    = v.pos_gps_value;
-        items[0].current = posSourceRowIsCurrent(0, v.pos_choice_gps);
-        items[1].label   = kPosSourcePickLabel;
-        items[1].hint    = v.pos_picked_value;
-        items[1].current = posSourceRowIsCurrent(1, v.pos_choice_gps);
+        const char*     gps_fit    = mapGpsFitText();
+        items[0].label             = kPosSourceGpsLabel;
+        items[0].hint              = v.pos_gps_value;
+        items[0].measure_hint      = gps_fit[0] != '\0' ? gps_fit : nullptr;
+        items[0].current           = posSourceRowIsCurrent(0, v.pos_choice_gps);
+        items[1].label             = kPosSourcePickLabel;
+        items[1].hint              = v.pos_picked_value;
+        items[1].current           = posSourceRowIsCurrent(1, v.pos_choice_gps);
         RadioPickerView pv;
         pv.title  = kPosSourceTitle;
         pv.items  = items;
         pv.count  = kPosSourceRowCount;
         pv.focus  = v.pos_source_focus;
         pv.scroll = 0;
+        pv.fit    = true;
         drawRadioPicker(s, pv);
     }
 

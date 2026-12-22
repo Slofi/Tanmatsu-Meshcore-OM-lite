@@ -9,6 +9,7 @@
 #include "emoji_sheet.h"     // S529 M4: the picker over a text page
 #include "launcher_page.h"   // textBaseline / drawText*: one home for baseline maths
 #include "text_edit.h"       // S529 I2: the sheet wraps by UTF-8 code point
+#include "radio_picker_layout.h"   // S553-A: the pure default/fitted panel geometry
 #include "tm_theme.h"
 #include "../../firmware/src/ui/theme.h"   // the L2 palette: one source of truth
 
@@ -36,9 +37,9 @@ void drawChevron(Screen& s, int x, int cy, uint16_t colour) {
     s.polyline(xs, ys, 3, 2, colour);
 }
 
-void drawScrollThumb(Screen& s, int body_top, int body_h, int total, int scroll) {
+void drawScrollThumb(Screen& s, int body_top, int body_h, int total, int scroll,
+                     int x0 = kTmW - 5) {
     if (total <= body_h || body_h <= 0) return;
-    const int x0 = kTmW - 5;
     s.fillRect(x0, body_top, 3, body_h, kLine);
     int thumb = body_h * body_h / total;
     if (thumb < 20) thumb = 20;
@@ -273,18 +274,45 @@ void drawSettings(Screen& s, const SettingsView& v) {
 void drawRadioPicker(Screen& s, const RadioPickerView& v) {
     const int W = kTmW, H = kTmH;
     for (int y = 0; y < H; y += 2) s.fillRect(0, y, W, 1, kBg);
-    const int x0 = 96, x1 = W - 96;
-    const int y0 = 92, y1 = 388;
+
+    PickerRect r = radioPickerDefaultRect(W);
+    if (v.fit) {
+        // S553-A: measure the real strings in the fonts the rows use, then let the pure layout pick the
+        // smallest box that still fits the title and the widest row with the panel's usual text margins.
+        // S553-A2: a row may provide measure_hint (the GPS row's widest possible status) so the fitted width
+        // stays steady while its drawn live value changes.
+        const Font* tf = fontFor(Face::Row);
+        const Font* lf = fontFor(Face::Body);
+        const Font* hf = fontFor(Face::Meta);
+        const int title_w = (tf != nullptr && tf->ready() && v.title != nullptr) ? tf->textWidth(v.title) : 0;
+        int       widest  = 0;
+        for (int i = 0; v.items != nullptr && i < v.count; ++i) {
+            const int lw = (lf != nullptr && lf->ready() && v.items[i].label != nullptr)
+                               ? lf->textWidth(v.items[i].label)
+                               : 0;
+            const char* hint_text = v.items[i].measure_hint != nullptr ? v.items[i].measure_hint
+                                                                       : v.items[i].hint;
+            const int hw = (hf != nullptr && hf->ready() && hint_text != nullptr)
+                               ? hf->textWidth(hint_text)
+                               : 0;
+            const int rw = radioPickerRowWidth(v.items[i].current, lw, hw);
+            if (rw > widest) widest = rw;
+        }
+        r = radioPickerFitRect(W, kTmStatusH, kTmH - kTmHintH, v.count, title_w, widest);
+    }
+
+    const int x0 = r.x, x1 = r.x + r.w;
+    const int y0 = r.y, y1 = r.y + r.h;
     s.fillRect(x0, y0, x1 - x0, y1 - y0, kPanel);
     s.frame(x0, y0, x1 - x0, y1 - y0, 2, kAcc);
 
-    drawText(s, Face::Row, x0 + 16, textBaseline(s, Face::Row, y0, 42),
+    drawText(s, Face::Row, x0 + kPickerTitlePadX, textBaseline(s, Face::Row, y0, kPickerTitleH),
              v.title != nullptr ? v.title : "", kAccInk);
-    s.hline(x0 + 1, x1 - 1, y0 + 42, kLine);
+    s.hline(x0 + 1, x1 - 1, y0 + kPickerTitleH, kLine);
 
-    const int row_h   = 28;
-    const int body_top = y0 + 44;
-    const int body_h   = y1 - body_top - 6;
+    const int row_h    = kPickerRowH;
+    const int body_top = y0 + kPickerBodyTop;
+    const int body_h   = y1 - body_top - kPickerBottomPad;
     const int total    = v.count * row_h;
     int scroll = v.scroll;
     const int max_scroll = total > body_h ? total - body_h : 0;
@@ -302,23 +330,27 @@ void drawRadioPicker(Screen& s, const RadioPickerView& v) {
             s.fillRect(x0 + 8, top, x1 - x0 - 16, row_h, kSelBg);
             s.frame(x0 + 8, top, x1 - x0 - 16, row_h, 2, kAcc);
         }
-        const int text_x = x0 + 18;
+        const int text_x = x0 + kPickerTextLeft;
         int label_x = text_x;
         if (v.items[i].current) {
             drawText(s, Face::Body, text_x, textBaseline(s, Face::Body, top, row_h), "*", kAcc);
-            label_x += 12;
+            label_x += kPickerCurrentW;
         }
         drawText(s, Face::Body, label_x, textBaseline(s, Face::Body, top, row_h),
                  v.items[i].label != nullptr ? v.items[i].label : "",
                  focused ? (uint16_t)kAccInk : (uint16_t)kInk);
         if (v.items[i].hint != nullptr && v.items[i].hint[0] != '\0') {
             const Font* f = fontFor(Face::Body);
-            const int label_w = (f != nullptr && f->ready()) ? f->textWidth(v.items[i].label) : 0;
-            drawText(s, Face::Meta, label_x + label_w + 14,
+            const int label_w = (f != nullptr && f->ready() && v.items[i].label != nullptr)
+                                    ? f->textWidth(v.items[i].label)
+                                    : 0;
+            drawText(s, Face::Meta, label_x + label_w + kPickerHintGap,
                      textBaseline(s, Face::Meta, top, row_h), v.items[i].hint, kDim);
         }
     }
-    drawScrollThumb(s, body_top, body_h, total, scroll);
+    // The fitted panel keeps its scroll thumb inside its own right edge; the default Settings box keeps the
+    // exact old call (kTmW - 5), so no Settings pixel moves.
+    drawScrollThumb(s, body_top, body_h, total, scroll, v.fit ? x1 - 5 : kTmW - 5);
 }
 
 void drawConfirmSheet(Screen& s, const SettingsView& v) {

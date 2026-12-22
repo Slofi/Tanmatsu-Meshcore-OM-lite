@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
-// S552-Q: the Map's 'p' Position source pop-up (GPS / Pick on map).
+// S552-Q / S553-A: the Map's 'p' Position source pop-up (GPS / Pick on map).
 //
-// Filip asked for one extra step before the crosshair pick: 'p' first asks WHERE the position should come
-// from. Row 0 is GPS, row 1 is Pick on map; the row of the CURRENT pos_choice is marked current and starts
-// focused. Up/Down move, Enter chooses the focused row, Esc closes with no change, and the two fast keys
-// 'g'/'G' and 'p'/'P' choose GPS / Pick on map at once (so 'p' 'p' is yesterday's pick flow and 'p' 'g'
-// resets to GPS). This header is the ONE pure decision; main.cpp only performs the action it names.
+// 'p' first asks WHERE the position should come from. Row 0 is GPS, row 1 is Pick on map; the row of the
+// CURRENT pos_choice is marked current and starts focused. Up/Down move, Enter chooses the focused row,
+// 'g'/'G' chooses GPS at once, and 'p'/'P' (S553-A, Filip) closes the pop-up with NO change, exactly like
+// Esc: pressing 'p' again while the pop-up is open never starts the pick or selects a position. Pick on map
+// is chosen with Down + Enter from the 'p' door. This header is the ONE pure decision; main.cpp only
+// performs the action it names.
 //
-// The pick door matters for the exit rule: a pick started from THIS pop-up ('p' -> Pick on map) makes Enter
+// The pick door matters for the exit rule: a pick started from THIS pop-up (Pick on map + Enter) makes Enter
 // in pick mode switch pos_choice to Picked, so the just-picked point is the one used instead of a fresh GPS
 // fix. The Settings door (Settings > MAP > My position) keeps today's rule and never touches pos_choice.
 #pragma once
@@ -54,7 +55,8 @@ inline int posSourceFocusMove(int focus, int delta) {
 enum class PosSourceAction : uint8_t { None = 0, MoveUp, MoveDown, ChooseGps, ChoosePick, Close };
 
 // One key -> one action. 'ch' is the ASCII byte only for a KEYBOARD Char event ('\0' otherwise), the same
-// spelling core/map_focus.h uses. Enter chooses the focused row; Esc always closes with no change.
+// spelling core/map_focus.h uses. Enter chooses the focused row; Esc and 'p'/'P' close with no change,
+// and only 'g'/'G' is a fast choose key (GPS).
 inline PosSourceAction posSourceKeyAction(tm::Key key, char ch, int focus) {
     switch (key) {
         case tm::Key::Up: return PosSourceAction::MoveUp;
@@ -64,7 +66,7 @@ inline PosSourceAction posSourceKeyAction(tm::Key key, char ch, int focus) {
             return focus <= 0 ? PosSourceAction::ChooseGps : PosSourceAction::ChoosePick;
         case tm::Key::Char:
             if (ch == 'g' || ch == 'G') return PosSourceAction::ChooseGps;
-            if (ch == 'p' || ch == 'P') return PosSourceAction::ChoosePick;
+            if (ch == 'p' || ch == 'P') return PosSourceAction::Close;
             return PosSourceAction::None;
         default: return PosSourceAction::None;
     }
@@ -92,6 +94,51 @@ inline const char* posSourcePickedValueText(char* out, size_t cap, bool set, int
     gps::formatCoordinate3(lat, sizeof(lat), lat_e6, true);
     gps::formatCoordinate3(lon, sizeof(lon), lon_e6, false);
     snprintf(out, cap, "%s %s", lat, lon);
+    return out;
+}
+
+// S553-A2: the Map's fitted pop-up must keep one width while the live GPS status changes. These helpers
+// enumerate the real strings core/gps::statusShortText can return (every status word and every uint8_t
+// sats count, so no wording is invented here), and let the Map measure them in its real Meta face and use
+// the widest for the fitted width while still DRAWING the live string.
+inline constexpr size_t kPosSourceGpsStatusBuf = 24;   // longest: "3D fix, 255 sats" plus NUL
+
+template <typename Visit>
+inline void posSourceVisitGpsStatusTexts(Visit visit) {
+    char     buf[kPosSourceGpsStatusBuf];
+    gps::Fix none;
+    visit(gps::statusShortText(buf, sizeof(buf), gps::Source::Off, false, false, none, 0));
+    visit(gps::statusShortText(buf, sizeof(buf), gps::Source::Uart, false, true, none, 0));
+    visit(gps::statusShortText(buf, sizeof(buf), gps::Source::Uart, true, false, none, 0));
+    visit(gps::statusShortText(buf, sizeof(buf), gps::Source::Uart, true, true, none, 0));
+    gps::Fix fresh;
+    fresh.pos_valid  = true;
+    fresh.updated_ms = 0;
+    // "3D fix" first and sats descending: a tie keeps the longest wording / largest count (255 sats on the
+    // shipped tabular-digit Meta face), while any wider digit combination still wins strictly.
+    static const uint8_t kKinds[] = {3, 2, 0};
+    for (uint8_t kind : kKinds) {
+        fresh.fix_type = kind;
+        for (int sats = 255; sats >= 0; --sats) {
+            fresh.sats = (uint8_t)sats;
+            visit(gps::statusShortText(buf, sizeof(buf), gps::Source::Uart, true, true, fresh, 0));
+        }
+    }
+}
+
+// The widest statusShortText output under `measure`, copied into out. A tie keeps the earlier candidate.
+template <typename Measure>
+inline const char* posSourceWidestGpsStatusText(char* out, size_t cap, Measure measure) {
+    if (out == nullptr || cap == 0) return "";
+    out[0] = '\0';
+    int widest = -1;
+    posSourceVisitGpsStatusTexts([&](const char* text) {
+        const int w = measure(text);
+        if (w > widest) {
+            widest = w;
+            snprintf(out, cap, "%s", text);
+        }
+    });
     return out;
 }
 
