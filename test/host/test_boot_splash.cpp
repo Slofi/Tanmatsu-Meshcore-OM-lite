@@ -133,6 +133,67 @@ void testTimingCaps() {
     CHECK(frameDue(1033, last2));
 }
 
+// 6. S555-A, ARMED: the frame-position clock is fixed-step, never wall time. A stalled frame (wall gap
+//    500 ms here) must advance the picture by exactly one kFrameMs step. If frameClockNext goes back to
+//    the old wall-time position clock (position = wallNowMs), the ARMED check fails by 467 ms and a
+//    shooting star would jump ~150 px in one frame.
+void testFrameClockIgnoresWallStall() {
+    FrameClock c;
+    frameClockBegin(c, 1000);
+    CHECK_EQ(frameClockPositionMs(c), 1000);
+    CHECK_EQ(c.frames, 1);
+    const uint32_t at0 = frameClockPositionMs(c);
+
+    const uint32_t at1 = frameClockNext(c, 1000 + kFrameMs);   // a normal 33 ms frame
+    CHECK_EQ(at1 - at0, kFrameMs);
+    CHECK_EQ(c.wallGapMs, kFrameMs);
+
+    // ARMED: a 500 ms wall stall between frames must still be one 33 ms motion step.
+    const uint32_t at2 = frameClockNext(c, 1000 + kFrameMs + 500);
+    CHECK_EQ(at2 - at1, kFrameMs);
+    CHECK_EQ(c.wallGapMs, 500);
+    CHECK_EQ(c.frames, 3);
+
+    // The same clock drives the real shooting-star position: at at2 the star is where the 33 ms step
+    // puts it, never 500 ms ahead.
+    State s;
+    reset(s, 0xC0FFEEu, 1000);
+    CHECK(s.shots[0].active);
+    CHECK(s.shots[0].durMs > 0);
+    const Node p2 = shotPoint(s.shots[0], at2);
+    const Node want2 = shotPoint(s.shots[0], at1 + kFrameMs);
+    CHECK_EQ(p2.x, want2.x);
+    CHECK_EQ(p2.y, want2.y);
+    const Node wall2 = shotPoint(s.shots[0], at1 + 500);
+    CHECK(p2.x != wall2.x || p2.y != wall2.y);   // the old wall-time clock would have jumped here
+}
+
+// 7. S555-A diagnostics: frames, average/max frame time, longest gap, and reset.
+void testFrameStats() {
+    FrameStats st;
+    frameStatsReset(st);
+    CHECK_EQ(st.frames, 0);
+    CHECK_EQ(st.frameUsSum, 0);
+    CHECK_EQ(st.frameUsMax, 0);
+    CHECK_EQ(st.gapUsMax, 0);
+    CHECK_EQ(frameStatsAvgUs(st), 0);
+
+    frameStatsAdd(st, 10000, 0);       // first frame: no gap yet
+    frameStatsAdd(st, 20000, 33000);
+    frameStatsAdd(st, 30000, 500000);
+    CHECK_EQ(st.frames, 3);
+    CHECK_EQ(st.frameUsSum, 60000);
+    CHECK_EQ(frameStatsAvgUs(st), 20000);
+    CHECK_EQ(st.frameUsMax, 30000);
+    CHECK_EQ(st.gapUsMax, 500000);
+
+    frameStatsReset(st);
+    CHECK_EQ(st.frames, 0);
+    CHECK_EQ(st.frameUsSum, 0);
+    CHECK_EQ(st.frameUsMax, 0);
+    CHECK_EQ(st.gapUsMax, 0);
+}
+
 // 5. Twinkle always stays inside 25-100 % white; blend endpoints are exact; the ring fades monotonically.
 void testTwinkleAndRing() {
     Starfield f;
@@ -176,6 +237,8 @@ int main() {
     testNoNodeUnderPlate();
     testAtMostTwoShootingStars();
     testTimingCaps();
+    testFrameClockIgnoresWallStall();
+    testFrameStats();
     testTwinkleAndRing();
     if (g_failures == 0) {
         printf("test_boot_splash: %d checks, 0 failures\n", g_checks);

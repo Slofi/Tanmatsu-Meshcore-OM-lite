@@ -12,7 +12,9 @@
 //   * the deterministic shooting-star scheduler (max 2 in the air, node to node, a new one 250-600 ms after
 //     a landing) and the 8-step fading trail,
 //   * the arrival ring (radius/opacity monotonic, 600 ms),
-//   * the 33 ms frame limiter and the post-boot hold caps (min 1500 ms, hold 2000 ms, hard cap 2500 ms).
+//   * the 33 ms frame limiter and the post-boot hold caps (min 1500 ms, hold 2000 ms, hard cap 2500 ms),
+//   * S555-A: the fixed-step frame-position clock (a wall stall never moves the picture ahead) and the
+//     per-frame timing stats logged once at the splash's end.
 //
 // The drawing half is main/boot_splash.cpp.
 #pragma once
@@ -227,6 +229,34 @@ bool splashMayEnd(uint32_t nowMs, uint32_t bootDoneMs, bool keyPressed);
 
 // The one frame-rate limiter. `lastMs` is updated only when a frame is due.
 bool frameDue(uint32_t nowMs, uint32_t& lastMs);
+
+// --------------------------------------------------------------------------------------------- motion clock
+// S555-A: the clock every star, trail and ring position is evaluated at. One rendered frame advances it by
+// exactly kFrameMs; wall time (`wallNowMs`) is kept only for the gap diagnostic and NEVER moves positionMs.
+// That is the whole point: if boot work (SD, audio render, JPEG, radio) stalls a frame by 300 ms, the next
+// frame continues one 33 ms step later instead of jumping the stars and shooting stars 300 ms ahead.
+struct FrameClock {
+  uint32_t positionMs = 0;   // time handed to starBrightness / shotPoint / advance / ring helpers
+  uint32_t lastWallMs = 0;   // wall clock of the last rendered frame (diagnostics only)
+  uint32_t wallGapMs = 0;    // wall gap since that frame (diagnostics only)
+  uint32_t frames = 0;       // rendered frames, including the first
+};
+
+void frameClockBegin(FrameClock& c, uint32_t wallStartMs);
+uint32_t frameClockPositionMs(const FrameClock& c);
+uint32_t frameClockNext(FrameClock& c, uint32_t wallNowMs);
+
+// Per-frame timing summary, accumulated by the drawing half and logged once at finish.
+struct FrameStats {
+  uint32_t frames = 0;
+  uint64_t frameUsSum = 0;
+  uint32_t frameUsMax = 0;
+  uint32_t gapUsMax = 0;
+};
+
+void frameStatsReset(FrameStats& s);
+void frameStatsAdd(FrameStats& s, uint32_t frameUs, uint32_t gapUs);
+uint32_t frameStatsAvgUs(const FrameStats& s);
 
 // Cheap RGB565 blend: `a` is the coverage of `fg` over `bg`, 0..255.
 inline uint16_t blend565(uint16_t bg, uint16_t fg, uint8_t a) {
