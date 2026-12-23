@@ -43,7 +43,7 @@ inline SettingsHintKind settingsHintKind(bool emoji_picker_open, bool radio_pick
 }
 
 inline constexpr HintSpec kSettingsRootHints[] = {
-    {"Enter", "open/change"}, {"esc", "back"}, {"l/r", "tab"}, {"up/dn", "row"}};
+    {"Enter", "open/change"}, {"esc", "back"}, {"l/r", "tab"}, {"up/dn", "row"}, {"diamond", "top of tab"}};
 inline constexpr int kSettingsRootHintCount = (int)(sizeof(kSettingsRootHints) / sizeof(kSettingsRootHints[0]));
 
 inline constexpr HintSpec kSettingsVolumeHints[] = {

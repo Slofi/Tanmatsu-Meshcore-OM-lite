@@ -26,7 +26,7 @@ inline constexpr KeyHelpRow kPageRows[] = {
     {"Map", "circle"},
     {"RPTR", "cloud"},
     {"Settings", "diamond"},
-    {"Own page key", "closes one level"},
+    {"Own page key", "one level back; at top, first row"},
 };
 
 inline constexpr KeyHelpRow kGlobalRows[] = {
@@ -126,6 +126,8 @@ inline constexpr KeyHelpRow kSettingsRows[] = {
     {"Move between rows", "Up / Down"},
     {"Open or change", "Enter"},
     {"Back", "Esc"},
+    {"Sub-page: back to the Settings root", "diamond"},
+    {"Root: top of the current tab", "diamond"},
     {"List sub-page: choose", "Up / Down"},
     {"List sub-page: open / back", "Enter / Esc"},
     {"Text page: write / emoji / apply", "type / Super / Enter"},

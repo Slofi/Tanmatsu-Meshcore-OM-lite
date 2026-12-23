@@ -1552,12 +1552,15 @@ const tm::SettingsSection* generalSettings(int* count) {
 // raises the same confirm sheet; both destructive paths are performed in the Settings key branch, where the
 // frame that owns the sheet lives. The notice row is a plain toggle through its handler.
 enum : uint16_t {
-    kNodesRowRemove = 1,
+    // S555 (Filip on v154: Enter on General > Name opened the Nodes "REMOVE A CONTACT" list): these ids were
+    // 1, 2, 3 and 10..13, sharing the root dispatcher with General's kSetRowName=1, kSetRowAdvertNow=2,
+    // kSetRowSoundEvenOut=12 and the rest. They now have their own range below kChatRowChannelBase (200).
+    kNodesRowRemove = 110,
     kNodesRowClear,
     kNodesRowNotice,
     // S515/EST-465: the two stores. The heard-to-radio rule (NVS), the live counts + card, and one way to
     // empty the radio without touching the archive.
-    kNodesRowHeard = 10,
+    kNodesRowHeard = 120,
     kNodesRowStores,
     kNodesRowClearRadio,
     // S516/EST-476: "Save heard nodes to SD" — On / Off, DEFAULT On. First in the section, because it decides
@@ -2303,6 +2306,17 @@ const tm::SettingsSection* omLiteSettings(tm::Core&, int* count) {
                                            (int)(sizeof(kOmGpsRows) / sizeof(kOmGpsRows[0])));
     if (count != nullptr) *count = 5;
     return g_om_sections;
+}
+
+// S555: the current tab's sections for the captureless own-key hook below (which cannot capture
+// app_main's local lambda). It reads the SAME registry-derived tabs and providers as the shell.
+static const tm::SettingsSection* shellSettingsSections(tm::Core& core, int tab, int* count) {
+    if (count != nullptr) *count = 0;
+    if (tab <= tm::kSettingsGeneralTab) return generalSettings(count);
+    tm::SettingsTabDef tabs[tm::kSettingsMaxTabs];
+    const int n = tm::settingsTabDefs(core.registry(), tabs, tm::kSettingsMaxTabs);
+    if (tab < 0 || tab >= n) return nullptr;
+    return tm::settingsTabContent(tabs[tab], core, count);
 }
 
 // ---- S514/EST-450: the per-event sound picker ---------------------------------------------------------
@@ -5437,7 +5451,7 @@ extern "C" void app_main(void) {
     // and performs the close side effects.
     // A captureless lambda because Module stores a plain function pointer; the state is `static` above.
     // `page` is why the guard is first: OM Lite owns five pages, and one page's level must not close another's.
-    g_om_lite.onTop = +[](tm::Core&, tm::Page page) -> bool {
+    g_om_lite.onTop = +[](tm::Core& core, tm::Page page) -> bool {
         if (page == tm::Page::Nodes) {
             tm::ListTop top;
             top.inner = nodes_bar;
@@ -5537,19 +5551,26 @@ extern "C" void app_main(void) {
             return closed;
         }
         if (page == tm::Page::Settings) {
-            // S516/EST-478: the diamond is Settings' own key now. From a sub-page (a list, the sound
-            // picker, a chat field) it goes back to the Settings ROOT, exactly the SetKey::Settings rule the
-            // comma fed until S516 (core/settings.h:296/411/499). At the root there is nothing to close.
-            // The shell's Settings branch performs this too; this is the same decision for the core's route.
-            if (g_settings_frame == nullptr || !g_settings_frame->subPage()) return false;
-            g_settings_frame->closeSubPage();
-            g_keys_help_sub    = false;
-            g_sound_sub        = false;
-            g_nodes_list       = false;
-            g_chat_sub         = ChatSub::None;
-            g_chat_field       = ChatField::None;
-            g_chat_channel     = -1;
-            return true;
+            // S516/EST-478: the diamond is Settings' own key. From a sub-page (a list, the sound picker,
+            // a chat field) it goes back to the Settings ROOT. S555 (Filip): at the ROOT it goes to the
+            // top of the CURRENT tab (first row, scroll 0), the same rootTop() the shell's Settings
+            // branch runs through settingsKey. The shell handles the key itself; this is the same
+            // decision for the core's route.
+            if (g_settings_frame == nullptr) return false;
+            if (g_settings_frame->subPage()) {
+                g_settings_frame->closeSubPage();
+                g_keys_help_sub    = false;
+                g_sound_sub        = false;
+                g_nodes_list       = false;
+                g_chat_sub         = ChatSub::None;
+                g_chat_field       = ChatField::None;
+                g_chat_channel     = -1;
+                return true;
+            }
+            int count = 0;
+            const tm::SettingsSection* secs = shellSettingsSections(core, g_settings_frame->tab, &count);
+            (void)g_settings_frame->rootTop(secs, count);
+            return false;   // already at the root: the same page, not a closed level
         }
         return false;   // Map has no list; the Launcher has no module
     };

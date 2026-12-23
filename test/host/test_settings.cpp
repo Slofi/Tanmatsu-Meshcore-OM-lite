@@ -849,6 +849,73 @@ void test_sub_page_list_scroll() {
   CHECK_EQ(body, kDrawH);
 }
 
+// S555 (Filip): the diamond at the Settings ROOT is the page's own key. It moves focus + scroll to the
+// top of the CURRENT tab (first row, scroll 0, same tab); a sub-page still closes to the root in one step.
+void test_own_key_at_root_top() {
+  printf("test  Settings own key at the root: first row + scroll 0, same tab\n");
+  tm::SettingsFrame f;
+  f.setBodyHeight(100);
+  f.reset(1, 4);
+  f.focus = 20;
+  f.scroll = 250;
+  tm::SettingsKeyResult r = tm::settingsKey(f, tm::SetKey::Settings, kTallSections, 4);
+  CHECK(r.event == tm::SettingsEvent::FocusMoved);
+  CHECK_EQ(r.row, tm::settingsFirstFocusable(kTallSections, 4));
+  CHECK_EQ(f.tab, 1);                     // stays on the current tab, never switches to General
+  CHECK_EQ(f.focus, 1);                   // the first focusable row (element 0 is the section header)
+  CHECK_EQ(f.scroll, 0);                  // the first section header is visible at the top
+
+  // Already there: no event, nothing moves.
+  r = tm::settingsKey(f, tm::SetKey::Settings, kTallSections, 4);
+  CHECK(r.event == tm::SettingsEvent::None);
+  CHECK_EQ(f.focus, 1);
+  CHECK_EQ(f.scroll, 0);
+
+  // First row focused but the list scrolled down: the scroll still returns to the top.
+  f.scroll = 40;
+  r = tm::settingsKey(f, tm::SetKey::Settings, kTallSections, 4);
+  CHECK(r.event == tm::SettingsEvent::FocusMoved);
+  CHECK_EQ(f.scroll, 0);
+
+  // General is the same rule: last row + scrolled -> NODE's first row (Name), scroll 0, tab 0.
+  f.setTabRunning(true);
+  tm::SettingsFrame g;
+  g.setBodyHeight(100);
+  g.reset(0, 4);
+  g.focus = 19;
+  g.scroll = 999;
+  r = tm::settingsKey(g, tm::SetKey::Settings, kGeneral, kGeneralCount);
+  CHECK(r.event == tm::SettingsEvent::FocusMoved);
+  CHECK_EQ(g.tab, tm::kSettingsGeneralTab);
+  CHECK_EQ(g.focus, 1);
+  CHECK_EQ(g.scroll, 0);
+
+  // A sub-page still closes to the root (restoring its focus/scroll), one press per step; the NEXT
+  // press is at the root and goes to the top.
+  f.focus = 12;
+  f.scroll = 150;
+  f.openSubPage();
+  r = tm::settingsKey(f, tm::SetKey::Settings, kTallSections, 4);
+  CHECK(r.event == tm::SettingsEvent::CloseSubPage);
+  CHECK_EQ(f.depth, 0);
+  CHECK_EQ(f.focus, 12);
+  CHECK_EQ(f.scroll, 150);
+  r = tm::settingsKey(f, tm::SetKey::Settings, kTallSections, 4);
+  CHECK(r.event == tm::SettingsEvent::FocusMoved);
+  CHECK_EQ(f.focus, 1);
+  CHECK_EQ(f.scroll, 0);
+
+  // An empty tab has no row to focus and stays empty.
+  tm::SettingsFrame empty;
+  empty.reset(3, 4);
+  empty.focus = -1;
+  empty.scroll = 0;
+  r = tm::settingsKey(empty, tm::SetKey::Settings, nullptr, 0);
+  CHECK(r.event == tm::SettingsEvent::None);
+  CHECK_EQ(empty.focus, -1);
+  CHECK_EQ(empty.scroll, 0);
+}
+
 int main() {
   test_name_chars();
   test_name_trim_and_length();
@@ -867,6 +934,7 @@ int main() {
   test_menu_cards_only();
   test_sub_page_keys();
   test_sub_page_list_scroll();
+  test_own_key_at_root_top();
 
   printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

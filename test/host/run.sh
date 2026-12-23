@@ -17,7 +17,8 @@ if bad=$(grep -rnE '\b(FIL|FF_DIR)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*
 fi
 echo "fatfs-init guard: ok"
 # S535 (Claude): Settings row ids unique across sections (see the script's header).
-python3 row_id_guard.py ../../main/main.cpp ../../core/sound_events.h ../../core/map_packs.h
+# S555: the OM Lite tab's kNodesRow* ids share the root dispatcher too; chat channels are a range.
+python3 row_id_guard.py ../../main/main.cpp ../../core/sound_events.h ../../core/map_packs.h ../../core/mc_channels.h
 
 CXX="${CXX:-g++}"
 CC="${CC:-gcc}"
