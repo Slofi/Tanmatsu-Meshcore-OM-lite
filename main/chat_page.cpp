@@ -270,7 +270,6 @@ void drawChat(Screen& s, const ChatView& v) {
     const int head_bot = drawPageHead(s, "Chat", head_right);
 
     const int work_top = head_bot;
-    const int work_bot = H - kTmHintH;
 
     // ============================================================ the list: two columns of cards (S513/EST-430)
     // Channels left, Direct messages right, equal widths, one card per chat. The geometry, the focus and the
@@ -364,22 +363,34 @@ void drawChat(Screen& s, const ChatView& v) {
         drawTextClipped(s, Face::Row, kTmPad, textBaseline(s, Face::Row, work_top, 34), W - 2 * kTmPad - 120,
                         title, kInk);
 
+        // S555: the size table (core/chat_size.h) is the ONE source for the faces, the line boxes, the head
+        // row, the gap and the composer height. The wrap/scroll in main.cpp reads the SAME row, so a break
+        // and the line drawn here cannot disagree.
+        const om::mc::MsgSizeSpec& ms = om::mc::chatDrawStyle(v.msg_size);
+        const om::mc::ChatGeometry g  = chatGeometryFor(v.msg_size);
+        const Face body_face   = faceOf(ms.body_face);
+        const Face sender_face = faceOf(ms.sender_face);
+        const Face time_face   = faceOf(ms.time_face);
+        const Face composer_face = faceOf(ms.composer_face);
+
         // The window was decided in main.cpp by core/chatWindow (which messages fit, given their wrapped
         // heights), so this only walks what it was handed. Each message is one head line (time + who) and as many
         // body lines as its wrap says — S503: a long bot reply is READ, not cut to one line.
-        int y = kTmChatTop + 4;
+        int y = g.first_y;
         for (int i = 0; i < v.msg_count; i++) {
             const ChatView::Msg& m = v.msgs[i];
             const int lines = (m.line_count > 0) ? m.line_count : 1;
-            // Never draw into the composer, whatever the caller says.
-            if (y + kTmChatHeadH + (lines - 1) * kTmChatLineH + kTmChatLineH > kTmChatBot + kTmChatGapH) break;
+            // Never draw into the composer, whatever the caller says. chatMessageFits() compares against the
+            // composer's own top (g.composer_top), the SAME number the composer box is drawn at below: the
+            // old `> kTmChatBot + gap` let a message end 2 px into the composer box.
+            if (!om::mc::chatMessageFits(g, y, lines)) break;
             // S515/EST-469: the selection box. The Nodes list's focus look, around the WHOLE message — its head
             // line (time + who) and every body line — drawn under the text so the frame never hides a glyph.
             // Four pixels wider than the text on both sides, because "around that message" has to read as one
             // block and not as two separate marks.
             if (i == v.sel) {
                 const int sy = y - 2;
-                const int sh = kTmChatHeadH + lines * kTmChatLineH + 2;
+                const int sh = ms.head_h + lines * ms.line_h + 2;
                 s.fillRect(kTmPad - 4, sy, W - 2 * (kTmPad - 4), sh, kSelBg);
                 s.frame(kTmPad - 4, sy, W - 2 * (kTmPad - 4), sh, kTmRingW, kAcc);
             }
@@ -397,23 +408,25 @@ void drawChat(Screen& s, const ChatView& v) {
                 snprintf(stamp, sizeof(stamp), "%s %s", m.hhmm, m.state);
             else
                 snprintf(stamp, sizeof(stamp), "%s", m.hhmm);
-            const int   base    = textBaseline(s, Face::Hint, y, 20);
-            drawText(s, Face::Hint, kTmPad + 4, base, stamp, kDimmer);
+            // Small keeps today's exact baseline (the time face's 20 px box inside the 22 px head row);
+            // Medium/Large centre the larger time face in the taller head row with the same 2 px bottom pad.
+            const int   base    = textBaseline(s, time_face, y, ms.head_h - 2);
+            drawText(s, time_face, kTmPad + 4, base, stamp, kDimmer);
             // S515/EST-462: the dim time row, in the SAME ink family as the clock, drawn where it cannot collide:
             // after the sender's own width on an incoming line, and right-aligned just left of "you" on ours. The
             // widths and the gap are core/chat_meta.h's constants, so a host test pins both edges.
-            const Font* meta_f = fontFor(Face::Meta);
-            const Font* hint_f = fontFor(Face::Hint);
+            const Font* meta_f = fontFor(sender_face);
+            const Font* hint_f = fontFor(time_face);
             if (m.outgoing) {
-                drawTextRightClipped(s, Face::Meta, right_x, base, right_x - left_x, who, kDim);
+                drawTextRightClipped(s, sender_face, right_x, base, right_x - left_x, who, kDim);
                 const int you_w = (meta_f != nullptr && meta_f->ready()) ? meta_f->textWidth(who) : 0;
                 const int meta_w = om::mc::metaOutgoingMaxW(left_x, right_x, you_w);
                 if (m.meta[0] != '\0' && meta_w > 0) {
-                    drawTextRightClipped(s, Face::Hint, om::mc::metaOutgoingRight(right_x, you_w), base, meta_w,
+                    drawTextRightClipped(s, time_face, om::mc::metaOutgoingRight(right_x, you_w), base, meta_w,
                                          m.meta, kDimmer);
                 }
             } else {
-                drawTextClipped(s, Face::Meta, left_x, base, right_x - left_x, who, kAcc);
+                drawTextClipped(s, sender_face, left_x, base, right_x - left_x, who, kAcc);
                 const int who_w = (meta_f != nullptr && meta_f->ready()) ? meta_f->textWidth(who) : 0;
                 const int age_w = (hint_f != nullptr && hint_f->ready() && m.age[0] != '\0')
                                       ? hint_f->textWidth(m.age)
@@ -421,20 +434,20 @@ void drawChat(Screen& s, const ChatView& v) {
                 const int age_x  = W - kTmPad - age_w;
                 const int meta_w = om::mc::metaIncomingMaxW(left_x, who_w, age_x);
                 if (m.meta[0] != '\0' && meta_w > 0) {
-                    drawTextClipped(s, Face::Hint, om::mc::metaIncomingX(left_x, who_w), base, meta_w, m.meta,
+                    drawTextClipped(s, time_face, om::mc::metaIncomingX(left_x, who_w), base, meta_w, m.meta,
                                     kDimmer);
                 }
             }
             if (m.age[0])
-                drawTextRight(s, Face::Hint, W - kTmPad, base, m.age, kDimmer);
+                drawTextRight(s, time_face, W - kTmPad, base, m.age, kDimmer);
             for (int l = 0; l < lines; l++) {
-                const int  by      = y + kTmChatHeadH + l * kTmChatLineH;
+                const int  by      = y + ms.head_h + l * ms.line_h;
                 const bool lastCut = m.clipped && (l == lines - 1);
-                drawMsgLine(s, Face::Body, m.outgoing ? right_x : left_x,
-                            textBaseline(s, Face::Body, by, kTmChatLineH + 4), right_x - left_x, m.text, m.line[l],
+                drawMsgLine(s, body_face, m.outgoing ? right_x : left_x,
+                            textBaseline(s, body_face, by, ms.line_h + 4), right_x - left_x, m.text, m.line[l],
                             lastCut, kInk, m.outgoing, m.mention, m.mention_count, kAcc);
             }
-            y += kTmChatHeadH + lines * kTmChatLineH + kTmChatGapH;
+            y += ms.head_h + lines * ms.line_h + ms.gap_h;
         }
         if (v.msg_count == 0) {
             drawText(s, Face::Body, kTmPad + 58, kTmChatTop + 24,
@@ -451,17 +464,21 @@ void drawChat(Screen& s, const ChatView& v) {
         // message is selected it goes back to the plain 1 px kLine, so the two states cannot be confused. The fill
         // stays kPanel and the text/caret start 12 px in, clear of the 2 px ring.
         const bool composer_focus = v.sel < 0 && !v.menu_open && !v.info_open;
-        const int cy0 = work_bot - kTmChatComposerH - 4;
-        s.fillRect(kTmPad, cy0, W - 2 * kTmPad, kTmChatComposerH, kPanel);
-        s.frame(kTmPad, cy0, W - 2 * kTmPad, kTmChatComposerH, composer_focus ? kTmRingW : 1,
+        // S555: the composer's top, height and text face follow the size table (g.composer_top ==
+        // work_bot - composer_h - kChatComposerLift); the message guard above uses the SAME g.composer_top,
+        // so the box can grow without the chat area ever running into it.
+        const int  composer_h = ms.composer_h;
+        const int  cy0        = g.composer_top;
+        s.fillRect(kTmPad, cy0, W - 2 * kTmPad, composer_h, kPanel);
+        s.frame(kTmPad, cy0, W - 2 * kTmPad, composer_h, composer_focus ? kTmRingW : 1,
                 composer_focus ? (uint16_t)kAcc : (uint16_t)kLine);
-        const int  bl    = textBaseline(s, Face::Body, cy0, kTmChatComposerH);
+        const int  bl    = textBaseline(s, composer_face, cy0, composer_h);
         const bool empty = (v.composer == nullptr || v.composer[0] == '\0');
         // S533 rR (R6): the counter sits between the text and the Enter cap. Its width is measured in the SHIPPED
         // hint font (never assumed), and the text field is narrowed by exactly that much + an 8 px gutter, so the
         // counter can never overlap the draft or the button. Only the open chat/DM composer draws one.
         const int   bw = 76, bh = 26;
-        const int   bx = W - kTmPad - bw - 8, by = cy0 + (kTmChatComposerH - bh) / 2;
+        const int   bx = W - kTmPad - bw - 8, by = cy0 + (composer_h - bh) / 2;
         const Font* hf = fontFor(Face::Hint);
         const int   counter_w = (v.byte_counter != nullptr && v.byte_counter[0] != '\0' && hf != nullptr &&
                                  hf->ready())
@@ -477,7 +494,7 @@ void drawChat(Screen& s, const ChatView& v) {
         // just before it. Drawn as three parts (text before the caret, the caret, then the ']' moved 4 px right)
         // because a caret drawn over the text covered the bracket's thin stroke: "@[Al" read as if the ']'
         // were missing.
-        const Font*  f       = fontFor(Face::Body);
+        const Font*  f       = fontFor(composer_face);
         const size_t clen    = empty ? 0 : strlen(v.composer);
         const bool   split   = !empty && v.mention_active && clen > 0 && v.composer[clen - 1] == ']';
         // S533 rR (R3): the composer is 1024 bytes now, so this mention copy must hold all 1023 of them.
@@ -488,26 +505,29 @@ void drawChat(Screen& s, const ChatView& v) {
             before[k] = '\0';
         }
         if (empty) {
-            drawText(s, Face::Body, kTmPad + 12, bl,
+            drawText(s, composer_face, kTmPad + 12, bl,
                      v.dm_open ? "message this contact, Enter sends" : "message the channel, Enter sends",
                      kDimmer);
             // S526 rG (2d): even an empty field shows where typing will land.
-            drawTextField(s, Face::Body, kTmPad + 12, cy0, kTmChatComposerH, field_w, "", 0, kAcc, false);
+            drawTextField(s, composer_face, kTmPad + 12, cy0, composer_h, field_w, "", 0, kAcc, false);
         } else if (split) {
             // Mention mode keeps its own caret rule (before the auto ']'), because Right there means "leave
             // the mention"; the shared caret painter is used everywhere else. S533 rR: a long draft in mention
             // mode is CLIPPED to the same field width the counter reserved, and the caret stops at its edge, so
             // the bracket and caret can never run under the counter.
             const int text_x = kTmPad + 12;
-            drawTextClipped(s, Face::Body, text_x, bl, field_w, before, kInk);
+            drawTextClipped(s, composer_face, text_x, bl, field_w, before, kInk);
             const int tw = (f && f->ready()) ? f->textWidth(before) : 0;
             int       cx = text_x + tw + 2;
             const int caret_max = text_x + field_w - 2;
             if (cx > caret_max) cx = caret_max;
-            s.fillRect(cx, cy0 + 12, 2, kTmChatComposerH - 24, kAcc);
-            drawText(s, Face::Body, cx + 4, bl, "]", kInk);
+            // S555: the caret follows the composer face inside the (possibly taller) box, the same cap
+            // drawTextField uses (font line height, never taller than the box minus 4 px).
+            const int caret_h = om::mc::chatCaretHeight(composer_h, (f && f->ready()) ? f->lineHeight() : 0);
+            s.fillRect(cx, cy0 + (composer_h - caret_h) / 2, 2, caret_h, kAcc);
+            drawText(s, composer_face, cx + 4, bl, "]", kInk);
         } else {
-            drawTextField(s, Face::Body, kTmPad + 12, cy0, kTmChatComposerH, field_w, v.composer,
+            drawTextField(s, composer_face, kTmPad + 12, cy0, composer_h, field_w, v.composer,
                           v.composer_cursor, kInk, false);
         }
         if (counter_w > 0) {
@@ -515,7 +535,7 @@ void drawChat(Screen& s, const ChatView& v) {
                                 : v.counter_warn ? (uint16_t)kWarn
                                                  : (uint16_t)kDimmer;
             drawText(s, Face::Hint, bx - 8 - counter_w,
-                     textBaseline(s, Face::Hint, cy0, kTmChatComposerH), v.byte_counter, cc);
+                     textBaseline(s, Face::Hint, cy0, composer_h), v.byte_counter, cc);
         }
         // S516/EST-481: the suggestion pop-up sits just above the composer, so the pick and the draft are read
         // together. Drawn before the key caps so the caps stay on top of nothing important.

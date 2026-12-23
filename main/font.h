@@ -14,6 +14,8 @@
 
 #include <stdint.h>
 
+#include "chat_size.h"   // S555: the message size table names its faces by MsgFace
+
 namespace om {
 namespace ui {
 
@@ -60,6 +62,17 @@ class Font {
 
 // The six faces this app ships (embedded .bin files, see main/CMakeLists.txt EMBED_FILES).
 enum class Face { Title, Row, Body, Meta, Hint, Kv };
+
+// S555: core/chat_size.h cannot include this device header, so it names the same faces by ordinal.
+// These asserts make a reorder on either side a build error, never a silently wrong message size.
+static_assert((int)Face::Title == (int)om::mc::MsgFace::Title &&
+                  (int)Face::Row == (int)om::mc::MsgFace::Row &&
+                  (int)Face::Body == (int)om::mc::MsgFace::Body &&
+                  (int)Face::Meta == (int)om::mc::MsgFace::Meta &&
+                  (int)Face::Hint == (int)om::mc::MsgFace::Hint &&
+                  (int)Face::Kv == (int)om::mc::MsgFace::Kv,
+              "Face and om::mc::MsgFace must name the same six embedded faces in the same order");
+inline Face faceOf(om::mc::MsgFace f) { return static_cast<Face>(f); }
 
 void      loadFonts();
 const Font* fontFor(Face f);

@@ -293,10 +293,10 @@ constexpr int settingsScrollToSection(const SettingsSection* secs, int count, in
 }
 
 // --------------------------------------------------------------------------------------------- keys
-// The frame's own key set. `Settings` is the DIAMOND (S516/EST-478): it OPENS Settings from a page, and
-// inside a sub-page it goes back to the Settings root (the router's "own key = page top" rule applied to
-// the one key that reaches this page). A typed comma is never this key. The shell maps tm::Key to this
-// enum.
+// The frame's own key set. `Settings` is the DIAMOND (S516/EST-478): it OPENS Settings from a page, inside
+// a sub-page it goes back to the Settings root, and at the ROOT it is the page's own key: S555 (Filip)
+// focus + scroll go to the top of the CURRENT tab (its first row, scroll 0). A typed comma is never this
+// key. The shell maps tm::Key to this enum.
 enum class SetKey : uint8_t { None = 0, Up, Down, Left, Right, Enter, Esc, Settings };
 
 enum class SettingsEvent : uint8_t {
@@ -362,6 +362,17 @@ struct SettingsFrame {
     focus = first >= 0 ? first : settingsFirstFocusable(secs, count);
     scroll = settingsScrollToSection(secs, count, section, body_h_);
     if (focus >= 0) scroll = settingsScrollFor(secs, count, focus, scroll, body_h_);
+  }
+
+  // S555 (Filip): the diamond at the Settings ROOT is this page's own key. It moves the focus to the
+  // first row of the CURRENT tab (never switching tabs) and the scroll back to the top (0, so the first
+  // section header is visible), like the other pages' own key. Returns true when focus or scroll moved.
+  bool rootTop(const SettingsSection* secs, int count) {
+    const int first = settingsFirstFocusable(secs, count);
+    const bool moved = (focus != first) || (scroll != 0);
+    focus = first;
+    scroll = 0;
+    return moved;
   }
 
   // The shell tells the frame the body height it draws into, so the scroll it returns matches the panel.
@@ -522,7 +533,13 @@ inline SettingsKeyResult settingsKey(SettingsFrame& f, SetKey k, const SettingsS
       r.event = SettingsEvent::LeaveSettings;
       return r;
     case SetKey::Settings:
-      // At the root the Settings key is already where it would go: nothing changes.
+      // S555 (Filip): at the root the diamond is the page's own key: first row of the CURRENT tab,
+      // scroll back to 0 (the first section's header). A sub-page still closes above, and a sheet or
+      // picker owns its own keys before this line.
+      if (f.rootTop(secs, count)) {
+        r.row = f.focus;
+        r.event = SettingsEvent::FocusMoved;
+      }
       return r;
     default:
       return r;

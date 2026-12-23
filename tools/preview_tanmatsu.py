@@ -2332,6 +2332,7 @@ def _omlite_rows(save_off=False):
         ('row', 'Clear all contacts', '', False, None),
         ('row', 'New-node notice', 'On', False, None),
         ('sect', 'CHAT', None, None, None),
+        ('row', 'Message size', 'Small', False, None),
         ('row', "Don't Panic", 'default', True, None),
         ('row', 'Public', 'no scope', True, None),
         ('row', '#slovenija', 'scope #si', True, None),
@@ -2407,8 +2408,9 @@ def settings_opstoc():
 def settings_chat():
     """S514/EST-446 (+447): the OM Lite tab's CHAT section — the device's channels and their scopes.
 
-    Four rows, one per channel, name left and the ticket's words right: "default" / "no scope" /
-    "scope #si" / "scope #europe"; a chevron opens the channel page. Under them the two add pages.
+    S555 adds the chat-wide Message size cycle row (Small / Medium / Large) at the top. Four channel rows
+    follow, name left and the ticket's words right: "default" / "no scope" / "scope #si" / "scope #europe";
+    a chevron opens the channel page. Under them the two add pages.
     Inside the OM Lite tab, never a second Settings (EST-448's structure). The scope strings are the
     public, derivable ones; no private channel's key is ever drawn or stored here (rule 9).
     """
@@ -4309,6 +4311,183 @@ def splash(now=1100, status='Opening the map...'):
     return save(img, '2026-12-21-boot-splash.png')
 
 
+# ------------------------------------------------------------------------------ S555: open chat message size
+# The ONE size table is core/chat_size.h (the same row the device's wrap and draw read); parse it rather than
+# keeping a second copy here. The page geometry constants in the same header are parsed too.
+S555_CHAT_SIZE_H = os.path.join(ROOT, 'core', 'chat_size.h')
+MSGFACE_TM = dict(Title='f_title', Row='f_row', Body='f_body', Meta='f_meta', Hint='f_hint', Kv='f_kv')
+
+# A few invented, real-looking messages (public-repo rule 9): an emoji line, a normal line, our own outgoing
+# line, and a long channel message that hits kMaxLines = 4 and the "..." cut at every size. The long one starts
+# with an @mention so the Large preview still shows the mention accent next to the cut.
+S555_THREAD = [
+    ('09:12', '', 'Beta', 'Morning all, coffee is on. \u0161 \u010d \u017e', False, 'direct \u00b7 -71 dBm',
+     '18m', False),
+    ('09:14', 'delivered', 'you', 'Testing from the Tanmatsu keyboard.', True, 'repeated 2\u00d7', '14m', False),
+    ('09:18', '', 'Gamma', 'On my way \U0001F44D see you at the ridge', False, '2 hops via TEST-RPT-A', '8m',
+     False),
+    ('09:21', '', 'Delta',
+     '@Alpha The third repeater works from the hill and the packet keeps retrying across the valley until the '
+     'mesh settles, then the north route comes back with two hops and the whole channel can read it clearly. '
+     'Keep an eye on the battery and the weather; if the ridge stays foggy we will move the relay to the upper '
+     'cabin tomorrow morning before the first advert, and someone should bring the spare antenna and a dry pair '
+     'of gloves for the climb.',
+     False, '3 hops via TEST-RPT-A', '2m', True),
+]
+
+
+def _s555_chat_size_table():
+    src = open(S555_CHAT_SIZE_H, encoding='utf-8').read()
+
+    def const(name):
+        return int(re.search(r'constexpr int\s+' + name + r'\s*=\s*(\d+)', src).group(1))
+
+    geo = dict(left=const('kChatBodyLeftInset'), right=const('kChatBodyRightInset'),
+               title_band=const('kChatTitleBandH'), lift=const('kChatComposerLift'),
+               clearance=const('kChatAreaClearance'), first=const('kChatFirstLineOffset'))
+    block = re.search(r'kMsgSizeSpecs\s*\[[^\]]*\]\s*=\s*\{(.*?)\n\};', src, re.S).group(1)
+    rows = []
+    for m in re.finditer(r'\{\s*MsgFace::(\w+)\s*,\s*MsgFace::(\w+)\s*,\s*MsgFace::(\w+)\s*,'
+                         r'\s*MsgFace::(\w+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\}', block):
+        body, sender, timef, composer = m.group(1, 2, 3, 4)
+        line_h, head_h, gap_h, composer_h = map(int, m.group(5, 6, 7, 8))
+        rows.append(dict(body=body, sender=sender, time=timef, composer=composer,
+                         line_h=line_h, head_h=head_h, gap_h=gap_h, composer_h=composer_h))
+    if len(rows) != 3:
+        raise SystemExit('core/chat_size.h: expected three kMsgSizeSpecs rows, parsed %d' % len(rows))
+    return rows, geo
+
+
+def _s555_font(face):
+    return font(FONT_SANS, TM[MSGFACE_TM[face]])
+
+
+def _s555_base(f, top, box_h):
+    asc, desc = f.getmetrics()
+    return top + (box_h - (asc + desc)) // 2 + asc
+
+
+def _s555_text(d, x, base, s, f, colour, right=False):
+    """Draw at a BASELINE (main/launcher_page.cpp::textBaseline), keeping emoji support."""
+    asc = f.getmetrics()[0]
+    text_mixed(d, (x, base - asc), s, f, colour, anchor='ra' if right else 'la')
+
+
+def _s555_wrap4(s, f, maxw):
+    lines = wrap_mixed(s, f, maxw)
+    if len(lines) > 4:
+        lines = lines[:4]
+        lines[-1] = lines[-1] + '...'
+    return lines
+
+
+def _s555_open_chat(size_name, row, geo):
+    W, H, pad = TM['W'], TM['H'], TM['pad']
+    img, d = new_screen()
+    status_bar(d)
+
+    y = TM['status_h']
+    text(d, (pad, y + TM['head_h'] // 2), 'Chat', font(FONT_SANS, TM['f_title']), P['Ink'], anchor='lm')
+    text(d, (W - pad, y + TM['head_h'] // 2), '4 messages', font(FONT_SANS, TM['f_meta']), P['Dimmer'],
+         anchor='rm')
+    hline(d, 0, W, y + TM['head_h'], P['Line'])
+
+    work_top = y + TM['head_h']
+    title_f = font(FONT_SANS, TM['f_row'])
+    _s555_text(d, pad, _s555_base(title_f, work_top, 34), '# test', title_f, P['Ink'])
+
+    left_x = pad + geo['left']
+    right_x = W - pad - geo['right']
+    body_f = _s555_font(row['body'])
+    sender_f = _s555_font(row['sender'])
+    time_f = _s555_font(row['time'])
+    composer_f = _s555_font(row['composer'])
+
+    # Pre-wrap every message once (max 4 lines, "..." cut) so the window below budgets the same heights.
+    msgs = []
+    for stamp, state, who, body, mine, meta, age, mention in S555_THREAD:
+        lines = _s555_wrap4(body, body_f, right_x - left_x)
+        msgs.append(dict(stamp=stamp, state=state, who=who, mine=mine, meta=meta, age=age, mention=mention,
+                         lines=lines))
+
+    area_top = TM['status_h'] + TM['head_h'] + geo['title_band']
+    work_bot = H - TM['hint_h']
+    composer_top = work_bot - row['composer_h'] - geo['lift']
+    area_bottom = composer_top - geo['clearance']
+    area_height = area_bottom - area_top
+    first_y = area_top + geo['first']
+
+    # The same window core/chat_layout::chatWindow picks: newest first, a message's head is one line box.
+    shown, used = [], 0
+    for m in reversed(msgs):
+        block = (1 + len(m['lines'])) * row['line_h'] + row['gap_h']
+        if shown and used + block > area_height:
+            break
+        used += block
+        shown.append(m)
+    shown.reverse()
+
+    yy = first_y
+    for m in shown:
+        lines = m['lines']
+        msg_h = row['head_h'] + len(lines) * row['line_h']
+        if yy + msg_h > composer_top:
+            break
+        base = _s555_base(time_f, yy, row['head_h'] - 2)
+        stamp = m['stamp'] + ((' ' + m['state']) if (m['mine'] and m['state']) else '')
+        _s555_text(d, pad + 4, base, stamp, time_f, P['Dimmer'])
+        if m['mine']:
+            _s555_text(d, right_x, base, 'you', sender_f, P['Dim'], right=True)
+            if m['meta']:
+                tx = right_x - tw(sender_f, 'you') - 10
+                _s555_text(d, tx, base, m['meta'], time_f, P['Dimmer'], right=True)
+        else:
+            _s555_text(d, left_x, base, m['who'], sender_f, P['Acc'])
+            if m['meta']:
+                tx = left_x + tw(sender_f, m['who']) + 10
+                _s555_text(d, tx, base, m['meta'], time_f, P['Dimmer'])
+        _s555_text(d, W - pad, base, m['age'], time_f, P['Dimmer'], right=True)
+
+        for li, line in enumerate(lines):
+            by = yy + row['head_h'] + li * row['line_h']
+            bbase = _s555_base(body_f, by, row['line_h'] + 4)
+            if m['mine']:
+                _s555_text(d, right_x, bbase, line, body_f, P['Ink'], right=True)
+            elif m['mention'] and li == 0 and line.startswith('@Alpha'):
+                _s555_text(d, left_x, bbase, '@Alpha', body_f, P['Acc'])
+                rest_x = left_x + mixed_width('@Alpha', body_f)
+                _s555_text(d, rest_x, bbase, line[len('@Alpha'):], body_f, P['Ink'])
+            else:
+                _s555_text(d, left_x, bbase, line, body_f, P['Ink'])
+        yy += msg_h + row['gap_h']
+
+    # The composer: its box height and typing face follow the same table row; focus ring in kAcc.
+    cy0 = composer_top
+    ch = row['composer_h']
+    d.rectangle([pad, cy0, W - pad, cy0 + ch], fill=P['Panel'], outline=P['Acc'], width=2)
+    draft = 'Sounds good, see you at the ridge \U0001F44D'
+    cbase = _s555_base(composer_f, cy0, ch)
+    _s555_text(d, pad + 12, cbase, draft, composer_f, P['Ink'])
+    asc, desc = composer_f.getmetrics()
+    caret_h = min(asc + desc, ch - 4)
+    cx = pad + 12 + mixed_width(draft, composer_f) + 2
+    d.rectangle([cx, cy0 + (ch - caret_h) // 2, cx + 1, cy0 + (ch - caret_h) // 2 + caret_h - 1],
+                fill=P['Acc'])
+    key_cap(d, [W - pad - 76 - 8, cy0 + (ch - 26) // 2, W - pad - 8, cy0 + (ch - 26) // 2 + 26],
+            '\u21b5 Enter', P['Ink'], font(FONT_SANS, TM['f_hint']))
+
+    hint_bar(d, 'chat', [('Enter', 'send'), ('esc', 'back'), ('type', 'write'),
+                         ('Super', 'emoji'), ('up', 'select')])
+    return save(img, 'S555-msg-size-%s.png' % size_name)
+
+
+def s555_msg_size():
+    """S555 (Filip): the open chat at Small / Medium / Large, from core/chat_size.h's ONE table."""
+    rows, geo = _s555_chat_size_table()
+    for name, row in zip(('small', 'medium', 'large'), rows):
+        _s555_open_chat(name, row, geo)
+
+
 RENDERERS = dict(chat_select=chat_select, chat_msg_menu=chat_msg_menu, chat_msg_info=chat_msg_info, map_nodes_z12=map_nodes_z12, map_nodes_z14=map_nodes_z14, nodes_views=nodes_views, nodes_hints=nodes_hints, nodes_sd_wording=nodes_sd_wording, node_menu_radio=node_menu_radio, launcher=launcher, nodes_fresh=nodes_fresh, hint_dots=hint_dots, menu=menu, nodes=nodes, nodes_search=nodes_search,
                  nodes_favourites=nodes_favourites, node_trace=node_trace, chat=chat, chat2=chat_cards,
                  chat_emoji=chat_emoji,
@@ -4328,7 +4507,7 @@ RENDERERS = dict(chat_select=chat_select, chat_msg_menu=chat_msg_menu, chat_msg_
                  chat_mentions=chat_mentions, mention_picker=mention_picker,
                  splash=splash,
                  s550c_gps_fix=s550c_gps_fix, s550c_gps_nofix=s550c_gps_nofix,
-                 s551f_bar=s551f_bar)
+                 s551f_bar=s551f_bar, s555_msg_size=s555_msg_size)
 
 
 def main(argv):

@@ -85,6 +85,9 @@ void testK3Hints() {
 
     CHECK_EQ(kSettingsListHintCount, 3);
     CHECK_STR(kSettingsListHints[0].label, "choose");
+    // S555: the root hint bar tells the truth about the diamond (top of the current tab).
+    CHECK_EQ(kSettingsRootHintCount, 5);
+    CHECK(hasHint(kSettingsRootHints, kSettingsRootHintCount, "diamond", "top of tab"));
     CHECK_STR(kSettingsTextHints[1].key, "Enter");
     CHECK_STR(kSettingsTextHints[1].label, "apply");
     CHECK(hasHint(kSettingsStepperHints, kSettingsStepperHintCount, "l/r", "change"));
@@ -208,6 +211,10 @@ void testK8KeysHelp() {
     CHECK(hasKeyHelp("MAP", "Hop list, Details, Ping: back", "Esc"));
     CHECK(hasKeyHelp("MAP", "Position source (GPS / pick)", "p"));
     CHECK(hasKeyHelp("SETTINGS", "Brightness and TX power rows", "Left / Right / + / -"));
+    // S555: the manual tells the truth about the own page key and the diamond in Settings.
+    CHECK(hasKeyHelp("PAGE KEYS", "Own page key", "one level back; at top, first row"));
+    CHECK(hasKeyHelp("SETTINGS", "Sub-page: back to the Settings root", "diamond"));
+    CHECK(hasKeyHelp("SETTINGS", "Root: top of the current tab", "diamond"));
     CHECK(hasKeyHelp("EMOJI", "Open the picker (fields that take emoji)", "Super"));
 
     HelpKeyOwners none;
