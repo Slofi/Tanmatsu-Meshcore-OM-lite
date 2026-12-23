@@ -36,6 +36,7 @@ STATUSBAR="$(mktemp /tmp/tm-status-bar.XXXXXX)"
 CARDS="$(mktemp /tmp/tm-cards.XXXXXX)"
 META="$(mktemp /tmp/tm-chat-meta.XXXXXX)"
 SELECT="$(mktemp /tmp/tm-chat-select.XXXXXX)"
+CHATSIZE="$(mktemp /tmp/tm-chat-size.XXXXXX)"
 MENTIONS="$(mktemp /tmp/tm-chat-mentions.XXXXXX)"
 MENTIONSASAN="$(mktemp /tmp/tm-chat-mentions-asan.XXXXXX)"
 MENU="$(mktemp /tmp/tm-menu.XXXXXX)"
@@ -100,7 +101,7 @@ RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$REGIONS" "$GPS" "$SPLASH" "$WELCOME" "$S552K" "$REPAINT" "$SCREENIDLE" "$TASKSTOP" "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$POSS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$REGIONS" "$GPS" "$SPLASH" "$WELCOME" "$S552K" "$REPAINT" "$SCREENIDLE" "$TASKSTOP" "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$POSS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$CHATSIZE" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -329,6 +330,17 @@ g++ -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
     ../../core/chat_select.cpp ../../core/chat_layout.cpp ../../core/chat_meta.cpp ../../core/chat_mentions.cpp ../../core/mc_store.cpp ../../../firmware/src/ui/text_wrap.cpp \
     -o "$SELECT"
 "$SELECT"
+
+# S555: the open chat's message text size (core/chat_size.h). The ONE size table (Small = today, Medium, Large),
+# the real embedded faces fitting their line boxes, the incoming stamp clearing body X0 = 76, the composer and
+# message area never overlapping (the old 2 px drift rejected), chatWindow/chatSelScrollKeep at every size, the
+# NVS default (absent = Small), the cycle, the coalesced save, the scroll/selection/cache reset, and the ARMED
+# check that wrap and draw use the same body face and line height.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core -I ../../../firmware/src \
+    test_chat_size.cpp \
+    ../../core/chat_select.cpp ../../core/chat_layout.cpp ../../core/chat_meta.cpp ../../core/chat_mentions.cpp ../../core/mc_store.cpp ../../../firmware/src/ui/text_wrap.cpp \
+    -o "$CHATSIZE"
+"$CHATSIZE"
 
 # S516/EST-481: the MeshCore "@[Name]" mentions — the reply prefix and its OverMesh cleaning, the token finder
 # under Filip's position rule (start of text or after a space, never "a@b"), the "mentions you" match in both

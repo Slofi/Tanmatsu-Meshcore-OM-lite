@@ -107,6 +107,7 @@ extern "C" {
 #include "wifi_status.h"        // S526 rC: the REAL Wi-Fi state probe (background task, cached for the bar)
 #include "brightness.h"         // S525 r6: the screen brightness rule (10..100, default 100, coalesced save)
 #include "bright_store.h"       // S525 r6: its one NVS byte (mcset/bright)
+#include "msg_size_store.h"     // S555: the message text size's one NVS byte (mcset/msgsize)
 #include "screen_idle.h"        // S552-L: the screen auto-off timer (adapted from the L2's EST-405 rules)
 #include "repaint_rule.h"       // S552-L: header-only repaint decision + strip geometry (host-tested)
 #include "tm_theme.h"
@@ -470,6 +471,7 @@ static void leaveToLauncher() {
     // S525 r6: the chosen brightness is already on the panel; persist a step that is still inside its 2 s
     // coalescing window. Nothing here forces 100 — the launcher inherits what the user chose.
     om::brightstore::flush();
+    om::msgsizestore::flush();
     // S515/EST-461: the launcher must never start DARK. Esc with the screen off is a wake as well as an exit.
     if (g_screen_power.off) {
         g_screen_power.off = false;
@@ -1842,6 +1844,7 @@ static const tm::SettingRow kOmRptrRows[] = {
 enum : uint16_t {
     kChatRowAddTag      = 100,
     kChatRowAddKey      = 101,
+    kChatRowMsgSize     = 102,   // S555: Settings > OM Lite > CHAT > Message size (Small / Medium / Large)
     kChatRowChannelBase = 200,   // + slot, like the L2's A_ChanBase
 };
 // The channel page's own rows, and the scope page's three choices.
@@ -1982,10 +1985,13 @@ char        g_chat_show_key[25];
 char        g_chat_add_name[meshcore::kChannelLabelMax + 1];
 char        g_chat_add_key[64];
 char        g_chat_title[48];
-tm::SettingRow       g_chat_tab_rows[meshcore::kMaxChannels + 2];
+tm::SettingRow       g_chat_tab_rows[meshcore::kMaxChannels + 3];   // S555: + Message size row
 tm::SettingRow       g_chat_sub_rows[meshcore::kRegionListMax + 4];   // Default + No scope + 12 saved + Region
 tm::SettingsSection  g_om_sections[5];
 tm::SettingsSection  g_chat_sub_sections[1];
+// S555: the chat wrap cache lives at file scope so the Message size cycle (Settings, main loop) can clear
+// it at once; the wrap key ALSO carries the size and body face, so a stale entry could never hit anyway.
+om::mc::WrapCache    g_chat_wrap_cache;
 
 // S552-H: the Chat list's region quick-set sheet and its "New region..." text field. File scope so the
 // captureless onTop hook and the Settings code can both clear them on any page change.
@@ -2089,8 +2095,24 @@ const char* chatScopeValue(tm::Core&, const tm::SettingRow& row) {
     return g_chat_scope_text[i];
 }
 
+// S555: Settings > OM Lite > CHAT > Message size. The row reads the LIVE value every draw; Enter cycles
+// Small -> Medium -> Large and applies at once (no restart). The coalesced NVS byte is msgsizestore's.
+const char* chatMsgSizeValue(tm::Core&) {
+    return om::mc::msgSizeLabel(om::msgsizestore::value());
+}
+
+void chatCycleMsgSize(tm::Core&, const tm::SettingRow&) {
+    const uint32_t      now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    const om::mc::MsgSize next = om::mc::msgSizeNext(om::msgsizestore::value());
+    om::msgsizestore::setLive(next, now_ms);
+    ESP_LOGI(TAG, "settings: message size -> %s", om::mc::msgSizeLabel(next));
+}
+
 int buildChatTabRows() {
     int n = 0;
+    // S555: the chat-wide Message size row first, so it is visible above the channel list.
+    g_chat_tab_rows[n++] = tm::SettingRow(tm::SettingKind::Cycle, kChatRowMsgSize, "Message size", "",
+                                          chatMsgSizeValue, chatCycleMsgSize);
     const size_t count = om::mc::channelCount();
     for (size_t i = 0; i < count && i < meshcore::kMaxChannels; ++i) {
         snprintf(g_chat_names[i], sizeof(g_chat_names[i]), "%s", om::mc::channelName(i));
@@ -2709,6 +2731,11 @@ extern "C" void app_main(void) {
     bsp_display_set_backlight_brightness(tm::bright::pwmPercent(g_disp_bright));
     ESP_LOGI(TAG, "[screen] brightness %u %% (PWM %u %%) at start", (unsigned)g_disp_bright,
              (unsigned)tm::bright::pwmPercent(g_disp_bright));
+
+    // S555: the open chat's message text size (NVS mcset/msgsize, absent = Small = today's chat). The live
+    // value is read by the wrap/scroll and the drawing every frame, so a change needs no restart.
+    om::msgsizestore::begin();
+    ESP_LOGI(TAG, "[chat] message size %s at start", om::mc::msgSizeLabel(om::msgsizestore::value()));
 
     // S552-L: the saved screen auto-off choice (mcset/autooff). Absent = Off, so existing devices keep
     // their NVS untouched; the live timer starts when the loop is about to start, below.
@@ -4559,6 +4586,7 @@ extern "C" void app_main(void) {
         om::ui::ChatView&       cv = *new (&cv_storage) om::ui::ChatView();
         cv.open          = chat_open;
         cv.dm_open       = chat_dm_open;
+        cv.msg_size      = om::msgsizestore::value();   // S555: the live message text size, no restart
         cv.clock         = clockText();
         cv.battery_pct   = view.battery_pct;
         cv.charging      = view.charging;
@@ -4802,29 +4830,35 @@ extern "C" void app_main(void) {
                 // body font; chatWindow then decides which messages fit in the space above the composer.
                 // S516/EST-481: it wraps the DRAWN form ("@[Name]" already reads "@Name"), and measures THAT text,
                 // so the hidden brackets cannot make the measured width disagree with what drawMsgLine draws.
+                // S555: the face, line box, gap and available height all come from core/chat_size.h's ONE table
+                // (the same table chat_page.cpp draws with).
+                const om::mc::MsgSize     msg_size   = cv.msg_size;
+                const om::mc::MsgSizeSpec& wrap_style = om::mc::chatWrapStyle(msg_size);
+                const om::mc::ChatGeometry cg        = om::ui::chatGeometryFor(msg_size);
                 static int             line_counts[om::mc::kMaxDms];
                 static om::mc::Wrapped wraps[om::mc::kMaxDms];
                 // S530 P2: the ring only appends, so a message's Wrapped is wrapped once and reused until its
-                // drawn text (or the face/width) changes. The cache is cleared when the open chat changes.
-                static om::mc::WrapCache wrap_cache;
-                static int                wrap_cache_chat = -2;
-                const int                 wrap_chat_key   = chat_dm_open ? -1 : chat_focus;
+                // drawn text (or the face/width) changes. S555: the cache is file scope (the Settings cycle can
+                // clear it) AND the key carries the size+body face, so a size change can never reuse a wrap
+                // made at another size.
+                static int wrap_cache_chat = -2;
+                const int  wrap_chat_key   = ((chat_dm_open ? -1 : chat_focus) * 8) + (int)msg_size;
                 if (wrap_chat_key != wrap_cache_chat) {
-                    wrap_cache.clear();
+                    g_chat_wrap_cache.clear();
                     wrap_cache_chat = wrap_chat_key;
                 }
-                const om::ui::Font*    body = om::ui::fontFor(Face::Body);
-                const int              body_face = (int)Face::Body;
+                const om::ui::Font*    body     = om::ui::fontFor(om::ui::faceOf(wrap_style.body_face));
+                const int              body_key = om::mc::chatWrapKey(msg_size);
                 char                   drawn[om::mc::kTextBytes];
                 for (size_t i = 0; i < n; i++) {
                     om::ui::mentionDrawn(srcs[i].text != nullptr ? srcs[i].text : "", drawn, sizeof(drawn), nullptr, 0);
                     const om::mc::Wrapped* cached =
-                        wrap_cache.find(srcs[i].seq, body_face, om::ui::kTmChatBodyW, drawn);
+                        g_chat_wrap_cache.find(srcs[i].seq, body_key, om::ui::kTmChatBodyW, drawn);
                     if (cached == nullptr) {
                         const om::mc::Wrapped fresh =
                             om::mc::wrapText(drawn, om::ui::kTmChatBodyW, measureBody, (void*)body);
-                        wrap_cache.noteMiss();
-                        cached = wrap_cache.put(srcs[i].seq, body_face, om::ui::kTmChatBodyW, drawn, fresh);
+                        g_chat_wrap_cache.noteMiss();
+                        cached = g_chat_wrap_cache.put(srcs[i].seq, body_key, om::ui::kTmChatBodyW, drawn, fresh);
                     }
                     wraps[i] = *cached;
                     line_counts[i] = 1 + (int)(wraps[i].count ? wraps[i].count : 1);
@@ -4832,19 +4866,21 @@ extern "C" void app_main(void) {
                 // S524 r6: the box no longer sits at the bottom of every window. Its scroll is the previous
                 // frame's, moved only as far as needed to bring the selected message into the window (see
                 // chatSelScrollKeep). `chat_scroll` lives between draws; it is reset to 0 when the box closes.
+                // S555: the line height and gap come from the SAME wrap style the body face above came from
+                // (chatWrapStyle); chat_page.cpp draws with chatDrawStyle — the armed test pins them equal.
                 if (chat_sel && chat_sel_index >= 0) {
-                    chat_scroll = om::ui::chatSelScrollKeep(line_counts, (int)n, om::ui::kTmChatLineH,
-                                                            om::ui::kTmChatGapH, om::ui::kTmChatHeight,
-                                                            chat_scroll, chat_sel_index);
+                    chat_scroll = om::ui::chatSelScrollKeep(line_counts, (int)n, wrap_style.line_h,
+                                                            wrap_style.gap_h, cg.area_height, chat_scroll,
+                                                            chat_sel_index);
                 }
                 // chatWindow clamps the scroll to the topmost FULL window (a plain Up must never hide the newest
                 // message); the box must reach every message, the oldest included, so in selection mode the
                 // unclamped chatWindowAt is the one that decides which messages are on screen.
                 const om::mc::Window win =
-                    chat_sel ? om::mc::chatWindowAt(line_counts, (int)n, om::ui::kTmChatLineH, om::ui::kTmChatGapH,
-                                                    om::ui::kTmChatHeight, chat_scroll)
-                             : om::mc::chatWindow(line_counts, (int)n, om::ui::kTmChatLineH, om::ui::kTmChatGapH,
-                                                  om::ui::kTmChatHeight, chat_scroll);
+                    chat_sel ? om::mc::chatWindowAt(line_counts, (int)n, wrap_style.line_h, wrap_style.gap_h,
+                                                    cg.area_height, chat_scroll)
+                             : om::mc::chatWindow(line_counts, (int)n, wrap_style.line_h, wrap_style.gap_h,
+                                                  cg.area_height, chat_scroll);
                 // No clamp back into `chat_scroll` any more: chatWindowAt already clamps to the list, and the box
                 // needs the scrolls chatWindow would refuse (see core/chat_select::chatSelScroll).
                 cv.hidden_above    = win.hidden_above;
@@ -6103,6 +6139,7 @@ extern "C" void app_main(void) {
         // played (step d): flash writes disable the cache / stall the audio task and must not overlap it.
         if (!clean) {
             om::brightstore::flush();
+            om::msgsizestore::flush();
             om::mc::flushSeenPoints(true);
             om::mc::stopNewWrites();   // S530 P7: drop any queued contact write; no new flash starts
         }
@@ -6135,6 +6172,7 @@ extern "C" void app_main(void) {
                 if (played_ms < phrase_ms) vTaskDelay(pdMS_TO_TICKS(phrase_ms - played_ms));
             }
             om::brightstore::flush();
+            om::msgsizestore::flush();
             om::mc::flushSeenPoints(true);
             om::mc::nodeStorageShutdown();
             ESP_LOGI(TAG, "[power] sheet: storage shut down (full save, /int unmounted)");
@@ -8632,6 +8670,18 @@ extern "C" void app_main(void) {
                                             settings_frame.confirm_pick =
                                                 (uint8_t)om::ui::kConfirmPickCancel;
                                         }
+                                    } else if (row != nullptr && row->id == kChatRowMsgSize) {
+                                        // S555: cycle the message size, live. On a REAL change the open chat
+                                        // goes back to the newest message with no selection/menu/Info and the
+                                        // wrap cache is dropped, so nothing jumps (core/chat_size's rule).
+                                        const om::mc::MsgSize before = om::msgsizestore::value();
+                                        row->on_enter(core, *row);
+                                        const om::mc::ChatSizeReset rs =
+                                            om::mc::chatSizeReset(before, om::msgsizestore::value());
+                                        if (rs.reset_cache) g_chat_wrap_cache.clear();
+                                        if (rs.reset_scroll) chat_scroll = 0;
+                                        if (rs.reset_selection) chatCloseSelection();
+                                        dirty = true;
                                     } else {
                                         if (row != nullptr && row->on_enter != nullptr)
                                             row->on_enter(core, *row);
@@ -10067,6 +10117,7 @@ extern "C" void app_main(void) {
             const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
             if (!powering_off) om::soundstore::volumeTick(now_ms);   // S525: no NEW NVS write after PowerOff
             if (!powering_off) om::brightstore::tick(now_ms);        // S525 r6: the brightness byte, same rule
+            if (!powering_off) om::msgsizestore::tick(now_ms);       // S555: the message size byte, same rule
             if (om::ui::volumePopupTick(now_ms)) dirty = true;
         }
 

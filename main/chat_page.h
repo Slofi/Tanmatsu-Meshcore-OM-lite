@@ -13,6 +13,7 @@
 
 #include "chat_cards.h"    // mc::CardGrid: the two-column card geometry and focus rules (S513)
 #include "chat_layout.h"   // mc::Line / kMaxLines: the wrap the view carries (S503)
+#include "chat_size.h"     // S555: ONE message size table for wrap, scroll and draw
 #include "chat_meta.h"     // S515/EST-462: kChatMetaCap + the head-line pixel arithmetic
 #include "chat_select.h"   // S515/EST-469: the selection, the message menu's rows and the Info sheet's lines
 #include "chat_mentions.h"      // S516/EST-481: the "@Name" drawn form and its accent spans
@@ -43,20 +44,23 @@ constexpr int kTmCardWorkTop = kTmStatusH + kTmHeadH;   // the head's line: wher
 mc::CardGrid chatCardGrid();
 
 // --------------------------------------------------------------------------------------- message geometry
-// ONE source for the numbers the LAYOUT and the DRAWING both need: main.cpp wraps a message with these widths
-// and heights (it has to know how tall each message is to decide which ones fit), and this page draws at them.
-// Two copies of these numbers is exactly how a wrap and a draw drift apart and a line collides with the next.
-constexpr int  kTmChatHeadH    = 22;                            // the time + sender line above a body
-constexpr int  kTmChatLineH    = 22;                            // one wrapped body line
-constexpr int  kTmChatGapH     = 8;                             // between two messages
-constexpr int  kTmChatComposerH   = 52;
-constexpr int  kTmChatBodyX0 = kTmPad + 58;                   // incoming text starts under the time column
-constexpr int  kTmChatBodyX1 = kTmW - kTmPad - 46;           // outgoing text keeps the age column clear
-constexpr int  kTmChatBodyW = kTmChatBodyX1 - kTmChatBodyX0;
-constexpr int  kTmChatTop  = kTmStatusH + kTmHeadH + 36;    // status bar, page head, the channel title line
-constexpr int  kTmChatBot  = kTmH - kTmHintH - kTmChatComposerH - 10;
-constexpr int  kTmChatHeight = kTmChatBot - kTmChatTop;    // the height chatWindow() is budgeted
-static_assert(kTmChatBodyW > 0 && kTmChatHeight > 0, "the chat geometry must leave room for text");
+// S555: the message size (faces, line box, head row, gap, composer height) lives in core/chat_size.h, ONE
+// table read by main.cpp's wrap/scroll and by this page's drawing. The widths below are fixed at every
+// size; the vertical layout is derived by chatGeometryFor() from that table, so the message area and the
+// composer box cannot overlap or drift apart.
+constexpr int kTmChatBodyX0 = kTmPad + om::mc::kChatBodyLeftInset;    // incoming text under the time column
+constexpr int kTmChatBodyX1 = kTmW - kTmPad - om::mc::kChatBodyRightInset;   // outgoing keeps the age column
+constexpr int kTmChatBodyW  = kTmChatBodyX1 - kTmChatBodyX0;
+constexpr int kTmChatTop    = kTmStatusH + kTmHeadH + om::mc::kChatTitleBandH;   // title line's bottom
+
+// The open chat's vertical layout at one size, built from the same table main.cpp budgets with.
+constexpr om::mc::ChatGeometry chatGeometryFor(om::mc::MsgSize size) {
+    return om::mc::chatGeometry(size, kTmH - kTmHintH, kTmChatTop);
+}
+static_assert(kTmChatBodyW > 0, "the chat geometry must leave room for text");
+static_assert(chatGeometryFor(om::mc::MsgSize::Small).area_height > 0 &&
+                  chatGeometryFor(om::mc::MsgSize::Large).area_height > 0,
+              "every message size must leave room for text above its composer");
 
 struct ChatRowView {
     char        left[8] = "";      // the unread count as drawn in the badge (list) or "09:12" (messages)
@@ -100,6 +104,9 @@ struct ChatView {
     int         unread_total = 0;
 
     // ---- open mode
+    // S555: the LIVE message size (Settings > OM Lite > CHAT > Message size). main.cpp sets it from the
+    // store each frame, and the page draws the message body / head line / composer at this size.
+    mc::MsgSize msg_size = mc::MsgSize::Small;
     int  channel = 0;
     char channel_name[32] = "";
     bool dm_open = false;               // S513/EST-434: the open chat is a DM thread, not a channel
