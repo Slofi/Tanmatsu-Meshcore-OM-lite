@@ -280,5 +280,37 @@ bool frameDue(uint32_t nowMs, uint32_t& lastMs) {
   return true;
 }
 
+// S555-A: fixed-step position clock. The wall clock is recorded ONLY for the gap diagnostic; a late or
+// stalled frame still advances the picture by exactly one kFrameMs step, so stars and shots never jump.
+void frameClockBegin(FrameClock& c, uint32_t wallStartMs) {
+  c = FrameClock{};
+  c.positionMs = wallStartMs;
+  c.lastWallMs = wallStartMs;
+  c.frames = 1;   // the first frame is drawn at wallStartMs
+}
+
+uint32_t frameClockPositionMs(const FrameClock& c) { return c.positionMs; }
+
+uint32_t frameClockNext(FrameClock& c, uint32_t wallNowMs) {
+  c.wallGapMs = (uint32_t)(wallNowMs - c.lastWallMs);
+  c.lastWallMs = wallNowMs;
+  c.positionMs += kFrameMs;   // fixed step: wallNowMs is never used for motion
+  ++c.frames;
+  return c.positionMs;
+}
+
+void frameStatsReset(FrameStats& s) { s = FrameStats{}; }
+
+void frameStatsAdd(FrameStats& s, uint32_t frameUs, uint32_t gapUs) {
+  ++s.frames;
+  s.frameUsSum += frameUs;
+  if (frameUs > s.frameUsMax) s.frameUsMax = frameUs;
+  if (gapUs > s.gapUsMax) s.gapUsMax = gapUs;
+}
+
+uint32_t frameStatsAvgUs(const FrameStats& s) {
+  return s.frames == 0 ? 0u : (uint32_t)(s.frameUsSum / s.frames);
+}
+
 }  // namespace boot
 }  // namespace om
