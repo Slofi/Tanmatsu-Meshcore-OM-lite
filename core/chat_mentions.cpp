@@ -248,25 +248,40 @@ MentionAt mentionTypeAt(char* buf, size_t* len, size_t cap, bool* active) {
     return MentionAt::Plain;
 }
 
-MentionType mentionTypeChar(char* buf, size_t* len, size_t cap, bool* active, char c) {
+namespace {
+
+MentionType mentionTypeBytes(char* buf, size_t* len, size_t cap, bool* active, const char* bytes, size_t n) {
     if (buf == nullptr || len == nullptr || active == nullptr || !*active) return MentionType::Ignored;
+    if (bytes == nullptr || n == 0) return MentionType::Ignored;
     const int open = mentionOpenIndex(buf, *len);
     if (open < 0) {
         *active = false;   // the draft was edited behind the mode's back: end it rather than corrupt it
         return MentionType::Ignored;
     }
-    if (c == ']') {
+    if (n == 1 && bytes[0] == ']') {
         *active = false;   // step OVER the auto ']': no second bracket, the typed text stays
         return MentionType::SteppedOver;
     }
-    if (c == '[' || c == '\0') return MentionType::Ignored;   // a nested bracket is not a name
-    if (*len + 2 > cap) return MentionType::Ignored;            // the composer is full
+    for (size_t i = 0; i < n; ++i)
+        if (bytes[i] == '[' || bytes[i] == '\0') return MentionType::Ignored;   // a nested bracket is not a name
+    if (*len + n + 1 > cap) return MentionType::Ignored;            // the composer is full (whole sequence refused)
 
-    // Insert before the auto ']' (the last byte), moving it and the NUL right by one.
-    memmove(buf + *len, buf + *len - 1, 2);
-    buf[*len - 1] = c;
-    ++*len;
+    // Insert the whole sequence before the auto ']' (the last byte), moving the ']' and NUL right.
+    memmove(buf + *len - 1 + n, buf + *len - 1, 2);
+    memcpy(buf + *len - 1, bytes, n);
+    *len += n;
     return MentionType::Inserted;
+}
+
+}  // namespace
+
+MentionType mentionTypeChar(char* buf, size_t* len, size_t cap, bool* active, char c) {
+    return mentionTypeBytes(buf, len, cap, active, &c, 1);
+}
+
+MentionType mentionTypeUtf8(char* buf, size_t* len, size_t cap, bool* active, const char* utf8) {
+    if (utf8 == nullptr || utf8[0] == '\0') return MentionType::Ignored;
+    return mentionTypeBytes(buf, len, cap, active, utf8, strlen(utf8));
 }
 
 size_t mentionQuery(const char* buf, size_t len, char* out, size_t cap) {

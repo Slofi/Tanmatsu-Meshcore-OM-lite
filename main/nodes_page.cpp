@@ -346,13 +346,13 @@ void drawNodes(Screen& s, const NodesView& v) {
         char title[40];
         snprintf(title, sizeof(title), "%s", v.ping->name[0] != '\0' ? v.ping->name : "Ping");
         drawChatSheet(s, title, "ping", g_ping_lines, n, 12, 56, 26);
-    } else if (v.menu_open && v.order_count > 0 && v.store != nullptr) {
-        const mc::Contact& c = v.store->c[v.order[v.focused >= 0 && v.focused < v.order_count ? v.focused : 0]];
-        drawNodeMenu(s, c, v.menu_focus, v.now, v.menu_ping_pending, v.menu_trace_pending, v.trace);
     } else if (v.trace != nullptr) {
-        // S514/EST-456: the trace result outlives the sheet that started it (the L2's TraceView is its own list).
+        // S556 C-B4: the trace result is its own modal sheet and pre-empts the node menu.
         drawNodeMenu(s, v.store->c[v.order[v.focused >= 0 && v.focused < v.order_count ? v.focused : 0]],
                      v.menu_focus, v.now, false, false, v.trace);
+    } else if (v.menu_open && v.order_count > 0 && v.store != nullptr) {
+        const mc::Contact& c = v.store->c[v.order[v.focused >= 0 && v.focused < v.order_count ? v.focused : 0]];
+        drawNodeMenu(s, c, v.menu_focus, v.now, v.menu_ping_pending, v.menu_trace_pending, nullptr);
     }
 
     // S513/EST-432: the advert key works on this page too, so it is a hint and not only the empty-list line.
@@ -386,6 +386,10 @@ void drawNodes(Screen& s, const NodesView& v) {
             drawHintBar(s, tm::Page::Nodes, hints_ping_scroll, 2);
         else
             drawHintBar(s, tm::Page::Nodes, hints_ping_esc, 1);
+    } else if (v.trace != nullptr) {
+        // S556 C-B4: the trace sheet is modal; only Esc closes it.
+        static const HintItem hints_trace[] = {{"esc", "close"}};
+        drawHintBar(s, tm::Page::Nodes, hints_trace, 1);
     } else if (v.menu_open)
         drawHintBar(s, tm::Page::Nodes, hints_menu, 3);
     else if (v.search_focused)

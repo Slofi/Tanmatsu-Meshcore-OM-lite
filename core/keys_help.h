@@ -5,6 +5,8 @@
 
 #include <stddef.h>
 
+#include "pages.h"
+
 namespace tm {
 namespace keyshelp {
 
@@ -49,6 +51,7 @@ inline constexpr KeyHelpRow kNodesRows[] = {
     {"Open the node menu", "Enter"},
     {"Favourite the focused node", "f"},
     {"Advert sheet (Local / Flood)", "a"},
+    {"Ping sheet: scroll / back", "Up / Down / Esc"},
     {"Close menu, trace or page", "Esc"},
 };
 
@@ -162,6 +165,22 @@ inline constexpr KeyHelpGroup kGroups[] = {
 };
 
 inline constexpr int kGroupCount = (int)(sizeof(kGroups) / sizeof(kGroups[0]));
+
+// S556 C-I1: which group the '?' shortcut lands on, by the page it was pressed from. The manual's first
+// group is PAGE KEYS (0), then GLOBAL, NODES, CHAT LIST, OPEN CHAT, MAP, RPTR, SETTINGS, EMOJI. Chat opens
+// on CHAT LIST because an open chat is a composer and keeps '?' for typing; the Launcher (no group of its
+// own) opens on PAGE KEYS.
+constexpr int keysHelpGroupForPage(Page page) {
+    switch (page) {
+        case Page::Nodes:    return 2;   // NODES
+        case Page::Chat:     return 3;   // CHAT LIST
+        case Page::Map:      return 5;   // MAP
+        case Page::Rptr:     return 6;   // RPTR
+        case Page::Settings: return 7;   // SETTINGS
+        case Page::Launcher:
+        default:             return 0;   // PAGE KEYS
+    }
+}
 
 // '?' opens the manual only when nothing that owns typed keys or a modal owns the current keys. A text field
 // (chat composer, Nodes search, Settings/RPTR editors, mention picker) must keep typing '?'; a sheet, confirm

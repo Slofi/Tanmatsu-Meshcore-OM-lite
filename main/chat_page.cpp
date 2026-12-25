@@ -28,9 +28,17 @@ void drawChatCard(Screen& s, const ChatRowView& r, const mc::CardRect& rect, boo
     const int pad  = 12;
     const int x0   = rect.x + pad;
     const int x1   = rect.x + rect.w - pad;
-    const int badge_w = r.unread ? 26 : 0;   // the badge owns the right end of the first line
+    const Font* hf = fontFor(Face::Hint);
+    // S556 C-B11: "10".."99" and "99+" need a wider plate than the 18 px disc. Measure the badge text so the
+    // name and scope keep their room and no count is capped to 9 any more.
+    int badge_pill_w = 0;
+    if (r.unread) {
+        const int tw = (hf != nullptr && hf->ready()) ? hf->textWidth(r.left) : (int)strlen(r.left) * 6;
+        badge_pill_w = tw + 8;
+        if (badge_pill_w < 18) badge_pill_w = 18;
+    }
+    const int badge_w = r.unread ? badge_pill_w + 8 : 0;   // the badge plus its right gap
     const int num_w   = r.number > 0 ? 16 : 0;   // S552-H: the quiet "1".."8" at the card's left edge
-    const Font* hf    = fontFor(Face::Hint);
     int scope_w = 0;
     if (r.scope[0] != '\0') {
         scope_w = (hf != nullptr && hf->ready()) ? hf->textWidth(r.scope) + 8
@@ -56,10 +64,16 @@ void drawChatCard(Screen& s, const ChatRowView& r, const mc::CardRect& rect, boo
     }
 
     if (r.unread) {
-        // the L2's unread badge, unchanged: a filled red disc with the count, at the card's top-right
-        const int bx = x1 - 9, by = rect.y + 6 + 14;
-        s.disc(bx, by, 9, kBad);
-        drawTextCentred(s, Face::Hint, bx, textBaseline(s, Face::Hint, by - 9, 18), r.left, kWhite);
+        // S556 C-B11: a filled red disc for one digit, a rounded pill when the text is wider ("10".."99",
+        // "99+"), always at the card's top-right.
+        const int by = rect.y + 6 + 14;
+        if (badge_pill_w <= 18) {
+            s.disc(x1 - 9, by, 9, kBad);
+        } else {
+            drawRoundedRect(s, x1 - badge_pill_w, by - 9, badge_pill_w, 18, 9, kBad);
+        }
+        drawTextCentred(s, Face::Hint, x1 - badge_pill_w / 2, textBaseline(s, Face::Hint, by - 9, 18), r.left,
+                        kWhite);
     }
 
     // second line: the preview clipped, the time right-aligned in the same dim colour family as the L2's meta
@@ -620,7 +634,8 @@ void drawChat(Screen& s, const ChatView& v) {
         drawHintBar(s, tm::Page::Chat, hints_menu, 3);
     else if (v.sel >= 0)
         drawHintBar(s, tm::Page::Chat, hints_sel, 5);
-    else if (v.mention_active)
+    else if (v.mention_active && v.mention_pick)
+        // S556 C-B2: the mention bar names the pop-up's keys only while the pop-up is actually visible.
         drawHintBar(s, tm::Page::Chat, hints_mention, 4);
     else
         drawHintBarSpecs(s, tm::Page::Chat, kChatOpenHints, kChatOpenHintCount);
