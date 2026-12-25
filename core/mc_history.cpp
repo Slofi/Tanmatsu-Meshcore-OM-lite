@@ -389,14 +389,30 @@ bool historyAppendFile(const char* path, const uint8_t* rec, int n) {
     return wrote == (size_t)n && flushed == 0 && closed == 0;
 }
 
+// S556 F7-3: ASCII case-insensitive equality for the sanitised file names. FatFs compares long names with
+// ff_wtoupper on both sides (components/fatfs/src/ff.c:1890 cmp_lfn), so "ch-hh-test.log" and
+// "ch-hh-Test.log" are the SAME file on the card.
+static bool sameFileNameNoCase(const char* a, const char* b) {
+    while (*a != '\0' && *b != '\0') {
+        char ca = *a++;
+        char cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return *a == *b;
+}
+
 // S556 D-B6: the card file name is derived from the channel's sanitised label, so a rename that changes the
 // sanitised label changes the path. Both files the app or the L2 can leave (".log" and a rotated ".old") must
 // move with it. A rename that only changes characters sanitizeId maps to '_' keeps the same file name.
+// S556 F7-3: a case-only change ("test" -> "Test") is also the SAME file on FAT and needs no move; treating it
+// as needed made stat() of the new path find the old file and refuse the rename.
 HistoryRenamePlan historyRenamePlan(uint8_t hash, const char* old_name, const char* new_name) {
     HistoryRenamePlan plan;
     historyFileName(hash, old_name, plan.from, sizeof(plan.from));
     historyFileName(hash, new_name, plan.to, sizeof(plan.to));
-    plan.needed = strcmp(plan.from, plan.to) != 0;
+    plan.needed = strcmp(plan.from, plan.to) != 0 && !sameFileNameNoCase(plan.from, plan.to);
     return plan;
 }
 

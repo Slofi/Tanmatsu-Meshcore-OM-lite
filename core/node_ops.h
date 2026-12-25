@@ -5,7 +5,7 @@
 //   · PING is BaseChatMesh::sendRequest(REQ_TYPE_GET_STATUS): the request frame is the EST-453 status request
 //     (core/rptr_wire.* buildStatusRequest, reused — not a second copy), its answer is a RESPONSE opened by
 //     rptr::openResponse(). States are the L2's Idle/Sent/Replied/Timeout/Failed, the timeout is the L2's
-//     floor (8 s, rptr_link.cpp kEstimateMs), and the toast on a reply is "Ping <name>: 1.8 s".
+//     floor (8 s, core/rptr_model.h kEstimateMs), and the toast on a reply is "Ping <name>: 1.8 s".
 //   · TRACE is upstream Mesh::createTrace() + sendDirect() along the contact's stored out_path
 //     (firmware/lib/meshcore/Mesh.cpp:605-620 and 692-714):
 //         payload = tag(4 LE) + auth_code(4 LE) + flags(1) + the path's hash bytes
@@ -27,8 +27,9 @@
 namespace om {
 namespace ops {
 
-// The L2's timeout floor for a status request (rptr_link.cpp kEstimateMs).
-constexpr uint32_t kPingTimeoutMs  = 8000;
+// S556 F8: the L2's timeout floor for a status request now comes from the one estimate in core/rptr_model.h.
+constexpr uint32_t kPingTimeoutMs =
+    rptr::requestDeadlineMs(rptr::kEstimateMs, 0, rptr::kStatusMinMs);
 // S556 B-6: the Nodes-menu trace deadline grows with the out-and-back path, using the SAME rule as the Ping's
 // trace (rptr_ping.cpp:397-400; full OM mesh_mc.py:8514-8515: 10 s + 2 s per entry, capped at 30 s). The old
 // fixed 12 s is exactly the 1-entry (direct neighbour) value, kept as kTraceTimeoutMs for that call shape.

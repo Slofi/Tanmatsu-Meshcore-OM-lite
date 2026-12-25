@@ -564,6 +564,19 @@ void test_rename_plan() {
 
     p = om::mc::historyRenamePlan(0x01, "Same", "Same");
     CHECK_EQ(p.needed, false);
+
+    // S556 F7-3: a case-only change is the SAME file on FAT (ff.c cmp_lfn compares long names
+    // case-insensitively), so no move is needed and stat() of the new spelling cannot refuse it.
+    p = om::mc::historyRenamePlan(0x22, "test", "Test");
+    CHECK_EQ(p.needed, false);
+    CHECK_STR(p.from, "ch-22-test.log");
+    CHECK_STR(p.to, "ch-22-Test.log");
+    p = om::mc::historyRenamePlan(0x22, "TEST", "test");
+    CHECK_EQ(p.needed, false);
+    // A real letter change still needs the card move.
+    p = om::mc::historyRenamePlan(0x22, "test", "Tost");
+    CHECK_EQ(p.needed, true);
+    CHECK_STR(p.to, "ch-22-Tost.log");
 }
 
 // S556 E-B1: removing a channel compacts the table. The RAM message pool, unread/seen and the per-slot tables

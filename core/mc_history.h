@@ -123,7 +123,8 @@ bool historyAppendFile(const char* path, const uint8_t* rec, int n);
 
 // S556 D-B6: what renaming a channel does to its history file names. A label change changes the sanitised file
 // name, so the log (and any rotated .old beside it) must follow the rename or the history disappears from Chat
-// at the next boot. `needed` is false when both labels sanitise to the same file name.
+// at the next boot. `needed` is false when both labels sanitise to the same file name, and (S556 F7-3) when
+// they differ only by ASCII case: FAT treats the two spellings as the same file.
 struct HistoryRenamePlan {
     bool needed   = false;
     char from[64] = {0};   // old file name, including .log

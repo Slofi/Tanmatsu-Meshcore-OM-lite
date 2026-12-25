@@ -89,7 +89,9 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
 // second request replaced the first and a message could vanish after the composer had cleared).
 // The SENDER name is not a parameter: it is the node's name (see nodeName()), so a message and an advert can
 // never announce two different identities.
-bool queueText(size_t i, const char* text);
+// S556 F7-4: `outbox_part` marks a part handed over by the split outbox, so the unsent count can treat
+// one split message as one message instead of one per part.
+bool queueText(size_t i, const char* text, bool outbox_part = false);
 
 // S513/EST-435: ask for an advert. Returns the RULE's answer, not just true/false, because a refusal now has a
 // reason worth showing: `Wait` carries the whole seconds left of the 5 s gap, `Busy` means one is still queued.
@@ -295,11 +297,11 @@ bool outboxDraining();
 int  outboxSendingPart();   // 1-based next part, 0 when idle
 int  outboxPartCount();     // N of the draining message, 0 when idle
 
-// S556 A-B6 / F1b: the two honest counts the goodbye/confirm screens report:
-//   unsentMessageCount()  = channel texts still in the TX queue + outbox parts not handed over
-//                           ("... not sent yet");
-//   unconfirmedDmCount()  = DMs in the pending table waiting for an ACK or timeout ("... not confirmed yet";
-//                           true whether or not the first attempt already went out).
+// S556 A-B6 / F1b / F7-4: the two honest counts the goodbye/confirm screens report:
+//   unsentMessageCount()  = channel MESSAGES still in the TX queue, with a draining split outbox counted as
+//                           ONE message, never its parts ("... not sent yet");
+//   unconfirmedDmCount()  = DMs in the pending table waiting for an ACK or timeout, with a draining DM outbox
+//                           counted as ONE DM when no pending entry already accounts for it ("... not confirmed yet").
 // unsentMessageText() joins them with ", " when both are non-zero.
 // Main task only (the power-off / launcher / Stop paths read them).
 int  unsentMessageCount();

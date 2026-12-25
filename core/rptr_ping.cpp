@@ -687,6 +687,46 @@ void AnonBudget::noteSent(const uint8_t key[meshcore::kPubKeyBytes], uint32_t no
   e.count = (uint8_t)n;
 }
 
+// S556 F7-1: remember when each repeater's last login went out and how long it waits. Only a login that
+// really went on the air must be recorded (the caller records after queueing), and the record survives the
+// current Ping's cancel/restart so the next Ping cannot mistake its LOGIN_OK for the earlier one's.
+void PingLoginHistory::noteSent(const uint8_t key[meshcore::kPubKeyBytes], uint32_t nowMs, uint32_t waitMs) {
+  if (key == nullptr || waitMs == 0) return;
+  int match = -1, free_slot = -1, oldest = 0;
+  for (int i = 0; i < kPingLoginHistoryKeys; ++i) {
+    Entry& e = entries[i];
+    if (!e.used) {
+      if (free_slot < 0) free_slot = i;
+      continue;
+    }
+    if (memcmp(e.key, key, meshcore::kPubKeyBytes) == 0) {
+      match = i;
+      break;
+    }
+    if ((int32_t)(e.sentMs - entries[oldest].sentMs) < 0) oldest = i;
+  }
+  const int idx = match >= 0 ? match : (free_slot >= 0 ? free_slot : oldest);
+  Entry& e = entries[idx];
+  memcpy(e.key, key, meshcore::kPubKeyBytes);
+  e.sentMs = nowMs;
+  e.waitMs = waitMs;
+  e.used = true;
+}
+
+bool PingLoginHistory::holdAt(const uint8_t key[meshcore::kPubKeyBytes], uint32_t nowMs,
+                              uint32_t* untilMs) const {
+  if (key == nullptr) return false;
+  for (int i = 0; i < kPingLoginHistoryKeys; ++i) {
+    const Entry& e = entries[i];
+    if (!e.used || memcmp(e.key, key, meshcore::kPubKeyBytes) != 0) continue;
+    const uint32_t until = e.sentMs + e.waitMs;
+    if ((int32_t)(until - nowMs) <= 0) return false;
+    if (untilMs != nullptr) *untilMs = until;
+    return true;
+  }
+  return false;
+}
+
 // ------------------------------------------------------------------------------------------- step machine
 void PingMachine::reset() {
   r_ = PingResult();
@@ -707,6 +747,9 @@ void PingMachine::reset() {
   cancelled_step_ = PingStep::Idle;
   cancelled_tag_ = 0;
   attempt_sent_ms_ = 0;
+  // S556 F7-1: only the current Ping's hold resets; login_history_ stays across starts.
+  login_held_ = false;
+  login_hold_until_ = 0;
 }
 
 bool PingMachine::start(const PingConfig& cfg, uint32_t nowMs) {
@@ -740,6 +783,12 @@ bool PingMachine::start(const PingConfig& cfg, uint32_t nowMs) {
     r_.routeLen = 0xFF;
   }
   login_flood_ = (route_len_ == 0xFF);
+  // S556 F7-1: a restarted Ping (or one to the same repeater inside the earlier login's wait) keeps its
+  // Login step in Send until the earlier login could no longer be the one answering.
+  if (login_history_.holdAt(r_.key, nowMs, &login_hold_until_)) {
+    login_held_ = true;
+    r_.waitEarlierLogin = true;
+  }
   enterStep(PingStep::Login, nowMs);
   return true;
 }
@@ -818,9 +867,20 @@ bool PingMachine::prepareTrace(uint32_t nowMs) {
 
 void PingMachine::noteSent(uint32_t tag, uint32_t nowMs) {
   if (ph_ != PingPhase::Send) return;
+  // S556 F7-1: never accept a Login send while the earlier login's answer window is still open.
+  if (st_ == PingStep::Login && heldForEarlierLogin(nowMs)) return;
   expected_tag_ = tag;
+  // S556 F8: one wait value for every step, and the login history records the login's REAL wait so a
+  // restarted Ping holds for the whole window the earlier login could still be answered in.
+  const uint32_t waitMs = (st_ == PingStep::Login) ? kPingLoginTimeoutMs
+                        : (st_ == PingStep::Trace && plan_ready_) ? plan_.timeoutMs
+                        : kPingRequestTimeoutMs;
   if (st_ == PingStep::Login) {
     r_.loginTried = true;
+    login_history_.noteSent(r_.key, nowMs, waitMs);
+    login_held_ = false;
+    login_hold_until_ = 0;
+    r_.waitEarlierLogin = false;
   } else if (st_ == PingStep::Status) {
     r_.statusTried = true;
   } else if (st_ == PingStep::Telemetry) {
@@ -837,15 +897,19 @@ void PingMachine::noteSent(uint32_t tag, uint32_t nowMs) {
     r_.traceTried = true;
   }
   attempt_sent_ms_ = nowMs;
-  deadline_ms_ = nowMs + ((st_ == PingStep::Trace && plan_ready_) ? plan_.timeoutMs : kPingStepTimeoutMs);
+  deadline_ms_ = nowMs + waitMs;
   ph_ = PingPhase::Wait;
   ++r_.packets;
 }
 
 void PingMachine::noteSendFailed(uint32_t nowMs) {
   if (ph_ != PingPhase::Send) return;
-  if (st_ == PingStep::Login) r_.loginTried = true;
-  else if (st_ == PingStep::Status) r_.statusTried = true;
+  if (st_ == PingStep::Login) {
+    r_.loginTried = true;
+    login_held_ = false;
+    login_hold_until_ = 0;
+    r_.waitEarlierLogin = false;
+  } else if (st_ == PingStep::Status) r_.statusTried = true;
   else if (st_ == PingStep::Telemetry) r_.telemetryTried = true;
   else if (st_ == PingStep::Neighbours) r_.neighboursTried = true;
   else if (st_ == PingStep::OwnerInfo) r_.ownerInfoTried = true;
@@ -861,8 +925,31 @@ uint32_t PingMachine::ourEpochAt(uint32_t nowMs) const {
   return our_epoch_ + elapsed / 1000u;
 }
 
+bool PingMachine::heldForEarlierLogin(uint32_t nowMs) {
+  if (ph_ != PingPhase::Send || st_ != PingStep::Login) {
+    r_.waitEarlierLogin = false;
+    login_held_ = false;
+    login_hold_until_ = 0;
+    return false;
+  }
+  if (!login_held_) {
+    r_.waitEarlierLogin = false;
+    return false;
+  }
+  if ((int32_t)(nowMs - login_hold_until_) >= 0) {
+    login_held_ = false;
+    login_hold_until_ = 0;
+    r_.waitEarlierLogin = false;
+    return false;
+  }
+  r_.waitEarlierLogin = true;
+  return true;
+}
+
 bool PingMachine::onLoginReply(const LoginAnswer& a, int signalDbm, bool haveSignal, uint32_t nowMs) {
   if (ph_ != PingPhase::Wait || st_ != PingStep::Login) return false;
+  // S556 F7-1: a reply can only answer a login this Ping actually sent, never an earlier one still open.
+  if (login_held_) return false;
   r_.loginAnswered = true;
   r_.loginOk       = a.ok;
   r_.loginAdmin    = a.admin;
@@ -1086,6 +1173,9 @@ void PingMachine::finish(uint32_t nowMs) {
   r_.elapsedMs = nowMs >= r_.startedMs ? nowMs - r_.startedMs : 0;
   r_.stepIndex = started_count_;
   r_.stepTotal = started_count_;
+  r_.waitEarlierLogin = false;
+  login_held_ = false;
+  login_hold_until_ = 0;
 }
 
 void PingMachine::cancel(uint32_t nowMs) {
@@ -1096,6 +1186,9 @@ void PingMachine::cancel(uint32_t nowMs) {
   r_.cancelled = true;
   r_.finished = true;
   r_.elapsedMs = nowMs >= r_.startedMs ? nowMs - r_.startedMs : 0;
+  r_.waitEarlierLogin = false;
+  login_held_ = false;
+  login_hold_until_ = 0;
   ph_ = PingPhase::Cancelled;
 }
 
@@ -1195,10 +1288,15 @@ static void emitPingRows(const PingResult& r, F&& add) {
 
   // 0. Progress while running, or the result line when finished.
   if (r.active) {
-    char label[96];
-    snprintf(label, sizeof(label), "step %u/%u: %s...", (unsigned)r.stepIndex, (unsigned)r.stepTotal,
-             r.stepText[0] ? r.stepText : "ping");
-    add(label, "", false);
+    if (r.waitEarlierLogin) {
+      // S556 F7-1: the restarted Ping's Login stays in Send until the earlier login's window has passed.
+      add(kPingWaitingEarlierLogin, "", false);
+    } else {
+      char label[96];
+      snprintf(label, sizeof(label), "step %u/%u: %s...", (unsigned)r.stepIndex, (unsigned)r.stepTotal,
+               r.stepText[0] ? r.stepText : "ping");
+      add(label, "", false);
+    }
   } else if (r.finished && !r.cancelled) {
     if (r.loginOk) {
       char val[64];

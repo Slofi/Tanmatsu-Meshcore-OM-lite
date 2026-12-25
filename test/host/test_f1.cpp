@@ -428,15 +428,20 @@ void testFailedChannelHelpers() {
 bool fakePushAll(void*, bool, uint8_t, const uint8_t*, const char*) { return true; }
 
 void testUnsentMessageHelpers() {
-  // S556 F1b: "not sent yet" = TX channel texts + outbox parts; pending DMs are counted separately.
-  CHECK_EQ(om::mc::unsentMessageCount(1, 0), 1);
-  CHECK_EQ(om::mc::unsentMessageCount(2, 3), 5);
-  CHECK_EQ(om::mc::unsentMessageCount(0, 0), 0);
-  CHECK_EQ(om::mc::unsentMessageCount(-3, -1), 0);
-  CHECK_EQ(om::mc::unconfirmedDmCount(0), 0);
-  CHECK_EQ(om::mc::unconfirmedDmCount(1), 1);
-  CHECK_EQ(om::mc::unconfirmedDmCount(4), 4);
-  CHECK_EQ(om::mc::unconfirmedDmCount(-2), 0);
+  // S556 F7-4: "not sent yet" counts channel MESSAGES: singles in the TX queue + a draining split outbox
+  // ONCE (never its parts). A DM outbox belongs to the DM count, not to channel messages.
+  om::mc::Outbox idle;
+  CHECK_EQ(om::mc::unsentMessageCount(1, 0, idle), 1);
+  CHECK_EQ(om::mc::unsentMessageCount(2, 0, idle), 2);
+  CHECK_EQ(om::mc::unsentMessageCount(0, 0, idle), 0);
+  CHECK_EQ(om::mc::unsentMessageCount(-3, -1, idle), 0);
+  // Even several queued split parts are ONE message.
+  CHECK_EQ(om::mc::unsentMessageCount(0, 2, idle), 1);
+  CHECK_EQ(om::mc::unsentMessageCount(2, 3, idle), 3);   // 2 single messages + one split message
+  CHECK_EQ(om::mc::unconfirmedDmCount(0, idle), 0);
+  CHECK_EQ(om::mc::unconfirmedDmCount(1, idle), 1);
+  CHECK_EQ(om::mc::unconfirmedDmCount(4, idle), 4);
+  CHECK_EQ(om::mc::unconfirmedDmCount(-2, idle), 0);
 
   char msg[64];
   om::mc::unsentMessageText(msg, sizeof(msg), 0, 0);
@@ -477,18 +482,46 @@ void testUnsentMessageHelpers() {
   CHECK_EQ(o.count, 3);
   CHECK_EQ(o.next, 1);
   CHECK_EQ(om::mc::outboxRemaining(o), 2);
-  CHECK_EQ(om::mc::unsentMessageCount(1, om::mc::outboxRemaining(o)), 3);   // part 1 in TX + parts 2,3
+  CHECK_EQ(om::mc::unsentMessageCount(0, 0, o), 1);   // the draining channel outbox is ONE message
+  CHECK_EQ(om::mc::unsentMessageCount(1, 1, o), 2);   // one single message + the split message
+  CHECK_EQ(om::mc::unconfirmedDmCount(0, o), 0);      // a channel outbox is not a DM
   om::mc::outboxCancel(o);
   CHECK_EQ(om::mc::outboxRemaining(o), 0);
 
-  // TxQueue::textCount counts only Text requests, never an advert or a Frame.
+  // A DM outbox is counted with the DMs, never as channel messages and never per part.
+  uint8_t peer[32] = {0};
+  peer[0] = 0x22;
+  CHECK(om::mc::outboxStart(o, true, 0, peer, parts, 3, 1000, fakePushAll, nullptr) ==
+        om::mc::OutboxStart::Started);
+  CHECK(o.dm && om::mc::outboxRemaining(o) == 2);
+  CHECK_EQ(om::mc::unsentMessageCount(0, 0, o), 0);
+  CHECK_EQ(om::mc::unsentMessageCount(2, 0, o), 2);
+  CHECK_EQ(om::mc::unconfirmedDmCount(1, o), 1);   // its pending first part already stands for the DM
+  CHECK_EQ(om::mc::unconfirmedDmCount(0, o), 1);   // no pending entry yet: still ONE DM
+  om::mc::outboxCancel(o);
+
+  // TxQueue::textCount counts only Text requests, never an advert or a Frame. S556 F7-4: plain vs outbox
+  // split parts are reported separately so one split message cannot be counted as several.
   om::mc::TxQueue q;
   CHECK_EQ(q.textCount(), 0);
   CHECK(q.pushText(0, "me", "one"));
   CHECK(q.pushAdvert("me"));
   CHECK(q.pushText(0, "me", "two"));
   CHECK_EQ(q.textCount(), 2);
-  CHECK_EQ(q.size(), 3);
+  CHECK_EQ(q.plainTextCount(), 2);
+  CHECK_EQ(q.outboxTextCount(), 0);
+  CHECK(q.pushText(0, "me", "[1/3] part", true));
+  CHECK_EQ(q.textCount(), 3);
+  CHECK_EQ(q.plainTextCount(), 2);
+  CHECK_EQ(q.outboxTextCount(), 1);
+  CHECK_EQ(q.size(), 4);
+  // A separate queue holds two split parts of the same message: both are outbox texts, never plain ones.
+  om::mc::TxQueue q2;
+  CHECK(q2.pushText(0, "me", "[1/3] part", true));
+  CHECK(q2.pushText(0, "me", "[2/3] part", true));
+  CHECK_EQ(q2.textCount(), 2);
+  CHECK_EQ(q2.plainTextCount(), 0);
+  CHECK_EQ(q2.outboxTextCount(), 2);
 }
 
 }  // namespace

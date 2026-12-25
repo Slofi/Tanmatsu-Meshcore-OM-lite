@@ -832,41 +832,43 @@ static void testMachineBlankDirectSilentAnonAnswers() {
   PingConfig cfg = directConfig(false, true, 0);
   CHECK(m.start(cfg, 1000));
   m.noteSent(1, 1000);
-  // Direct login times out -> ONE flood retry.
-  CHECK(m.onTimeout(1000 + kPingStepTimeoutMs - 1) == false);
+  // Direct login times out -> ONE flood retry. S556 F8: the login wait matches RPTR Manage's login.
+  CHECK(m.onTimeout(1000 + kPingLoginTimeoutMs - 1) == false);
   CHECK(m.waiting());
-  CHECK(m.onTimeout(1000 + kPingStepTimeoutMs) == true);
+  CHECK(m.onTimeout(1000 + kPingLoginTimeoutMs) == true);
   CHECK(m.step() == PingStep::Login && m.needsSend());
   CHECK(m.result().loginFloodRetried);
   CHECK(m.loginIsFlood());
-  m.noteSent(2, 7000);
+  const uint32_t floodAt = 1000 + kPingLoginTimeoutMs;
+  m.noteSent(2, floodAt);
   CHECK_EQ(m.result().packets, 2);
-  CHECK(m.onTimeout(7000 + kPingStepTimeoutMs) == false);
+  const uint32_t anonAt = floodAt + kPingLoginTimeoutMs;
+  CHECK(m.onTimeout(anonAt) == false);
   CHECK(m.step() == PingStep::AnonOwner && m.needsSend());
   CHECK_EQ(m.result().stepIndex, 2);
   CHECK_EQ(m.result().stepTotal, 4);   // anon owner + regions + trace
 
-  m.noteSent(3, 13000);
+  m.noteSent(3, anonAt);
   AnonOwner ao;
   ao.valid = true;
   ao.clock = 1750000200u;
   ao.clockValid = true;
   snprintf(ao.name, sizeof(ao.name), "RPT-Test");
   snprintf(ao.owner, sizeof(ao.owner), "Filip");
-  CHECK(m.onAnonOwnerReply(ao, 13100));
+  CHECK(m.onAnonOwnerReply(ao, anonAt + 100));
   CHECK(m.result().anyAnswered);
   CHECK(m.step() == PingStep::AnonRegions);
-  m.noteSent(4, 13100);
+  m.noteSent(4, anonAt + 100);
   AnonRegions ar;
   ar.valid = true;
   ar.clock = 1750000200u;
   ar.clockValid = true;
   ar.count = 1;
   snprintf(ar.names[0], sizeof(ar.names[0]), "slo");
-  CHECK(m.onAnonRegionsReply(ar, 13200));
+  CHECK(m.onAnonRegionsReply(ar, anonAt + 200));
   CHECK(m.step() == PingStep::Trace);
-  CHECK(m.prepareTrace(13200));
-  m.noteSent(5, 13200);
+  CHECK(m.prepareTrace(anonAt + 200));
+  m.noteSent(5, anonAt + 200);
   PingTrace tr;
   tr.valid = true;
   tr.count = 1;
@@ -875,7 +877,7 @@ static void testMachineBlankDirectSilentAnonAnswers() {
   snprintf(tr.seg[0].label, sizeof(tr.seg[0].label), "us -> RPT-Test");
   tr.seg[0].haveSnr = true;
   tr.seg[0].snr4 = 12;
-  CHECK(m.onTraceReply(tr, 13300));
+  CHECK(m.onTraceReply(tr, anonAt + 300));
   CHECK(m.phase() == PingPhase::Done);
   CHECK_EQ(m.result().packets, 5);   // login retry, 2 anon, trace = 5 (the direct login was also 1 => 5? see below)
   // Sequence: direct login(1) + flood retry(2) + anon owner(3) + anon regions(4) + trace(5) = 5.
@@ -890,8 +892,8 @@ static void testMachineNoRouteFloodSilent() {
   CHECK(m.start(cfg, 100));
   CHECK(m.loginIsFlood());
   m.noteSent(1, 100);
-  // A flood login timeout gets NO retry.
-  CHECK(m.onTimeout(100 + kPingStepTimeoutMs) == false);
+  // A flood login timeout gets NO retry. S556 F8: the flood login also waits the login deadline.
+  CHECK(m.onTimeout(100 + kPingLoginTimeoutMs) == false);
   CHECK(m.phase() == PingPhase::Done);
   CHECK_EQ(m.result().packets, 1);
   CHECK_STR(pingHonestResult(m.result()), kPingNoAnswerNothing);
@@ -907,24 +909,27 @@ static void testMachineSavedSilentWording() {
   PingConfig cfg = directConfig(true, true, 0);
   CHECK(m.start(cfg, 100));
   m.noteSent(1, 100);
-  CHECK(m.onTimeout(100 + kPingStepTimeoutMs) == true);   // flood retry
-  m.noteSent(2, 6100);
-  CHECK(m.onTimeout(6100 + kPingStepTimeoutMs) == false);
+  const uint32_t floodAt = 100 + kPingLoginTimeoutMs;
+  CHECK(m.onTimeout(floodAt) == true);   // flood retry
+  m.noteSent(2, floodAt);
+  const uint32_t anonAt = floodAt + kPingLoginTimeoutMs;
+  CHECK(m.onTimeout(anonAt) == false);
   CHECK(m.step() == PingStep::AnonOwner);
-  m.noteSent(3, 12100);
+  m.noteSent(3, anonAt);
   AnonOwner ao;
   ao.valid = true;
   ao.clock = 1750000200u;
   ao.clockValid = true;
   snprintf(ao.name, sizeof(ao.name), "RPT-Test");
-  CHECK(m.onAnonOwnerReply(ao, 12200));
-  m.noteSent(4, 12200);
+  CHECK(m.onAnonOwnerReply(ao, anonAt + 100));
+  m.noteSent(4, anonAt + 100);
   // Let regions and trace time out too: the saved-password wording survives an anonymous answer.
-  CHECK(m.onTimeout(12200 + kPingStepTimeoutMs) == false);
+  const uint32_t traceAt = anonAt + 100 + kPingRequestTimeoutMs;
+  CHECK(m.onTimeout(traceAt) == false);
   CHECK(m.step() == PingStep::Trace);
-  CHECK(m.prepareTrace(18200));
-  m.noteSent(5, 18200);
-  CHECK(m.onTimeout(18200 + m.tracePlan().timeoutMs) == false);
+  CHECK(m.prepareTrace(traceAt));
+  m.noteSent(5, traceAt);
+  CHECK(m.onTimeout(traceAt + m.tracePlan().timeoutMs) == false);
   CHECK(m.phase() == PingPhase::Done);
   CHECK_EQ(m.result().packets, 5);
   CHECK_STR(pingHonestResult(m.result()), kPingNoAnswerSaved);
@@ -973,14 +978,16 @@ static void testMachineCancelAndLateAnswers() {
   CHECK(pingSheetLineCount(m.result()) >= 0);
 
   // Cancel while waiting for a tag-bearing status answer: only its own tag matches.
-  CHECK(m.start(cfg, 2000));
-  m.noteSent(1, 2000);
-  CHECK(m.onLoginReply(okLogin(true), -70, true, 2100));
-  m.noteSent(0xABCD, 2100);
-  m.cancel(2200);
-  CHECK(m.cancelledMatches(false, 0xABCD));
-  CHECK(!m.cancelledMatches(false, 0xABCE));
-  CHECK(!m.cancelledMatches(true, 0xABCD));
+  // S556 F7-1: a fresh machine here (the cancelled Ping's login window still holds this key on `m`).
+  PingMachine m2;
+  CHECK(m2.start(cfg, 2000));
+  m2.noteSent(1, 2000);
+  CHECK(m2.onLoginReply(okLogin(true), -70, true, 2100));
+  m2.noteSent(0xABCD, 2100);
+  m2.cancel(2200);
+  CHECK(m2.cancelledMatches(false, 0xABCD));
+  CHECK(!m2.cancelledMatches(false, 0xABCE));
+  CHECK(!m2.cancelledMatches(true, 0xABCD));
 }
 
 static void testMachineAnonLimitAndNoAnonOnFlood() {
@@ -990,21 +997,22 @@ static void testMachineAnonLimitAndNoAnonOnFlood() {
   PingConfig cfg = directConfig(false, true, 0);
   CHECK(m.start(cfg, 0));
   m.noteSent(1, 0);
-  CHECK(m.onTimeout(6000) == true);   // direct -> flood retry
-  m.noteSent(2, 6000);
-  CHECK(m.onTimeout(12000) == false);
+  CHECK(m.onTimeout(kPingLoginTimeoutMs) == true);   // direct -> flood retry
+  m.noteSent(2, kPingLoginTimeoutMs);
+  const uint32_t anonAt = 2u * kPingLoginTimeoutMs;
+  CHECK(m.onTimeout(anonAt) == false);
   CHECK(m.step() == PingStep::AnonOwner);
-  m.noteSent(3, 12000);
+  m.noteSent(3, anonAt);
   AnonOwner ao;
   ao.valid = true;
-  CHECK(m.onAnonOwnerReply(ao, 12010));
+  CHECK(m.onAnonOwnerReply(ao, anonAt + 10));
   CHECK(m.step() == PingStep::AnonRegions);
-  m.noteSent(4, 12010);
+  m.noteSent(4, anonAt + 10);
   AnonRegions ar;
   ar.valid = true;
-  CHECK(m.onAnonRegionsReply(ar, 12020));
+  CHECK(m.onAnonRegionsReply(ar, anonAt + 20));
   // The next step is Trace, not a third anonymous request.
-  if (m.step() == PingStep::Trace) CHECK(m.prepareTrace(12020));
+  if (m.step() == PingStep::Trace) CHECK(m.prepareTrace(anonAt + 20));
   CHECK(m.result().anonOwnerTried && m.result().anonRegionsTried);
   CHECK_EQ(m.result().packets, 4);   // two logins + owner + regions; trace not sent yet
 
@@ -1013,7 +1021,7 @@ static void testMachineAnonLimitAndNoAnonOnFlood() {
   PingConfig cfg2 = directConfig(false, false);
   m2.start(cfg2, 0);
   m2.noteSent(1, 0);
-  m2.onTimeout(6000);
+  m2.onTimeout(kPingLoginTimeoutMs);
   CHECK(m2.phase() == PingPhase::Done);
   CHECK(!m2.result().anonOwnerTried && !m2.result().anonRegionsTried);
   CHECK(!m2.result().traceTried);
@@ -1032,9 +1040,10 @@ static void testSheetRowsForNoAnswerAndProgress() {
   // Waiting for login: only the progress row (no premature "no answer").
   CHECK_EQ(pingSheetLineCount(m.result()), 1);
   // Login fails and the machine advances to anon owner: Login shows "no answer".
-  m.onTimeout(7000);   // flood retry
-  m.noteSent(2, 7000);
-  m.onTimeout(13000);
+  const uint32_t floodAt = 1000 + kPingLoginTimeoutMs;
+  m.onTimeout(floodAt);   // flood retry
+  m.noteSent(2, floodAt);
+  m.onTimeout(floodAt + kPingLoginTimeoutMs);
   om::ui::RxSheetLine rows[16];
   int n = pingSheetLines(m.result(), rows, 16);
   bool login_no_answer = false;
@@ -1042,6 +1051,47 @@ static void testSheetRowsForNoAnswerAndProgress() {
     if (strcmp(rows[i].label, "Login") == 0 && strcmp(rows[i].value, "no answer") == 0) login_no_answer = true;
   CHECK(login_no_answer);
   CHECK(strcmp(rows[0].label, "step 2/4: owner...") == 0);
+}
+
+// S556 F8: a LOGIN_OK arriving 8.8 s after a flood login (the real SI-Krim case) must be accepted. The
+// login wait matches RPTR Manage's kEstimateMs + kLoginExtraMs, not the old 6 s.
+static void testFloodLoginAcceptedAt8_8s() {
+  using namespace om::rptr;
+  PingMachine m;
+  PingConfig cfg = directConfig(false, false);   // blank password, no route -> flood login
+  CHECK(m.start(cfg, 1000));
+  CHECK(m.loginIsFlood());
+  m.noteSent(1, 1000);
+  CHECK_EQ(m.deadlineMs(), 1000 + kPingLoginTimeoutMs);
+  CHECK(m.onTimeout(1000 + 8800) == false);
+  CHECK(m.waiting());   // still inside the login wait at 8.8 s
+  CHECK(m.onLoginReply(okLogin(true), -70, true, 1000 + 8800));
+  CHECK(m.result().loginOk);
+  CHECK_EQ(m.result().loginRttMs, 8800u);
+  CHECK(m.step() == PingStep::Status);
+}
+
+// S556 F8: a status answer 7.5 s after the request is accepted. The request wait matches RPTR Manage's
+// requestDeadlineMs(kEstimateMs, 0, kStatusMinMs), not the old 6 s.
+static void testStatusAcceptedAt7_5s() {
+  using namespace om::rptr;
+  PingMachine m;
+  PingConfig cfg = directConfig(true, true, 0);
+  CHECK(m.start(cfg, 0));
+  m.noteSent(1, 0);
+  CHECK(m.onLoginReply(okLogin(true), -70, true, 100));
+  CHECK(m.step() == PingStep::Status);
+  m.noteSent(0x1111, 100);
+  CHECK_EQ(m.deadlineMs(), 100 + kPingRequestTimeoutMs);
+  CHECK(m.onTimeout(100 + 7500) == false);
+  CHECK(m.waiting());
+  Status st;
+  st.valid = true;
+  st.battMv = 4110;
+  st.uptimeSec = 60;
+  CHECK(m.onStatusReply(st, 100 + 7500));
+  CHECK(m.result().statusAnswered);
+  CHECK(m.step() == PingStep::Telemetry);
 }
 
 static void testTelemetryZeroTempNoFakeRow() {
@@ -1346,6 +1396,8 @@ int main() {
   testMachineCancelAndLateAnswers();
   testMachineAnonLimitAndNoAnonOnFlood();
   testSheetRowsForNoAnswerAndProgress();
+  testFloodLoginAcceptedAt8_8s();
+  testStatusAcceptedAt7_5s();
   testTelemetryZeroTempNoFakeRow();
   testMachineManageSessionSameKey();
   testPasswordActionRulesAndSheet();

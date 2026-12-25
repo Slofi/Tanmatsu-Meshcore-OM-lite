@@ -3672,7 +3672,8 @@ extern "C" void app_main(void) {
             snprintf(typed, sizeof(typed), "%s", g_ping_pw);
             const bool empty = typed[0] == '\0';
             clearPingPasswordEntry();
-            if (om::rptrlink::pingRestartWithPassword(typed)) {
+            bool cleared = false;
+            if (om::rptrlink::pingRestartWithPassword(typed, &cleared)) {
                 if (empty) {
                     om::rptr::PingResult after;
                     om::rptrlink::pingSnapshot(&after);
@@ -3681,7 +3682,8 @@ extern "C" void app_main(void) {
                                       3000);
                 }
             } else {
-                om::ui::noticeSet("Ping not sent (radio busy)", 3000);
+                // S556 F7-1: an empty entry may already have erased the saved record; say so plainly.
+                om::ui::noticeSet(om::rptr::pingRestartFailNotice(cleared), 3000);
             }
             memset(typed, 0, sizeof(typed));
         } else if (k == tm::Key::Backspace) {
@@ -5595,6 +5597,7 @@ extern "C" void app_main(void) {
                   g_radio_pick_kind != RadioPickKind::None ||
                   (pg == tm::Page::Settings && settings_frame.subPage()) ||
                   (pg == tm::Page::Nodes && (node_menu_open || node_trace_shown || node_ping_open)) ||
+                  (pg == tm::Page::Rptr && g_rptr_ping_open) ||   // S556 F7-5: RPTR Ping sheet blocks auto-off
                   (pg == tm::Page::Chat && (chat_menu_open || chat_info_open)) ||
                   (pg == tm::Page::Map && (map_menu_open || map_sheet != 0 || map_pos_popup)) ||
                   g_rptr_region_pick || g_rptr_region_menu || g_rptr_region_parent_pick ||
@@ -6458,17 +6461,18 @@ extern "C" void app_main(void) {
                 const uint32_t played_ms = (uint32_t)((esp_timer_get_time() - t0_us) / 1000);
                 if (played_ms < phrase_ms) vTaskDelay(pdMS_TO_TICKS(phrase_ms - played_ms));
             }
-            // S556 A-B6 / F1b: the sheet path waits (bounded, inside the existing 3 s hold) ONLY for the
-            // NOT-SENT count (TX queue texts + outbox parts) to drain; a pending DM that is already on the air
-            // waiting for its ACK is not a reason to stall the power-off. It also stops early when both counts
-            // reach 0. We are on the main task inside this function, so tick the outbox and the DM retry here
-            // or the outbox's next part is never handed to the radio; the radio task keeps sending. 2500 ms
-            // from t0 leaves the tail of the hold for the storage save. Redraw if either count changed, so the
-            // screen never keeps a stale line.
-            if (unsent > 0) {
+            // S556 A-B6 / F1b / F7-4: the sheet path waits (bounded, inside the existing 3 s hold) ONLY for the
+            // NOT-SENT work (TX queue messages and a draining outbox; a DM outbox counts as one DM, not its
+            // parts) to drain; a pending DM that is already on the air waiting for its ACK is not a reason to
+            // stall the power-off. It also stops early when both counts reach 0 and no outbox is draining. We
+            // are on the main task inside this function, so tick the outbox and the DM retry here or the
+            // outbox's next part is never handed to the radio; the radio task keeps sending. 2500 ms from t0
+            // leaves the tail of the hold for the storage save. Redraw if either count changed, so the screen
+            // never keeps a stale line.
+            if (unsent > 0 || om::mc::outboxDraining()) {
                 const int drawn_unsent      = unsent;
                 const int drawn_unconfirmed = unconfirmed;
-                while (unsent > 0) {
+                while (unsent > 0 || om::mc::outboxDraining()) {
                     const uint32_t elapsed_ms = (uint32_t)((esp_timer_get_time() - t0_us) / 1000);
                     if (elapsed_ms >= 2500u) break;
                     (void)om::mc::dmTick();

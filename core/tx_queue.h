@@ -46,6 +46,7 @@ enum class TxKind : uint8_t { Text = 0, Advert = 1, Frame = 2 };
 struct TxRequest {
     TxKind  kind    = TxKind::Text;
     uint8_t channel = 0;                      // which channel a text goes to (ignored for an advert)
+    bool    outbox_part = false;              // S556 F7-4: a part of the draining split outbox, not a whole message
     char    sender[kTxSenderBytes] = {0};     // the node's own name, copied in at push time
     char    text[kTxTextBytes]     = {0};     // the message body (empty for an advert)
     uint8_t frame[kTxFrameBytes]   = {0};     // kind == Frame: the complete frame to transmit
@@ -60,8 +61,9 @@ struct TxRequest {
 class TxQueue {
   public:
     // A text for channel `channel`. False when the queue is full (the caller keeps its text) or the arguments are
-    // not a message. Never replaces a queued request.
-    bool pushText(uint8_t channel, const char* sender, const char* text);
+    // not a message. Never replaces a queued request. S556 F7-4: `outbox_part` marks a split part so the
+    // goodbye/confirm count can count the split message ONCE, never one per part.
+    bool pushText(uint8_t channel, const char* sender, const char* text, bool outbox_part = false);
 
     // An advert. False when the queue is full: an advert is never allowed to push a message out of the way.
     // The defaults are today's flood/automatic/no-position request, so older callers keep their meaning.
@@ -80,6 +82,10 @@ class TxQueue {
     bool hasText() const;
     // S556 A-B6: how many Text requests are still waiting (the goodbye screen's "not sent yet" count).
     size_t textCount() const;
+    // S556 F7-4: Text requests split into single messages and parts of the draining split outbox, so the
+    // count can treat one split message as one message no matter how many of its parts are queued.
+    size_t plainTextCount() const;
+    size_t outboxTextCount() const;
     bool empty() const { return len_ == 0; }
     // No Text or Advert fits (all four ordinary slots are taken, or the whole ring is full).
     bool full() const;

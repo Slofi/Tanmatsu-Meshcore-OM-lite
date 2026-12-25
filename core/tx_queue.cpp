@@ -20,13 +20,14 @@ void copyText(char* dst, size_t cap, const char* src) {
 
 }  // namespace
 
-bool TxQueue::pushText(uint8_t channel, const char* sender, const char* text) {
+bool TxQueue::pushText(uint8_t channel, const char* sender, const char* text, bool outbox_part) {
     if (text == nullptr || text[0] == '\0') return false;   // nothing to send is not a request
     if (full()) return false;                              // the caller keeps its text and says so
     TxRequest& r = q_[(head_ + len_) % kTxQueueCapacity];
     r            = TxRequest{};   // no stale text from an earlier request survives in the slot
     r.kind       = TxKind::Text;
     r.channel    = channel;
+    r.outbox_part = outbox_part;
     copyText(r.sender, sizeof(r.sender), sender);
     copyText(r.text, sizeof(r.text), text);
     ++len_;
@@ -91,6 +92,25 @@ size_t TxQueue::textCount() const {
     size_t n = 0;
     for (size_t i = 0; i < len_; i++) {
         if (q_[(head_ + i) % kTxQueueCapacity].kind == TxKind::Text) ++n;
+    }
+    return n;
+}
+
+// S556 F7-4: single-message Texts vs Texts that are parts of the draining split outbox.
+size_t TxQueue::plainTextCount() const {
+    size_t n = 0;
+    for (size_t i = 0; i < len_; i++) {
+        const TxRequest& r = q_[(head_ + i) % kTxQueueCapacity];
+        if (r.kind == TxKind::Text && !r.outbox_part) ++n;
+    }
+    return n;
+}
+
+size_t TxQueue::outboxTextCount() const {
+    size_t n = 0;
+    for (size_t i = 0; i < len_; i++) {
+        const TxRequest& r = q_[(head_ + i) % kTxQueueCapacity];
+        if (r.kind == TxKind::Text && r.outbox_part) ++n;
     }
     return n;
 }

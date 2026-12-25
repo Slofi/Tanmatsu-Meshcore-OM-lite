@@ -26,10 +26,8 @@ namespace om {
 namespace rptrlink {
 namespace {
 
-// The L2 takes upstream's airtime estimate. This path has no packet-size model, so it uses the L2's own STATUS
-// FLOOR as the estimate: a login waits 8 + 2.5 s, a status request 8 s. Slower than a perfect estimate, never
-// shorter than an answer that is on its way (EST-364's lesson on the L2).
-constexpr uint32_t kEstimateMs = 8000;
+// S556 F8: the shared airtime estimate lives in core/rptr_model.h beside kLoginExtraMs and kStatusMinMs, so
+// RPTR Manage and the Ping wait the same login and request deadlines (rptr::kEstimateMs = 8000).
 // S529 P (the user's decision, 2026-11-30): the record is keyed by the repeater's FULL 32-byte public key.
 // The S528 "name, else the 3-byte hex prefix" rule is gone: one string namespace let an advert whose NAME was
 // another repeater's hex reach its stored password, and two keys sharing their first 3 bytes collided.
@@ -92,6 +90,7 @@ struct PingDevice {
     bool              cancelLogged = false;
     bool              lateLogged   = false;
     bool              waitingSessionLogin = false;   // S556 B-9: logged once while the Manage login holds the key
+    bool              waitingEarlierLogin = false;   // S556 F7-1: logged once while the restarted Ping's login holds
 };
 PingDevice s_ping;
 uint32_t  s_pingSerial = 0;
@@ -424,9 +423,10 @@ bool sendCliLocked(const char* line, int row, bool is_read, uint32_t now) {
         ESP_LOGW("rptr", "cli: \"%s\" not queued (radio busy)", shown);
         return false;
     }
-    s_cli.begin(line, (uint8_t)row, is_read, now, rptr::requestDeadlineMs(kEstimateMs, 0, rptr::kStatusMinMs));
+    s_cli.begin(line, (uint8_t)row, is_read, now,
+                rptr::requestDeadlineMs(rptr::kEstimateMs, 0, rptr::kStatusMinMs));
     ESP_LOGI("rptr", "cli sent: \"%s\" (one line at a time, %lu ms deadline)", shown,
-             (unsigned long)rptr::requestDeadlineMs(kEstimateMs, 0, rptr::kStatusMinMs));
+             (unsigned long)rptr::requestDeadlineMs(rptr::kEstimateMs, 0, rptr::kStatusMinMs));
     return true;
 }
 
@@ -515,6 +515,19 @@ inline const uint8_t* rootPathOrNull(bool known, const uint8_t* route) { return 
 void sendPingStepLocked(uint32_t now) {
     if (s_ping.machine.phase() != rptr::PingPhase::Send) return;
     const rptr::PingStep step = s_ping.machine.step();
+
+    // S556 F7-1: LOGIN_OK has no request tag (MyMesh.cpp:135-144), so a restarted Ping's Login step stays in
+    // Send until the earlier login to this key can no longer answer. Otherwise the old answer would be
+    // credited to the new Ping and could save a typed, untested password. The sheet shows the wait row.
+    if (step == rptr::PingStep::Login && s_ping.machine.heldForEarlierLogin(now)) {
+        if (!s_ping.waitingEarlierLogin) {
+            s_ping.waitingEarlierLogin = true;
+            ESP_LOGI("rptr", "ping %.20s: login waits for the earlier login to time out",
+                     s_ping.machine.result().name);
+        }
+        return;
+    }
+    if (step == rptr::PingStep::Login) s_ping.waitingEarlierLogin = false;
 
     // S556 B-9: LOGIN_OK has no request tag, so the Ping's Login step must not go on the air while the
     // RPTR Manage session is logging in to the SAME repeater. Stay in Send and retry on the next tick.
@@ -1213,10 +1226,11 @@ bool loginStartByKey(const uint8_t* prefix6, const char* password) {
     s_answerBad = false;
     ++s_answerSerial;
     snprintf(s_pendingPassword, sizeof(s_pendingPassword), "%s", pw);
-    s_login.begin(nowMs(), kEstimateMs);
+    s_login.begin(nowMs(), rptr::kEstimateMs);
     unlock();
     ESP_LOGI("rptr", "login sent to \"%s\" (%s), waiting %lu ms", name,
-             path_len == 0xFF ? "flood" : "direct", (unsigned long)(kEstimateMs + rptr::kLoginExtraMs));
+             path_len == 0xFF ? "flood" : "direct",
+             (unsigned long)(rptr::kEstimateMs + rptr::kLoginExtraMs));
     return true;
 }
 
@@ -1286,7 +1300,7 @@ bool statusRequestLocked(bool login) {
     if (queued) {
         // S529 round J: a fresh request REPLACES any old wait (pending or late) with its own sent/deadline/late
         // end. The late window is the CLI's rule: one more deadline of the length this request waits.
-        const uint32_t deadline = rptr::requestDeadlineMs(kEstimateMs, 0, rptr::kStatusMinMs);
+        const uint32_t deadline = rptr::requestDeadlineMs(rptr::kEstimateMs, 0, rptr::kStatusMinMs);
         s_statusWait.begin(nowMs(), deadline, rptr::kStatusLateMs);
         s_statusLogin   = login;
         s_statusRetried = false;
@@ -1419,6 +1433,7 @@ bool pingStartImplEx(const uint8_t pub[meshcore::kPubKeyBytes], const char* name
     s_ping.cancelLogged = false;
     s_ping.lateLogged   = false;
     s_ping.waitingSessionLogin = false;
+    s_ping.waitingEarlierLogin = false;
     ++s_pingSerial;
     unlock();
     memset(pw, 0, sizeof(pw));
@@ -1465,7 +1480,8 @@ bool pingStartFoundByKey(const uint8_t* prefix6) {
 // typed source, and saved only after LOGIN_OK when Remember passwords is On. The new Ping goes through the
 // same step machine as pingStart, so B-9's session-login serialisation still applies (the Login step waits
 // while RPTR Manage is logging in to the same key). False when no Ping target exists or nodePing is active.
-bool pingRestartWithPassword(const char* password) {
+bool pingRestartWithPassword(const char* password, bool* passwordCleared) {
+    if (passwordCleared != nullptr) *passwordCleared = false;
     uint8_t key[meshcore::kPubKeyBytes] = {};
     char    name[40] = "";
     bool    have = false;
@@ -1487,6 +1503,9 @@ bool pingRestartWithPassword(const char* password) {
     rptr::passwordFilter(password, filtered, sizeof(filtered));
     bool cleared = false;
     if (filtered[0] == '\0') cleared = forgetPasswordByKey(key);
+    // S556 F7-1: clear-on-empty is the user's confirmed choice and stays; report it even if the start below
+    // fails, so the UI can say the saved password WAS cleared.
+    if (passwordCleared != nullptr) *passwordCleared = cleared;
     const bool ok = pingStartImplEx(key, name, false, filtered, true, cleared);
     memset(filtered, 0, sizeof(filtered));
     return ok;
