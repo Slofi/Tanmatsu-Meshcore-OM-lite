@@ -52,6 +52,7 @@ inline constexpr KeyHelpRow kNodesRows[] = {
     {"Favourite the focused node", "f"},
     {"Advert sheet (Local / Flood)", "a"},
     {"Ping sheet: scroll / back", "Up / Down / Esc"},
+    {"Ping sheet: enter password", "p"},
     {"Close menu, trace or page", "Esc"},
 };
 
@@ -104,6 +105,7 @@ inline constexpr KeyHelpRow kMapRows[] = {
     {"Back to Launcher (panel closed)", "Esc"},
     {"Hop list, Details: back", "Esc"},
     {"Ping sheet: scroll / back", "Up / Down / Esc"},
+    {"Ping sheet: enter password", "p"},
 };
 
 inline constexpr KeyHelpRow kRptrRows[] = {
@@ -111,6 +113,8 @@ inline constexpr KeyHelpRow kRptrRows[] = {
     {"List: log in", "Enter"},
     {"List: scan for repeaters", "s"},
     {"List: show saved login", "r"},
+    {"Ping sheet: scroll / back", "Up / Down / Esc"},
+    {"Ping sheet: enter password", "p"},
     {"Login: send / back", "Enter / Esc"},
     {"Login: move cursor", "Left / Right / Home / End"},
     {"Status: move between rows", "Up / Down"},

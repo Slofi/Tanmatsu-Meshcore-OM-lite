@@ -319,6 +319,45 @@ struct AnonBudget {
   uint32_t waitSeconds(const uint8_t key[meshcore::kPubKeyBytes], uint32_t nowMs) const;
 };
 
+// S556 F5: the Ping sheet's Password action. The key is free on the sheet: its handler already uses only
+// Up, Down and Esc (the page keys and volume keys are the core's), so a plain letter cannot steal one.
+// `p` is the Password mnemonic; on the RPTR list it starts a Ping, and inside the Ping sheet it opens the
+// password field (the modal sheet's own key context).
+constexpr char kPingPasswordKey = 'p';
+constexpr const char* kPingPasswordPrompt =
+    "Has a guest password? Enter it to read battery and status.";
+constexpr const char* kPingPasswordNotSavedNoAnswer = "Not saved: no answer to this password.";
+constexpr const char* kPingPasswordNotSavedRememberOff = "Not saved: Remember passwords is Off.";
+constexpr const char* kPingPasswordCleared = "Saved password cleared";
+constexpr const char* kPingPasswordNoSavedToClear = "No saved password to clear";
+
+enum class PingPasswordSource : uint8_t { Blank = 0, Saved, Typed };
+const char* pingPasswordSourceText(PingPasswordSource s);
+
+// S556 F5: what an entry in the Ping password field does. An empty entry (after passwordFilter) clears the
+// saved password for this key and Pings blank; a non-empty entry is used as typed text for this Ping.
+struct PingPasswordEntryPlan {
+  PingPasswordSource source = PingPasswordSource::Blank;
+  bool clearSaved = false;
+};
+inline PingPasswordEntryPlan pingPlanPasswordEntry(const char* entry) {
+  PingPasswordEntryPlan p;
+  if (entry == nullptr || entry[0] == '\0') {
+    p.source = PingPasswordSource::Blank;
+    p.clearSaved = true;
+    return p;
+  }
+  p.source = PingPasswordSource::Typed;
+  p.clearSaved = false;
+  return p;
+}
+
+// S556 F5: save ONLY a password the user typed, ONLY after LOGIN_OK (guest or admin), and ONLY when
+// Remember passwords is On. A blank login never saves, and a saved password is already stored.
+inline bool pingShouldSaveTypedPassword(PingPasswordSource source, bool loginOk, bool rememberOn) {
+  return source == PingPasswordSource::Typed && loginOk && rememberOn;
+}
+
 struct PingConfig {
   uint8_t  key[meshcore::kPubKeyBytes] = {};
   char     name[40]                    = "";
@@ -326,6 +365,9 @@ struct PingConfig {
   uint8_t  outPathLen                  = 0xFF;
   uint8_t  outPath[meshcore::kMaxPath] = {};
   bool     hasSavedPassword            = false;   // a non-empty RPT2 record exists (the text is never copied here)
+  PingPasswordSource passwordSource    = PingPasswordSource::Blank;   // S556 F5: blank / saved / typed
+  bool     rememberPasswords           = true;    // S556 F5: Remember passwords when this Ping started
+  bool     passwordCleared             = false;   // S556 F5: an empty entry cleared the saved password
   uint8_t  directHashBytes             = 2;       // app pathHash() for a direct neighbour's trace hash (1..3)
   // S556 B-8: OUR clock at start. The reply handlers add the elapsed time since start, so the clock-offset
   // row compares the repeater's reply against OUR clock at the moment that reply arrived.
@@ -344,6 +386,9 @@ struct PingResult {
   char     name[40]  = "";
   uint8_t  key[meshcore::kPubKeyBytes] = {};
   bool     hasSavedPassword = false;
+  PingPasswordSource passwordSource = PingPasswordSource::Blank;   // S556 F5: never the password itself
+  bool     rememberPasswords = true;   // S556 F5: so the sheet can say when a typed password was not saved
+  bool     passwordCleared = false;    // S556 F5: an empty entry cleared the saved password
   bool     initialRouteKnown = false;
   bool     routeKnown       = false;   // current route (can become true after a flood login PATH)
   uint8_t  routeLen         = 0xFF;
@@ -421,6 +466,10 @@ constexpr const char* kPingNoAnswerNothing =
 constexpr const char* kPingRateLimited =
     "Rate limited: the repeater allows 4 anonymous requests per 180 s.";
 const char* pingHonestResult(const PingResult& r);
+
+// S556 F5: the Password action is prominent ONLY when the login got no answer (one of the three wordings
+// above). A rate-limited Ping is not a password problem and keeps the action quiet.
+bool pingPasswordActionProminent(const PingResult& r);
 
 class PingMachine {
  public:

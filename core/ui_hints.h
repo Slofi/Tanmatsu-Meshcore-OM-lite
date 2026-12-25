@@ -113,6 +113,21 @@ inline constexpr HintSpec kMapSheetScrollHints[] = {{"up/dn", "scroll"}, {"esc",
 inline constexpr int kMapSheetScrollHintCount =
     (int)(sizeof(kMapSheetScrollHints) / sizeof(kMapSheetScrollHints[0]));
 
+// S556 F5: the Ping sheet's Password action ('p' is om::rptr::kPingPasswordKey; the sheet handlers use only
+// Up/Down/Esc otherwise). The password entry bar replaces the sheet bar while the field is open.
+inline constexpr HintSpec kPingSheetHints[] = {{"p", "password"}, {"esc", "back"}};
+inline constexpr int kPingSheetHintCount = (int)(sizeof(kPingSheetHints) / sizeof(kPingSheetHints[0]));
+
+inline constexpr HintSpec kPingSheetScrollHints[] = {
+    {"up/dn", "scroll"}, {"p", "password"}, {"esc", "back"}};
+inline constexpr int kPingSheetScrollHintCount =
+    (int)(sizeof(kPingSheetScrollHints) / sizeof(kPingSheetScrollHints[0]));
+
+inline constexpr HintSpec kPingPasswordHints[] = {
+    {"type", "password"}, {"Enter", "ping"}, {"esc", "back"}};
+inline constexpr int kPingPasswordHintCount =
+    (int)(sizeof(kPingPasswordHints) / sizeof(kPingPasswordHints[0]));
+
 // Open chat: every message action starts with Up to raise the selection box.
 inline constexpr HintSpec kChatOpenHints[] = {
     {"Enter", "send"}, {"esc", "back"}, {"type", "write"}, {"Super", "emoji"}, {"up", "select"}};

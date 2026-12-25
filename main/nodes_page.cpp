@@ -13,6 +13,7 @@
 #include "node_menu.h"       // S514/EST-455: the rows the node menu offers
 #include "nodes_search.h"    // S514/EST-449: the "N of M" text (one home for the rule)
 #include "nodes_empty.h"     // S552 K1: the live empty-page advert wording
+#include "rptr_page.h"       // S556 F5: the shared Ping password field painter
 #include "tm_theme.h"
 #include "../../core/text_clip.h"   // S530 P3: the one-pass clip rule (host-tested)
 #include "../../firmware/src/ui/theme.h"
@@ -329,23 +330,28 @@ void drawNodes(Screen& s, const NodesView& v) {
     // S556: the ONE repeater Ping sheet (same rows and look as the Map page's): drawn over the page while the
     // Ping engine fills it, with the 8 visible rows scrolled by v.ping_scroll. It replaces the node menu.
     if (v.ping != nullptr && v.ping_total > 0) {
-        int n = v.ping_total - v.ping_scroll;
-        if (n > om::ui::kRxSheetMaxRows) n = om::ui::kRxSheetMaxRows;
-        if (n < 0) n = 0;
-        for (int i = 0; i < n; ++i) {
-            om::ui::RxSheetLine row;
-            if (!rptr::pingSheetLineAt(*v.ping, v.ping_scroll + i, &row)) {
-                row = om::ui::RxSheetLine();
-            }
-            g_ping_rows[i] = row;
-            g_ping_lines[i].label   = g_ping_rows[i].label;
-            g_ping_lines[i].value   = g_ping_rows[i].value;
-            g_ping_lines[i].dim     = g_ping_rows[i].dim;
-            g_ping_lines[i].focused = false;
-        }
         char title[40];
         snprintf(title, sizeof(title), "%s", v.ping->name[0] != '\0' ? v.ping->name : "Ping");
-        drawChatSheet(s, title, "ping", g_ping_lines, n, 12, 56, 26);
+        if (v.ping_pw_edit) {
+            drawPingPasswordEntry(s, title, v.ping_pw_text, v.ping_pw_len, v.ping_pw_cursor,
+                                  v.ping_pw_remember);
+        } else {
+            int n = v.ping_total - v.ping_scroll;
+            if (n > om::ui::kRxSheetMaxRows) n = om::ui::kRxSheetMaxRows;
+            if (n < 0) n = 0;
+            for (int i = 0; i < n; ++i) {
+                om::ui::RxSheetLine row;
+                if (!rptr::pingSheetLineAt(*v.ping, v.ping_scroll + i, &row)) {
+                    row = om::ui::RxSheetLine();
+                }
+                g_ping_rows[i] = row;
+                g_ping_lines[i].label   = g_ping_rows[i].label;
+                g_ping_lines[i].value   = g_ping_rows[i].value;
+                g_ping_lines[i].dim     = g_ping_rows[i].dim;
+                g_ping_lines[i].focused = false;
+            }
+            drawChatSheet(s, title, "ping", g_ping_lines, n, 12, 56, 26);
+        }
     } else if (v.trace != nullptr) {
         // S556 C-B4: the trace result is its own modal sheet and pre-empts the node menu.
         drawNodeMenu(s, v.store->c[v.order[v.focused >= 0 && v.focused < v.order_count ? v.focused : 0]],
@@ -380,12 +386,13 @@ void drawNodes(Screen& s, const NodesView& v) {
         drawEmojiHintBar(s, tm::Page::Nodes);
     } else if (v.ping != nullptr && v.ping_total > 0) {
         // S556: the Ping sheet is modal; a result longer than the 8-row window adds up/dn scroll.
-        static const HintItem hints_ping_scroll[] = {{"up/dn", "scroll"}, {"esc", "back"}};
-        static const HintItem hints_ping_esc[]    = {{"esc", "back"}};
-        if (v.ping_scrollable)
-            drawHintBar(s, tm::Page::Nodes, hints_ping_scroll, 2);
+        // S556 F5: the bar always names the Password key, and the field's bar replaces it while typing.
+        if (v.ping_pw_edit)
+            drawHintBarSpecs(s, tm::Page::Nodes, kPingPasswordHints, kPingPasswordHintCount);
+        else if (v.ping_scrollable)
+            drawHintBarSpecs(s, tm::Page::Nodes, kPingSheetScrollHints, kPingSheetScrollHintCount);
         else
-            drawHintBar(s, tm::Page::Nodes, hints_ping_esc, 1);
+            drawHintBarSpecs(s, tm::Page::Nodes, kPingSheetHints, kPingSheetHintCount);
     } else if (v.trace != nullptr) {
         // S556 C-B4: the trace sheet is modal; only Esc closes it.
         static const HintItem hints_trace[] = {{"esc", "close"}};

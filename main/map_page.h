@@ -104,6 +104,12 @@ struct MapView {
     char                sheet_sub[48] = "";
     // S556: true when the sheet has more rows than kRxSheetMaxRows and Up/Down scroll it (the Ping sheet).
     bool                sheet_scrollable = false;
+    // S556 F5: the Ping sheet's Password entry drawn over the sheet while the user types.
+    bool                sheet_pw_edit = false;
+    const char*         sheet_pw_text = "";
+    size_t              sheet_pw_len = 0;
+    size_t              sheet_pw_cursor = 0;
+    bool                sheet_pw_remember = true;
 };
 
 void drawMap(Screen& s, const MapView& v);

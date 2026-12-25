@@ -66,6 +66,12 @@ struct NodesView {
     int  ping_scroll     = 0;
     int  ping_total      = 0;
     bool ping_scrollable = false;
+    // S556 F5: the Password entry drawn over the Ping sheet while the user types.
+    bool        ping_pw_edit = false;
+    const char* ping_pw_text = "";
+    size_t      ping_pw_len = 0;
+    size_t      ping_pw_cursor = 0;
+    bool        ping_pw_remember = true;
 
     // chrome
     const char* clock = "--:--:--";

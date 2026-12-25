@@ -82,8 +82,12 @@ struct PingDevice {
     rptr::PingMachine machine;
     uint8_t           key[meshcore::kPubKeyBytes] = {};
     uint8_t           secret[meshcore::kSecretBytes] = {};
-    char              password[rptr::kPasswordMax + 1] = "";   // saved RPT2 text, never logged; wiped after login
+    /// S556 F5: the password used by this Ping's login (saved RPT2 or typed), never logged; wiped as soon as
+    /// the login step ends (clearPingPasswordIfLoginOverLocked()).
+    char              password[rptr::kPasswordMax + 1] = "";
     bool              havePassword = false;
+    rptr::PingPasswordSource passwordSource = rptr::PingPasswordSource::Blank;
+    bool              haveKey = false;   // S556 F5: a Ping target exists, so the sheet can Ping again with a password
     bool              finishLogged = false;
     bool              cancelLogged = false;
     bool              lateLogged   = false;
@@ -656,13 +660,14 @@ void sendPingStepLocked(uint32_t now) {
     const unsigned idx = res.stepIndex;
     const unsigned total = res.stepTotal;
     const char* step_txt = res.stepText;
-    // A blank password is never logged; the saved one is never logged either.
-    const bool saved_login = s_ping.havePassword;
+    // S556 F5: the password SOURCE may be logged; the text itself never is.
+    const char* pw_src = rptr::pingPasswordSourceText(s_ping.passwordSource);
     s_ping.machine.noteSent(tag, now);
     ++s_pingSerial;
-    ESP_LOGI("rptr", "ping %.20s: step %u/%u %s queued (%s, tag %08lx%s)", res.name, idx, total, step_txt,
-             flood ? "flood" : "direct", (unsigned long)tag,
-             step == rptr::PingStep::Login ? (saved_login ? ", saved password" : ", blank password") : "");
+    ESP_LOGI("rptr", "ping %.20s: step %u/%u %s queued (%s, tag %08lx)", res.name, idx, total, step_txt,
+             flood ? "flood" : "direct", (unsigned long)tag);
+    if (step == rptr::PingStep::Login)
+        ESP_LOGI("rptr", "ping %.20s: login password source %s (text never logged)", res.name, pw_src);
 }
 
 // S556 B-1 + B-10: does the payload parse as the tag-bearing step's own answer? Used only to keep a
@@ -805,8 +810,18 @@ int takePingReply(const uint8_t* plain, size_t len, int signal_dbm, uint32_t now
     }
     switch (step) {
         case rptr::PingStep::Login:
-            if (ok) s_ping.machine.onLoginReply(la, signal_dbm, signal_dbm != 0, now);
-            else s_ping.machine.onBadReply(now);
+            if (ok) {
+                s_ping.machine.onLoginReply(la, signal_dbm, signal_dbm != 0, now);
+                // S556 F5: save ONLY after LOGIN_OK (guest or admin), ONLY a typed password, and ONLY with
+                // Remember passwords On, into the SAME keyed RPT2 record RPTR Manage uses. Do this before
+                // clearPingPasswordIfLoginOverLocked() wipes the text below.
+                const rptr::PingResult& lr = s_ping.machine.result();
+                if (rptr::pingShouldSaveTypedPassword(s_ping.passwordSource, lr.loginOk, s_remember)) {
+                    rememberPassword(s_ping.key, lr.name, s_ping.password);
+                }
+            } else {
+                s_ping.machine.onBadReply(now);
+            }
             break;
         case rptr::PingStep::Status:
             if (ok) s_ping.machine.onStatusReply(st, now);
@@ -1294,7 +1309,13 @@ namespace {
 // points; the RPTR scan list passes false because a scanned repeater with a full key needs no contact
 // row (route = flood when no stored contact route is known). False when another Ping is running, when
 // a required contact is missing / not a repeater, or when the identity cannot derive a secret.
-bool pingStartImpl(const uint8_t pub[meshcore::kPubKeyBytes], const char* name, bool requireRepeaterContact) {
+//
+// S556 F5: `useExplicit` is the Ping sheet's Password action. The entered text is filtered again here; an
+// empty entry is a blank login (the caller has already cleared the saved record), and a non-empty entry is
+// the typed source unless it equals the saved password (then it is the saved source). A blank or saved login
+// never writes NVS; a typed one is saved only after LOGIN_OK in takePingReply.
+bool pingStartImplEx(const uint8_t pub[meshcore::kPubKeyBytes], const char* name, bool requireRepeaterContact,
+                     const char* typedPassword, bool useExplicit, bool passwordCleared) {
     if (pub == nullptr) return false;
     lock();
     const bool busy = s_ping.machine.running();
@@ -1334,13 +1355,38 @@ bool pingStartImpl(const uint8_t pub[meshcore::kPubKeyBytes], const char* name, 
     }
     if (requireRepeaterContact && (!found || ctype != rptr::kAdvTypeRepeater)) return false;
 
-    // Saved RPT2 password, if any. A blank password is never stored as a saved one, and neither is logged.
-    char pw[rptr::kPasswordMax + 1] = "";
+    // Saved RPT2 password, if any, and the Remember passwords switch. A blank password is never stored as
+    // a saved one, and neither the saved nor the typed text is ever logged.
+    char saved_pw[rptr::kPasswordMax + 1] = "";
+    bool remember = true;
     lock();
     const int mi = findRememberedKey(pub);
-    if (mi >= 0) snprintf(pw, sizeof(pw), "%s", s_mem[mi].password);
+    if (mi >= 0) snprintf(saved_pw, sizeof(saved_pw), "%s", s_mem[mi].password);
+    remember = s_remember;
     unlock();
-    const bool saved = pw[0] != '\0';
+
+    char pw[rptr::kPasswordMax + 1] = "";
+    rptr::PingPasswordSource source = rptr::PingPasswordSource::Blank;
+    bool cleared = false;
+    if (useExplicit) {
+        char filtered[rptr::kPasswordMax + 1] = "";
+        rptr::passwordFilter(typedPassword, filtered, sizeof(filtered));
+        if (filtered[0] == '\0') {
+            source  = rptr::PingPasswordSource::Blank;
+            cleared = passwordCleared;
+        } else if (saved_pw[0] != '\0' && strcmp(saved_pw, filtered) == 0) {
+            source = rptr::PingPasswordSource::Saved;
+            snprintf(pw, sizeof(pw), "%s", filtered);
+        } else {
+            source = rptr::PingPasswordSource::Typed;
+            snprintf(pw, sizeof(pw), "%s", filtered);
+        }
+        memset(filtered, 0, sizeof(filtered));
+    } else if (saved_pw[0] != '\0') {
+        source = rptr::PingPasswordSource::Saved;
+        snprintf(pw, sizeof(pw), "%s", saved_pw);
+    }
+    memset(saved_pw, 0, sizeof(saved_pw));
 
     rptr::PingConfig cfg;
     memcpy(cfg.key, pub, sizeof(cfg.key));
@@ -1349,7 +1395,10 @@ bool pingStartImpl(const uint8_t pub[meshcore::kPubKeyBytes], const char* name, 
     cfg.routeKnown = out_path_len != 0xFF;
     cfg.outPathLen = out_path_len;
     if (cfg.routeKnown) memcpy(cfg.outPath, out_path, sizeof(cfg.outPath));
-    cfg.hasSavedPassword = saved;
+    cfg.hasSavedPassword = source == rptr::PingPasswordSource::Saved;
+    cfg.passwordSource = source;
+    cfg.rememberPasswords = remember;
+    cfg.passwordCleared = cleared;
     cfg.directHashBytes = appPathHashBytes();
     cfg.ourEpoch = (uint32_t)om::time_source::epochNow();
     cfg.ourClockPlausible = om::time_source::haveTime();
@@ -1360,10 +1409,12 @@ bool pingStartImpl(const uint8_t pub[meshcore::kPubKeyBytes], const char* name, 
     memcpy(s_ping.key, pub, sizeof(s_ping.key));
     memcpy(s_ping.secret, secret, sizeof(s_ping.secret));
     wipePingPasswordLocked();
-    if (saved) {
+    if (source != rptr::PingPasswordSource::Blank) {
         snprintf(s_ping.password, sizeof(s_ping.password), "%s", pw);
         s_ping.havePassword = true;
     }
+    s_ping.passwordSource = source;
+    s_ping.haveKey = true;
     s_ping.finishLogged = false;
     s_ping.cancelLogged = false;
     s_ping.lateLogged   = false;
@@ -1371,9 +1422,13 @@ bool pingStartImpl(const uint8_t pub[meshcore::kPubKeyBytes], const char* name, 
     ++s_pingSerial;
     unlock();
     memset(pw, 0, sizeof(pw));
-    ESP_LOGI("rptr", "ping %.20s: started (%s password, %s route)", cfg.name, saved ? "saved" : "blank",
-             cfg.routeKnown ? "direct" : "flood");
+    ESP_LOGI("rptr", "ping %.20s: started (%s password, %s route)", cfg.name,
+             rptr::pingPasswordSourceText(source), cfg.routeKnown ? "direct" : "flood");
     return true;
+}
+
+bool pingStartImpl(const uint8_t pub[meshcore::kPubKeyBytes], const char* name, bool requireRepeaterContact) {
+    return pingStartImplEx(pub, name, requireRepeaterContact, nullptr, false, false);
 }
 
 }  // namespace
@@ -1402,6 +1457,39 @@ bool pingStartFoundByKey(const uint8_t* prefix6) {
     else
         snprintf(nm, sizeof(nm), "%02x%02x%02x", f.prefix[0], f.prefix[1], f.prefix[2]);
     return pingStartImpl(f.key, nm, false);
+}
+
+// S556 F5: the Ping sheet's Password action. Restart the CURRENT Ping (same key and name) with `password`:
+// an empty entry clears the saved RPT2 record for this key and Pings blank (one-way: forgetPasswordByKey
+// returns false when there was none or storage failed); a non-empty entry is filtered again, used as the
+// typed source, and saved only after LOGIN_OK when Remember passwords is On. The new Ping goes through the
+// same step machine as pingStart, so B-9's session-login serialisation still applies (the Login step waits
+// while RPTR Manage is logging in to the same key). False when no Ping target exists or nodePing is active.
+bool pingRestartWithPassword(const char* password) {
+    uint8_t key[meshcore::kPubKeyBytes] = {};
+    char    name[40] = "";
+    bool    have = false;
+    lock();
+    if (s_ping.haveKey) {
+        have = true;
+        memcpy(key, s_ping.key, sizeof(key));
+        snprintf(name, sizeof(name), "%s", s_ping.machine.result().name);
+        if (s_ping.machine.running()) {
+            s_ping.machine.cancel(nowMs());
+            wipePingPasswordLocked();
+            ++s_pingSerial;
+        }
+    }
+    unlock();
+    if (!have) return false;
+
+    char filtered[rptr::kPasswordMax + 1] = "";
+    rptr::passwordFilter(password, filtered, sizeof(filtered));
+    bool cleared = false;
+    if (filtered[0] == '\0') cleared = forgetPasswordByKey(key);
+    const bool ok = pingStartImplEx(key, name, false, filtered, true, cleared);
+    memset(filtered, 0, sizeof(filtered));
+    return ok;
 }
 
 bool pingActive() {

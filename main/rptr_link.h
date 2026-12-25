@@ -46,6 +46,10 @@ bool pingStart(const uint8_t pub[meshcore::kPubKeyBytes], const char* name);
 // full 32-byte key (no contact row needed; flood route when no stored route is known). False when the
 // row is gone, the key is not full (rptr::pingFoundKeyNotice() says why), or another Ping is running.
 bool pingStartFoundByKey(const uint8_t* prefix6);
+// S556 F5: the Ping sheet's Password action. Restart the CURRENT Ping (same key) with a password typed in
+// the sheet's field: empty clears the saved RPT2 record for this key and Pings blank; non-empty is used for
+// this Ping (saved only after LOGIN_OK when Remember passwords is On). False when there is no Ping target.
+bool pingRestartWithPassword(const char* password);
 bool pingActive();          // locks internally; true while a Ping is running
 void pingCancel();          // Esc/close: stop waiting; packets already sent are not recalled
 uint32_t pingSerial();      // locks internally; bumps on every state change (answer/timeout/cancel)

@@ -1983,6 +1983,20 @@ bool         g_rptr_ping_open = false;
 int          g_rptr_ping_scroll = 0;
 om::rptr::PingResult g_rptr_ping_view;   // main task only; filled under the link lock, same as the other copies
 
+// S556 F5: the Ping sheet's Password action. ONE entry state device-wide: the Ping sheet is one at a time
+// across its three doors (Map, Nodes, RPTR). S529 I1: the text is drawn in clear on this device; the key
+// logger is told it is a password field, and every close/Esc/Enter path memset()s it.
+bool   g_ping_pw_edit   = false;
+char   g_ping_pw[om::rptr::kPasswordMax + 1] = "";
+size_t g_ping_pw_len    = 0;
+size_t g_ping_pw_cursor = 0;
+void clearPingPasswordEntry() {
+    memset(g_ping_pw, 0, sizeof(g_ping_pw));
+    g_ping_pw_len    = 0;
+    g_ping_pw_cursor = 0;
+    g_ping_pw_edit   = false;
+}
+
 // S529 M3/M4: the Super key's emoji picker. One RAM-only state for the whole app; its recent list is
 // deliberately never written to NVS. S529 M4: `g_emoji_target` is the ACTIVE field the picker was opened on
 // (core/emoji_picker.h's Field), so Enter can insert into that field's own buffer and the one field decision
@@ -2474,6 +2488,7 @@ void mountSd() {
 // S529 I1: the key logger must never print a password. While a password field has the keyboard focus, a
 // KEYBOARD event is logged with no ASCII value at all; every non-password field keeps the old verbatim line.
 bool passwordFieldHasKeyboardFocus() {
+    if (g_ping_pw_edit) return true;     // S556 F5: Ping sheet Password action
     if (g_rptr_mode == 1) return true;   // RPTR login
     return g_rptr_set_edit && g_rptr_set_focus >= 0 && om::rptr::setRowIsPassword(g_rptr_set_focus);
 }
@@ -3531,6 +3546,7 @@ extern "C" void app_main(void) {
         node_menu_index = -1;
         // S556: leaving the page also closes the Ping sheet and stops it waiting (same rule as the Map panel).
         if (node_ping_open) om::rptrlink::pingCancel();
+        clearPingPasswordEntry();   // S556 F5: never leave a typed Ping password in RAM
         node_ping_open   = false;
         node_ping_scroll = 0;
     };
@@ -3628,6 +3644,67 @@ extern "C" void app_main(void) {
         }
         const unsigned char u = (unsigned char)ascii;
         return (u >= 0x20 && u <= 0x7E) ? ascii : '\0';
+    };
+    // S556 F5: the Ping sheet's Password action. Opening prefills the saved RPT2 password for the current
+    // Ping key (in clear, S529 I1; RPTR Manage login does the same), and the field uses the ONE cursor model
+    // and kPasswordMax. Enter restarts the Ping at once with the entry, Esc returns to the sheet unchanged.
+    auto pingPasswordEntryOpen = [&]() {
+        clearPingPasswordEntry();
+        om::rptr::PingResult pr;
+        om::rptrlink::pingSnapshot(&pr);
+        char saved[om::rptr::kPasswordMax + 1] = "";
+        om::rptrlink::lock();
+        if (om::rptrlink::passwordForKey(pr.key, saved, sizeof(saved))) {
+            g_ping_pw_len = (size_t)om::rptr::passwordFilter(saved, g_ping_pw, sizeof(g_ping_pw));
+            g_ping_pw_cursor = g_ping_pw_len;
+        }
+        om::rptrlink::unlock();
+        memset(saved, 0, sizeof(saved));
+        g_ping_pw_edit = true;
+    };
+    auto pingPasswordEntryHandle = [&](tm::Key k, const bsp_input_event_t& ev) {
+        if (!g_ping_pw_edit) return;
+        om::text::Edit pw{g_ping_pw, sizeof(g_ping_pw), g_ping_pw_len, g_ping_pw_cursor};
+        if (k == tm::Key::Esc) {
+            clearPingPasswordEntry();
+        } else if (k == tm::Key::Enter) {
+            char typed[om::rptr::kPasswordMax + 1] = "";
+            snprintf(typed, sizeof(typed), "%s", g_ping_pw);
+            const bool empty = typed[0] == '\0';
+            clearPingPasswordEntry();
+            if (om::rptrlink::pingRestartWithPassword(typed)) {
+                if (empty) {
+                    om::rptr::PingResult after;
+                    om::rptrlink::pingSnapshot(&after);
+                    om::ui::noticeSet(after.passwordCleared ? om::rptr::kPingPasswordCleared
+                                                             : om::rptr::kPingPasswordNoSavedToClear,
+                                      3000);
+                }
+            } else {
+                om::ui::noticeSet("Ping not sent (radio busy)", 3000);
+            }
+            memset(typed, 0, sizeof(typed));
+        } else if (k == tm::Key::Backspace) {
+            if (om::text::backspace(pw)) {
+                g_ping_pw_len    = pw.len;
+                g_ping_pw_cursor = pw.cursor;
+            }
+        } else if (k == tm::Key::Left || k == tm::Key::Right || k == tm::Key::Home || k == tm::Key::End) {
+            if (k == tm::Key::Left) om::text::left(pw);
+            else if (k == tm::Key::Right) om::text::right(pw);
+            else if (k == tm::Key::Home) om::text::home(pw);
+            else om::text::end(pw);
+            g_ping_pw_cursor = pw.cursor;
+        } else if (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD) {
+            // S556 C-B1: printable ASCII only; a non-ASCII base-key combination is refused whole.
+            const char ch = (char)ev.args_keyboard.ascii;
+            const char ac = typedAsciiKey(ev.args_keyboard.utf8, ch);
+            if (ac != '\0' && om::rptr::passwordChar(ac) &&
+                om::text::insertChar(pw, ac, (size_t)om::rptr::kPasswordMax)) {
+                g_ping_pw_len    = pw.len;
+                g_ping_pw_cursor = pw.cursor;
+            }
+        }
     };
     auto applyChatField = [&]() {
         switch (g_chat_field) {
@@ -4146,6 +4223,12 @@ extern "C" void app_main(void) {
                 nv.ping_scroll     = node_ping_scroll;
                 nv.ping_total      = total;
                 nv.ping_scrollable = max_scroll > 0;
+                // S556 F5: the Password entry drawn over the Ping sheet while the field is open.
+                nv.ping_pw_edit     = g_ping_pw_edit;
+                nv.ping_pw_text     = g_ping_pw;
+                nv.ping_pw_len      = g_ping_pw_len;
+                nv.ping_pw_cursor   = g_ping_pw_cursor;
+                nv.ping_pw_remember = om::rptrlink::rememberEnabled();
             }
             const uint32_t now = om::time_source::epochNow();
             nv.focused         = nodes_focus;
@@ -5386,6 +5469,12 @@ extern "C" void app_main(void) {
             }
             map_sheet_count = visible;
             mv.sheet_scrollable = max_scroll > 0;
+            // S556 F5: the Password entry drawn over the Ping sheet while the field is open.
+            mv.sheet_pw_edit     = g_ping_pw_edit;
+            mv.sheet_pw_text     = g_ping_pw;
+            mv.sheet_pw_len      = g_ping_pw_len;
+            mv.sheet_pw_cursor   = g_ping_pw_cursor;
+            mv.sheet_pw_remember = om::rptrlink::rememberEnabled();
             snprintf(map_sheet_title, sizeof(map_sheet_title), "%s", pr.name[0] != '\0' ? pr.name : "Ping");
             snprintf(map_sheet_sub, sizeof(map_sheet_sub), "%s", "ping");
         }
@@ -5498,6 +5587,7 @@ extern "C" void app_main(void) {
         b.keyboard = (pg == tm::Page::Chat && chat_open) ||
                      (pg == tm::Page::Nodes && nodes_bar) ||
                      (pg == tm::Page::Rptr && g_rptr_mode == 1) ||
+                     g_ping_pw_edit ||   // S556 F5: Ping sheet Password field
                      g_rptr_set_edit || g_rptr_region_name_edit || g_radio_freq_edit ||
                      g_region_edit_open ||   // S552 merge (Claude): H's "New region..." field on the Chat list
                      (pg == tm::Page::Settings && settings_frame.subPage() && g_chat_field != ChatField::None);
@@ -5592,7 +5682,14 @@ extern "C" void app_main(void) {
             // S556 C-B7: the Ping sheet, the trace sheet and the node menu are inner levels, closed one
             // press each WITHOUT moving the row box (so the loop's ack cannot clear another node's dot).
             if (node_ping_open) {
+                // S556 F5: the Password entry is the inner level over the Ping sheet; one press closes it
+                // back to the sheet unchanged, the next closes the sheet as before.
+                if (g_ping_pw_edit) {
+                    clearPingPasswordEntry();
+                    return true;
+                }
                 om::rptrlink::pingCancel();
+                clearPingPasswordEntry();
                 node_ping_open   = false;
                 node_ping_scroll = 0;
                 return true;
@@ -5680,6 +5777,19 @@ extern "C" void app_main(void) {
             return closed;
         }
         if (page == tm::Page::Rptr) {
+            // S556 F5: the Ping sheet (and its Password entry above it) is an inner level, closed one press
+            // each, exactly like the Nodes page's Ping sheet.
+            if (g_rptr_ping_open) {
+                if (g_ping_pw_edit) {
+                    clearPingPasswordEntry();
+                    return true;
+                }
+                om::rptrlink::pingCancel();
+                clearPingPasswordEntry();
+                g_rptr_ping_open   = false;
+                g_rptr_ping_scroll = 0;
+                return true;
+            }
             // S514/EST-454: RPTR has a list too, so it gets the same rule: first row at the top; inside
             // login/status one press returns to the list and does not also jump.
             tm::ListTop top;
@@ -5985,6 +6095,12 @@ extern "C" void app_main(void) {
             rv.ping_scroll     = g_rptr_ping_scroll;
             rv.ping_total      = total;
             rv.ping_scrollable = max_scroll > 0;
+            // S556 F5: the Password entry drawn over the Ping sheet while the field is open.
+            rv.ping_pw_edit     = g_ping_pw_edit;
+            rv.ping_pw_text     = g_ping_pw;
+            rv.ping_pw_len      = g_ping_pw_len;
+            rv.ping_pw_cursor   = g_ping_pw_cursor;
+            rv.ping_pw_remember = om::rptrlink::rememberEnabled();
         }
         if (g_rptr_mode == 1) {
             if (g_rptr_note[0] != '\0')
@@ -6634,14 +6750,18 @@ extern "C" void app_main(void) {
                 if (page_now == tm::Page::Nodes) {
                     own.search = nodes_bar;
                     own.sheet  = node_menu_open || node_trace_shown || node_ping_open;   // S556 C-B5
+                    if (g_ping_pw_edit) own.text_field = true;   // S556 F5: '?' is typed into the password
                 }
                 if (page_now == tm::Page::Map) {
                     own.pick_mode = map_pick;
                     own.sheet     = map_menu_open || map_sheet != 0 || map_pos_popup;
+                    if (g_ping_pw_edit) own.text_field = true;
                 }
                 if (page_now == tm::Page::Rptr) {
-                    own.text_field = g_rptr_mode == 1 || g_rptr_set_edit || g_rptr_region_name_edit;
-                    own.sheet = g_rptr_region_pick || g_rptr_region_menu || g_rptr_region_parent_pick;
+                    own.text_field = g_rptr_mode == 1 || g_rptr_set_edit || g_rptr_region_name_edit ||
+                                     g_ping_pw_edit;
+                    own.sheet = g_rptr_region_pick || g_rptr_region_menu || g_rptr_region_parent_pick ||
+                                g_rptr_ping_open;
                 }
                 if (page_now == tm::Page::Settings && settings_frame.subPage()) {
                     const bool list_sub = g_sound_sub || g_nodes_list || g_radio_sub != RadioSub::None ||
@@ -7384,10 +7504,18 @@ extern "C" void app_main(void) {
                                     // S556 B-I2: the Ping sheet from the scan list is modal over the list: Esc stops
                                     // waiting and closes it (the log says packets already sent cannot be recalled);
                                     // Up/Down scroll when the result is longer than 8 rows.
-                                    if (k == tm::Key::Esc) {
+                                    // S556 F5: p opens the Password field; Esc there returns to the sheet unchanged.
+                                    if (g_ping_pw_edit) {
+                                        const bool entered = (k == tm::Key::Enter);
+                                        pingPasswordEntryHandle(k, ev);
+                                        if (entered) g_rptr_ping_scroll = 0;
+                                    } else if (k == tm::Key::Esc) {
+                                        clearPingPasswordEntry();
                                         om::rptrlink::pingCancel();
                                         g_rptr_ping_open   = false;
                                         g_rptr_ping_scroll = 0;
+                                    } else if (is_char && (ch == om::rptr::kPingPasswordKey || ch == 'P')) {
+                                        pingPasswordEntryOpen();
                                     } else if (k == tm::Key::Up || k == tm::Key::Down) {
                                         om::rptrlink::pingSnapshot(&g_rptr_ping_view);
                                         const int total = om::rptr::pingSheetLineCount(g_rptr_ping_view);
@@ -7531,6 +7659,7 @@ extern "C" void app_main(void) {
                                         } else if (om::rptrlink::pingActive() || om::mc::nodePingActive()) {
                                             om::ui::noticeSet("Ping already running", 3000);
                                         } else if (om::rptrlink::pingStartFoundByKey(prefix6)) {
+                                            clearPingPasswordEntry();
                                             g_rptr_ping_open   = true;
                                             g_rptr_ping_scroll = 0;
                                         } else {
@@ -9287,13 +9416,27 @@ extern "C" void app_main(void) {
                         }
                     } else if (map_sheet != 0) {
                         // S524 r8: a sheet closes back to the menu, never straight to the list.
-                        if (k == tm::Key::Esc) {
+                        if (map_sheet == 3 && g_ping_pw_edit) {
+                            // S556 F5: Esc returns to the sheet unchanged; Enter Pings again at once.
+                            const bool entered = (k == tm::Key::Enter);
+                            pingPasswordEntryHandle(k, ev);
+                            if (entered) map_sheet_scroll = 0;
+                            handled = true;
+                            dirty   = true;
+                        } else if (k == tm::Key::Esc) {
                             // S556: Esc leaves the PING sheet and stops waiting. The log says it; the packets
                             // already queued cannot be recalled and late answers are dropped there.
                             if (map_sheet == 3) om::rptrlink::pingCancel();
+                            clearPingPasswordEntry();
                             map_sheet        = 0;
                             map_sheet_scroll = 0;
                             map_menu_open = true;
+                            handled = true;
+                            dirty   = true;
+                        } else if (map_sheet == 3 && is_ch &&
+                                   (ch == om::rptr::kPingPasswordKey || ch == 'P')) {
+                            // S556 F5: the Ping sheet's Password action.
+                            pingPasswordEntryOpen();
                             handled = true;
                             dirty   = true;
                         } else if (map_sheet == 3 && (k == tm::Key::Up || k == tm::Key::Down)) {
@@ -9367,6 +9510,7 @@ extern "C" void app_main(void) {
                                                 snprintf(who, sizeof(who), "%s",
                                                          map_menu_title[0] != '\0' ? map_menu_title : "repeater");
                                                 if (om::rptrlink::pingStart(map_menu_node_pub, who)) {
+                                                    clearPingPasswordEntry();
                                                     map_menu_open   = false;
                                                     map_sheet       = 3;   // the shared Ping engine's sheet
                                                     map_sheet_count = 0;
@@ -9482,6 +9626,7 @@ extern "C" void app_main(void) {
                                 map_menu_nodes = false;
                                 map_nodes_sel_valid = false;
                                 if (map_sheet == 3) om::rptrlink::pingCancel();   // closing the panel stops a ping
+                                clearPingPasswordEntry();
                                 map_sheet      = 0;
                                 map_sheet_scroll = 0;
                                 handled = true;
@@ -9802,12 +9947,20 @@ extern "C" void app_main(void) {
                     } else if (node_ping_open) {
                         // S556: the Ping sheet is modal: Esc stops waiting and closes it (the log says the packets
                         // already sent cannot be recalled); Up/Down scroll when the result is longer than 8 rows.
+                        // S556 F5: p opens the Password field; Esc there returns to the sheet unchanged.
                         handled = true;
                         dirty   = true;
-                        if (k == tm::Key::Esc) {
+                        if (g_ping_pw_edit) {
+                            const bool entered = (k == tm::Key::Enter);
+                            pingPasswordEntryHandle(k, ev);
+                            if (entered) node_ping_scroll = 0;
+                        } else if (k == tm::Key::Esc) {
+                            clearPingPasswordEntry();
                             om::rptrlink::pingCancel();
                             node_ping_open   = false;
                             node_ping_scroll = 0;
+                        } else if (is_char && (ch == om::rptr::kPingPasswordKey || ch == 'P')) {
+                            pingPasswordEntryOpen();
                         } else if (k == tm::Key::Up || k == tm::Key::Down) {
                             static om::rptr::PingResult pr;
                             om::rptrlink::pingSnapshot(&pr);
@@ -9966,6 +10119,7 @@ extern "C" void app_main(void) {
                                             om::ui::noticeSet("Ping already running", 3000);
                                         } else if (ctype == om::rptr::kAdvTypeRepeater) {
                                             if (om::rptrlink::pingStart(pub, cname[0] ? cname : "repeater")) {
+                                                clearPingPasswordEntry();
                                                 node_menu_open   = false;
                                                 node_menu_index  = -1;
                                                 node_ping_open   = true;
@@ -10404,7 +10558,14 @@ extern "C" void app_main(void) {
             // S514/EST-447: leaving the Map page is the one write that ignores the once-a-minute floor (the
             // ticket: "written at most once a minute and on leaving"). It is still only written when the view
             // moved, so opening and closing the page without touching it writes nothing.
-            if (page_now == tm::Page::Map && core.router().current() != tm::Page::Map) saveMapLastView(true);
+            if (page_now == tm::Page::Map && core.router().current() != tm::Page::Map) {
+                saveMapLastView(true);
+                // S556 F5: a Ping sheet / its Password field must not outlive the Map page.
+                if (map_sheet == 3) om::rptrlink::pingCancel();
+                map_sheet        = 0;
+                map_sheet_scroll = 0;
+                clearPingPasswordEntry();
+            }
             // S552-H: the Chat list's region picker and New region field belong to the Chat page; any
             // other way off the page must not leave either half-open for the next visit.
             if (page_now == tm::Page::Chat && core.router().current() != tm::Page::Chat) {
@@ -10419,6 +10580,7 @@ extern "C" void app_main(void) {
             // packets already sent cannot be recalled; the cancel log says so).
             if (page_now == tm::Page::Nodes && core.router().current() != tm::Page::Nodes) {
                 if (node_ping_open) om::rptrlink::pingCancel();
+                clearPingPasswordEntry();
                 node_ping_open   = false;
                 node_ping_scroll = 0;
                 node_trace_shown = false;
@@ -10454,6 +10616,7 @@ extern "C" void app_main(void) {
             // Nodes Ping sheet's Esc: packets already sent cannot be recalled).
             if (page_now == tm::Page::Rptr && core.router().current() != tm::Page::Rptr && g_rptr_ping_open) {
                 om::rptrlink::pingCancel();
+                clearPingPasswordEntry();
                 g_rptr_ping_open   = false;
                 g_rptr_ping_scroll = 0;
                 dirty = true;

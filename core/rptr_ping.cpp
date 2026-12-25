@@ -576,6 +576,15 @@ void pingClockInfo(uint32_t repeaterClock, uint32_t ourEpoch, bool ourClockPlaus
 }
 
 // ------------------------------------------------------------------------------------------- honest words
+const char* pingPasswordSourceText(PingPasswordSource s) {
+  switch (s) {
+    case PingPasswordSource::Saved: return "saved";
+    case PingPasswordSource::Typed: return "typed";
+    case PingPasswordSource::Blank:
+    default: return "blank";
+  }
+}
+
 const char* pingHonestResult(const PingResult& r) {
   if (r.loginOk) return "";
   if (!r.finished) return "";
@@ -584,6 +593,16 @@ const char* pingHonestResult(const PingResult& r) {
   if (r.anonOwnerRateLimited || r.anonRegionsRateLimited) return kPingRateLimited;
   if (r.hasSavedPassword) return kPingNoAnswerSaved;
   return kPingNoAnswerNothing;
+}
+
+// S556 F5: the Password action is prominent only when the login got no answer (one of the three wordings);
+// a rate-limited Ping is not a password problem and keeps it quiet (exclude it even when another anonymous
+// step answered, so a partially refused result never nags for a password).
+bool pingPasswordActionProminent(const PingResult& r) {
+  if (!r.finished || r.cancelled || r.loginOk || !r.loginTried) return false;
+  if (r.anonOwnerRateLimited || r.anonRegionsRateLimited) return false;
+  const char* w = pingHonestResult(r);
+  return w == kPingNoAnswerSaved || w == kPingNoAnswerReachable || w == kPingNoAnswerNothing;
 }
 
 // ------------------------------------------------------------------------------------- anonymous budget (B-I3)
@@ -697,6 +716,13 @@ bool PingMachine::start(const PingConfig& cfg, uint32_t nowMs) {
   memcpy(r_.key, cfg.key, sizeof(r_.key));
   snprintf(r_.name, sizeof(r_.name), "%s", cfg.name);
   r_.hasSavedPassword = cfg.hasSavedPassword;
+  // S556 F5: older callers only set hasSavedPassword; a true value means the saved source unless the caller
+  // named one explicitly.
+  r_.passwordSource = cfg.passwordSource;
+  if (r_.passwordSource == PingPasswordSource::Blank && cfg.hasSavedPassword)
+    r_.passwordSource = PingPasswordSource::Saved;
+  r_.rememberPasswords = cfg.rememberPasswords;
+  r_.passwordCleared = cfg.passwordCleared;
   r_.initialRouteKnown = cfg.routeKnown && cfg.outPathLen != 0xFF && validPathLenByte(cfg.outPathLen);
   r_.routeKnown = r_.initialRouteKnown;
   our_epoch_ = cfg.ourEpoch;
@@ -1150,6 +1176,23 @@ static void emitPingRows(const PingResult& r, F&& add) {
     }
   };
 
+  const bool password_prominent = pingPasswordActionProminent(r);
+  const char* pw_src = pingPasswordSourceText(r.passwordSource);
+  char quiet_pw[40];
+  snprintf(quiet_pw, sizeof(quiet_pw), "%s, %c", pw_src, kPingPasswordKey);
+  char prominent_pw[48];
+  snprintf(prominent_pw, sizeof(prominent_pw), "%c Password, %s", kPingPasswordKey, pw_src);
+  auto loginSummary = [&](char* out, size_t cap) {
+    const char* role = r.loginAdmin ? "admin" : "guest";
+    char rtt[24] = "";
+    if (r.loginHaveRtt) snprintf(rtt, sizeof(rtt), "%.1f s", (double)r.loginRttMs / 1000.0);
+    // S556 F5: the role (guest/admin) and the password source (typed/saved/blank), never the password.
+    if (r.loginLegacy)
+      snprintf(out, cap, "%s, %s, legacy%s%s", role, pw_src, rtt[0] ? ", " : "", rtt);
+    else
+      snprintf(out, cap, "%s, %s%s%s", role, pw_src, rtt[0] ? ", " : "", rtt);
+  };
+
   // 0. Progress while running, or the result line when finished.
   if (r.active) {
     char label[96];
@@ -1159,33 +1202,35 @@ static void emitPingRows(const PingResult& r, F&& add) {
   } else if (r.finished && !r.cancelled) {
     if (r.loginOk) {
       char val[64];
-      if (r.loginHaveRtt)
-        snprintf(val, sizeof(val), "%s, %.1f s", r.loginAdmin ? "admin" : "guest", (double)r.loginRttMs / 1000.0);
-      else
-        snprintf(val, sizeof(val), "%s", r.loginAdmin ? "admin" : "guest");
+      loginSummary(val, sizeof(val));
       add("Reached", val, false);
     } else {
+      // S556 F5: a login with no answer (the three no-answer wordings) shows the Password action first.
+      if (password_prominent) add(kPingPasswordPrompt, prominent_pw, false);
       const char* w = pingHonestResult(r);
       if (w != nullptr && w[0] != '\0') add(w, "", false);
     }
   }
+  if (r.passwordCleared) add(kPingPasswordCleared, "", false);
 
   // 1. Login (shown once answered or once the login step is over; while waiting only the progress row is shown).
   const bool login_done = r.loginOk || r.loginAnswered || !r.active || r.step != PingStep::Login;
   if (r.loginTried && login_done) {
     if (r.loginOk) {
       char val[64];
-      char rtt[24] = "";
-      if (r.loginHaveRtt) snprintf(rtt, sizeof(rtt), "%.1f s", (double)r.loginRttMs / 1000.0);
-      if (r.loginLegacy)
-        snprintf(val, sizeof(val), "admin, legacy%s%s", rtt[0] ? ", " : "", rtt);
-      else
-        snprintf(val, sizeof(val), "%s%s%s", r.loginAdmin ? "admin" : "guest", rtt[0] ? ", " : "", rtt);
+      loginSummary(val, sizeof(val));
       add("Login", val, false);
     } else {
       add("Login", "no answer", true);
     }
   }
+  if (r.passwordSource == PingPasswordSource::Typed && r.loginTried) {
+    if (!r.loginOk && login_done) add(kPingPasswordNotSavedNoAnswer, "", false);
+    else if (r.loginOk && !r.rememberPasswords) add(kPingPasswordNotSavedRememberOff, "", false);
+  }
+  // S556 F5: the Password action stays available as a quiet row once the Ping has finished; while it is still
+  // running the hint bar names its key (and the sheet keeps its one progress row, as before).
+  if (r.finished && !r.cancelled && !password_prominent) add("Password", quiet_pw, false);
   if (r.loginOk && r.loginHaveSignal) {
     char val[24];
     snprintf(val, sizeof(val), "%d dBm", (int)r.loginSignalDbm);
