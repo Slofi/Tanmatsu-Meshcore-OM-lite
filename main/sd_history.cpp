@@ -13,7 +13,6 @@
 #include "mc_history.h"
 #include "chrome.h"           // S552 K6: the task-safe one-shot notice
 #include "sd_history_notice.h" // S552 K6: the transition rule and its exact words
-#include "../../firmware/src/history/history_log.h"   // findWindowStart: the L2's own window rule
 
 namespace om {
 namespace sdhistory {
@@ -55,17 +54,11 @@ void pathForDm(char* out, size_t cap, const uint8_t pub[32]) {
 
 // One record appended: open, write, flush, close. The same rule for a message and for a seen point, so a power
 // cut costs at most the record being written, and the L2's torn-tail rule drops that one cleanly on the next read.
+// S556 D-B1: the full check lives in core/mc_history's historyAppendFile — a full or pulled card reports the
+// error at fflush()/fclose(), not at fwrite(), and that failure must reach the caller (and the SD history notice).
 bool appendRecord(const char* path, const uint8_t* rec, int n) {
-    FILE* f = fopen(path, "ab");
-    if (f == nullptr) {
-        ESP_LOGW(TAG, "history: cannot open %s", path);
-        return false;
-    }
-    const size_t wrote = fwrite(rec, 1, (size_t)n, f);
-    fflush(f);
-    fclose(f);
-    if (wrote != (size_t)n) {
-        ESP_LOGW(TAG, "history: short write to %s (%u of %d)", path, (unsigned)wrote, n);
+    if (!mc::historyAppendFile(path, rec, n)) {
+        ESP_LOGW(TAG, "history: cannot write %s (%d B)", path, n);
         return false;
     }
     return true;
@@ -109,10 +102,11 @@ uint8_t* readTail(const char* path, long* out_size) {
 }
 
 // Where the first whole record starts in a window taken from the tail (the L2's own resynchronisation rule).
-int windowStart(const char* path, const uint8_t* buf, long size) {
-    struct stat st;
-    const bool  atEnd = (stat(path, &st) == 0 && (long)st.st_size == size);
-    return om::history::findWindowStart(buf, (int)size, atEnd, nullptr);
+// S556 D-B2: readTail() always reads up to the end of the file, so the window ends at EOF and the L2's torn-tail
+// rule applies (history_log.h:1453). Comparing st_size with the tail length turned tornOk off for every log
+// bigger than kReadBytes; the rule itself is core/mc_history's historyTailWindowStart, host-tested.
+int windowStart(const uint8_t* buf, long size) {
+    return mc::historyTailWindowStart(buf, (size_t)size);
 }
 
 }  // namespace
@@ -169,7 +163,62 @@ bool appendSeen(uint8_t channel, uint8_t hash, const char* name, uint32_t seen_l
     char path[96];
     pathFor(path, sizeof(path), hash, name);
     (void)channel;
-    return appendRecord(path, rec, n);
+    if (!appendRecord(path, rec, n)) {
+        disableMidRun();   // S556 D-B1: a failed seen-point write stops history and raises the notice too
+        return false;
+    }
+    return true;
+}
+
+// S556 D-B6: rename a channel's history file(s) on the card to follow a label change. `.log` and any rotated
+// `.old` both move; nothing under the old name is not an error (no history written yet). An existing target is
+// never overwritten, and a failed second rename rolls the first back, so a false return leaves the card as it was.
+bool renameChannel(uint8_t hash, const char* old_name, const char* new_name) {
+    const mc::HistoryRenamePlan plan = mc::historyRenamePlan(hash, old_name, new_name);
+    if (!plan.needed) return true;   // both labels sanitise to the same file name: nothing to move
+    struct stat st;
+    if (stat("/sdcard", &st) != 0) {
+        ESP_LOGI(TAG, "history: no card mounted; nothing to rename for %s", plan.from);
+        return true;   // RAM-only history: there is no file to move, which is not an error
+    }
+    static const char* kExts[2] = {".log", ".old"};   // the log itself and a rotated file if one is present
+    char old_path[2][96];
+    char new_path[2][96];
+    int  move_n = 0;
+    const size_t from_len = strlen(plan.from);
+    const size_t base_len = from_len > 4 ? from_len - 4 : from_len;   // without ".log"
+    for (int e = 0; e < 2; ++e) {
+        char old_base[64];
+        char new_base[64];
+        snprintf(old_base, sizeof(old_base), "%.*s", (int)base_len, plan.from);
+        snprintf(new_base, sizeof(new_base), "%.*s", (int)base_len, plan.to);
+        snprintf(old_path[move_n], sizeof(old_path[move_n]), "%s/%s%s", kDir, old_base, kExts[e]);
+        snprintf(new_path[move_n], sizeof(new_path[move_n]), "%s/%s%s", kDir, new_base, kExts[e]);
+        struct stat ost;
+        if (stat(old_path[move_n], &ost) != 0) {
+            if (errno == ENOENT) continue;   // no history under the old name: nothing to move
+            ESP_LOGW(TAG, "history: cannot inspect %s (%s)", old_path[move_n], strerror(errno));
+            return false;
+        }
+        struct stat nst;
+        if (stat(new_path[move_n], &nst) == 0) {
+            ESP_LOGW(TAG, "history: cannot rename %s: %s already exists", old_path[move_n], new_path[move_n]);
+            return false;   // never overwrite a history file
+        }
+        ++move_n;
+    }
+    for (int i = 0; i < move_n; ++i) {
+        if (rename(old_path[i], new_path[i]) != 0) {
+            ESP_LOGW(TAG, "history: cannot rename %s to %s (%s)", old_path[i], new_path[i], strerror(errno));
+            for (int r = i - 1; r >= 0; --r) {
+                if (rename(new_path[r], old_path[r]) != 0)
+                    ESP_LOGE(TAG, "history: rollback failed for %s (%s)", new_path[r], strerror(errno));
+            }
+            return false;
+        }
+        ESP_LOGI(TAG, "history: renamed %s to %s", old_path[i], new_path[i]);
+    }
+    return true;
 }
 
 size_t load(uint8_t channel, uint8_t hash, const char* name, mc::Message* out, size_t max_out,
@@ -182,7 +231,7 @@ size_t load(uint8_t channel, uint8_t hash, const char* name, mc::Message* out, s
     uint8_t* buf  = readTail(path, &size);
     if (buf == nullptr) return 0;
 
-    const int start = windowStart(path, buf, size);
+    const int start = windowStart(buf, size);
     if (start < 0) {
         ESP_LOGW(TAG, "history: %s has no readable records in its last %ld bytes", path, (long)size);
         free(buf);
@@ -205,7 +254,7 @@ mc::SeenPoint loadSeen(uint8_t channel, uint8_t hash, const char* name) {
     uint8_t* buf  = readTail(path, &size);
     if (buf == nullptr) return sp;
 
-    const int start = windowStart(path, buf, size);
+    const int start = windowStart(buf, size);
     if (start >= 0) sp = mc::historyReadSeen(buf + start, (size_t)size - (size_t)start);
     free(buf);
     (void)channel;
@@ -239,7 +288,7 @@ size_t loadDm(const uint8_t pub[32], const char* peer_name, mc::DmMessage* out, 
     long     size = 0;
     uint8_t* buf  = readTail(path, &size);
     if (buf == nullptr) return 0;
-    const int start = windowStart(path, buf, size);
+    const int start = windowStart(buf, size);
     if (start < 0) {
         free(buf);
         return 0;
@@ -258,7 +307,11 @@ bool appendDmSeen(const uint8_t pub[32], uint32_t seen_log_id, uint16_t unread) 
     if (n <= 0) return false;
     char path[96];
     pathForDm(path, sizeof(path), pub);
-    return appendRecord(path, rec, n);
+    if (!appendRecord(path, rec, n)) {
+        disableMidRun();   // S556 D-B1: same rule as appendSeen, the DM seen point included
+        return false;
+    }
+    return true;
 }
 
 bool appendDmState(const uint8_t pub[32], uint32_t log_id, om::ui::DmState state, uint32_t ack_wall) {
@@ -283,7 +336,7 @@ mc::SeenPoint loadDmSeen(const uint8_t pub[32]) {
     long     size = 0;
     uint8_t* buf  = readTail(path, &size);
     if (buf == nullptr) return sp;
-    const int start = windowStart(path, buf, size);
+    const int start = windowStart(buf, size);
     if (start >= 0) sp = mc::historyReadSeen(buf + start, (size_t)size - (size_t)start);
     free(buf);
     return sp;

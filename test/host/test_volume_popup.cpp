@@ -138,6 +138,26 @@ void test_coalesced_save() {
   CHECK(!s.due(99999));
 }
 
+// S556 D-B5: leaving to the launcher / powering off must not lose a volume press still inside its 2 s window.
+// takeNow() is the forced write: it carries the pending value immediately, and is silent when nothing is pending.
+void test_flush_takes_pending_now() {
+  printf("test  a pending volume change is flushed now on exit, before the 2 s window\n");
+  tm::volume::VolumeSave s;
+  uint8_t written = 0;
+  CHECK(!s.takeNow(&written));   // nothing pending: no NVS write
+  s.changed(70, 1000);
+  CHECK(!s.due(1500));           // still inside the idle window
+  CHECK(s.takeNow(&written));    // exit path flushes it now
+  CHECK_EQ(written, 70);
+  CHECK(!s.pending);
+  CHECK(!s.takeNow(&written));   // only once
+  CHECK(!s.due(99999));
+  // A second change after the flush is still taken by the next normal tick.
+  s.changed(80, 20000);
+  CHECK(s.takeNow(&written));
+  CHECK_EQ(written, 80);
+}
+
 void test_clamp_press_still_moves_the_window() {
   printf("test  a clamp press re-arms the write window but schedules no redundant write\n");
   tm::volume::VolumeSave s;
@@ -214,6 +234,7 @@ int main() {
   test_step_and_clamp();
   test_popup_text();
   test_coalesced_save();
+  test_flush_takes_pending_now();   // S556 D-B5
   test_clamp_press_still_moves_the_window();
   test_locked_ignores();
   test_popup_clock();

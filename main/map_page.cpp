@@ -968,7 +968,23 @@ void drawMap(Screen& s, const MapView& v) {
         int y1 = y + h > kMapAreaY + kMapAreaH ? kMapAreaY + kMapAreaH : y + h;
         if (x1 > x0 && y1 > y0) s.fillRect(x0, y0, x1 - x0, y1 - y0, kMapVoid);
     };
-    if (v.problem != nullptr && v.problem[0] != '\0') voidRect(kMapAreaX, kMapAreaY, drawW, kMapAreaH);
+    // S556 D-I3: an empty map says why, in one plain line. The caller's problem (no card) wins; otherwise ask
+    // the enabled packs whether any of them covers this zoom (core/map_packs's packZoomGapText, host-tested). If
+    // none does, show that instead of a silent void (or a scaled placeholder that looks like this zoom's map).
+    const char* problem = (v.problem != nullptr && v.problem[0] != '\0') ? v.problem : nullptr;
+    char        gap_text[128] = "";
+    if (problem == nullptr) {
+        om::map::PackInfo packs[om::map::kMaxMapPacks];
+        int               n = om::maplink::packCount();
+        if (n < 0) n = 0;
+        if (n > (int)om::map::kMaxMapPacks) n = (int)om::map::kMaxMapPacks;
+        int have = 0;
+        for (int i = 0; i < n; ++i) {
+            if (om::maplink::packAt(i, &packs[have])) ++have;
+        }
+        if (om::map::packZoomGapText(packs, have, v.z2, gap_text, sizeof(gap_text)) > 0) problem = gap_text;
+    }
+    if (problem != nullptr) voidRect(kMapAreaX, kMapAreaY, drawW, kMapAreaH);
     ms_step(g_map_split.fills_us);
 
     int    drawn = 0, placeheld = 0, queued = 0;
@@ -976,8 +992,8 @@ void drawMap(Screen& s, const MapView& v) {
     long   composed_us = 0;
     int    traces_drawn = 0;
 
-    if (v.problem != nullptr && v.problem[0] != '\0') {
-        drawText(s, Face::Body, kTmPad + 4, kMapAreaY + 28, v.problem, kDim);
+    if (problem != nullptr) {
+        drawText(s, Face::Body, kTmPad + 4, kMapAreaY + 28, problem, kDim);
     } else {
         const int64_t            t0 = esp_timer_get_time();
         const om::map::ViewTiles vt = om::map::viewTilesForZoom(v.z2, v.wx, v.wy, drawW, kMapAreaH);
@@ -1047,6 +1063,13 @@ void drawMap(Screen& s, const MapView& v) {
         if (queued < 0)
             drawText(s, Face::Hint, kMapAreaX + kTmPad, kMapAreaY + 4, "view too large for the tile queue",
                      kWhite);
+        // S556 D-I3: the pack range covers this zoom, nothing was drawn, nothing is queued and the worker is
+        // idle: the blank is a hole in the pack or a card read failure (map_link logs the read error once). Say
+        // so instead of leaving a silent void.
+        if (drawn == 0 && queued == 0 && !om::maplink::busy()) {
+            drawText(s, Face::Body, kTmPad + 4, kMapAreaY + 28,
+                     "No map tiles drawn: the pack has none here or the card read failed", kDim);
+        }
         ms_step(g_map_split.tiles_us);
 
         {

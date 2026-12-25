@@ -98,6 +98,9 @@ struct Fix {
     bool     utc_valid    = false;
     uint32_t utc_epoch    = 0;    // UTC date + time, as an epoch
     uint32_t updated_ms   = 0;    // monotonic ms of the last VALID position
+    // S556 D-B8: a no-fix sentence clears pos_valid but does not undo the last real fix. ever_fixed stays true
+    // until the source is reset (Fix{} on transport change), so "Last fix age" keeps telling the truth.
+    bool     ever_fixed   = false;
 };
 
 // Applies one complete line. Returns true only for a checksum-valid, known sentence of an accepted talker.
@@ -115,6 +118,20 @@ inline uint32_t fixAgeS(const Fix& f, uint32_t now_ms) {
     if (!f.pos_valid) return 0;
     return (uint32_t)(now_ms - f.updated_ms) / 1000u;
 }
+
+// S556 D-B8: did a real fix ever arrive since the source was reset? True even after a no-fix sentence cleared
+// pos_valid, so the Settings "Last fix age" row does not fall back to "never" under a bridge.
+inline bool fixEverHad(const Fix& f) { return f.ever_fixed || f.pos_valid; }
+
+// S556 D-B8: age of the last REAL fix, from updated_ms, whether or not the receiver still reports a fix.
+inline uint32_t lastFixAgeS(const Fix& f, uint32_t now_ms) {
+    if (!fixEverHad(f)) return 0;
+    return (uint32_t)(now_ms - f.updated_ms) / 1000u;
+}
+
+// S556 D-B8: the Settings › OM Lite › GPS "Last fix age" value: "No data" before any sentence, "never" until
+// the first real fix, then the age of the last real fix even while Status says "No fix".
+const char* lastFixText(char* out, size_t cap, bool have_data, const Fix& fix, uint32_t now_ms);
 
 // ------------------------------------------------------------------------------------------- GPS UART pins
 // Two connectors may carry the GPS UART:

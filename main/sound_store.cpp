@@ -163,6 +163,21 @@ void volumeTick(uint32_t now_ms) {
     ESP_LOGI(TAG, "volume %u saved (coalesced after the key burst)", (unsigned)pending);
 }
 
+// S556 D-B5: the exit paths (Esc to the launcher, power off) call this so a volume change still inside its 2 s
+// coalescing window is written before the app restarts or the power is cut. The rule is core/volume_popup.h's
+// VolumeSave::takeNow; a failed write keeps the value pending.
+bool flush() {
+    uint8_t pending = 0;
+    if (!s_volume_save.takeNow(&pending)) return false;
+    if (!s_opened) return false;
+    if (!writeAll(s_settings)) {
+        s_volume_save.changed(pending, 0);
+        return false;
+    }
+    ESP_LOGI(TAG, "volume %u saved (before exit)", (unsigned)pending);
+    return true;
+}
+
 bool setChoice(tm::soundcfg::Event ev, uint8_t id) {
     tm::soundcfg::SoundSettings next = s_settings;
     tm::soundcfg::setChoice(next, ev, id);

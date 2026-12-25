@@ -540,6 +540,65 @@ void test_clip() {
     CHECK_STR(out, "AB\xC4\x8C" "\xC4\x8C" "\xE2\x80\xA6");
 }
 
+// S556 D-I3: the Map's honest empty-state line. A pack covering z9-z15 and the default z16 view says so in one
+// plain line instead of a silent void; a covered zoom says nothing; a half step names the level on screen.
+void test_zoom_gap_text() {
+    char out[160];
+    CHECK_EQ(om::map::packZoomGapText(nullptr, 0, 32, out, sizeof(out)) > 0, true);
+    CHECK_STR(out, "No map packs on the card");
+
+    om::map::PackInfo packs[2] = {};
+    snprintf(packs[0].name, sizeof(packs[0].name), "slo");
+    packs[0].present    = true;
+    packs[0].on         = true;
+    packs[0].zoom_known = true;
+    packs[0].min_zoom   = 9;
+    packs[0].max_zoom   = 15;
+
+    // z16: not covered -> the line names the zoom and what the packs actually cover.
+    CHECK_EQ(om::map::packZoomGapText(packs, 1, 32, out, sizeof(out)) > 0, true);
+    CHECK_STR(out, "No map pack at z16: enabled packs cover z9-z15");
+    // z14 is inside the range: no gap line (a blank there is a hole/read problem, not the pack range).
+    CHECK_EQ(om::map::packZoomGapText(packs, 1, 28, out, sizeof(out)), 0);
+    CHECK_STR(out, "");
+    // z16.5 is drawn from z17 tiles: the line names the display zoom.
+    CHECK_EQ(om::map::packZoomGapText(packs, 1, 33, out, sizeof(out)) > 0, true);
+    CHECK_STR(out, "No map pack at z16.5: enabled packs cover z9-z15");
+
+    // A pack present but switched off is named as such, not as "no packs".
+    packs[0].on = false;
+    CHECK_EQ(om::map::packZoomGapText(packs, 1, 32, out, sizeof(out)) > 0, true);
+    CHECK_STR(out, "All map packs are off: turn one on in Settings > MAP");
+
+    // ON but the index did not give a zoom range (a card read/pack problem).
+    packs[0].on         = true;
+    packs[0].zoom_known = false;
+    CHECK_EQ(om::map::packZoomGapText(packs, 1, 32, out, sizeof(out)) > 0, true);
+    CHECK_STR(out, "Map pack index unreadable: check the SD card");
+
+    // Two disjoint enabled packs list both ranges; adjacent ones merge (never a gap the packs do not have).
+    snprintf(packs[1].name, sizeof(packs[1].name), "hr");
+    packs[1].present    = true;
+    packs[1].on         = true;
+    packs[1].zoom_known = true;
+    packs[1].min_zoom   = 14;
+    packs[1].max_zoom   = 15;
+    packs[0].zoom_known = true;
+    packs[0].min_zoom   = 9;
+    packs[0].max_zoom   = 12;
+    CHECK_EQ(om::map::packZoomGapText(packs, 2, 32, out, sizeof(out)) > 0, true);
+    CHECK_STR(out, "No map pack at z16: enabled packs cover z9-z12, z14-z15");
+    packs[1].min_zoom = 13;
+    CHECK_EQ(om::map::packZoomGapText(packs, 2, 32, out, sizeof(out)) > 0, true);
+    CHECK_STR(out, "No map pack at z16: enabled packs cover z9-z15");
+
+    // One pack covering the zoom is enough, even when the other does not.
+    packs[1].zoom_known = true;
+    packs[1].min_zoom   = 16;
+    packs[1].max_zoom   = 17;
+    CHECK_EQ(om::map::packZoomGapText(packs, 2, 32, out, sizeof(out)), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -560,6 +619,7 @@ int main() {
     test_switch_notices();
     test_attribution_cut();
     test_clip();
+    test_zoom_gap_text();   // S556 D-I3
     printf("%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

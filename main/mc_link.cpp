@@ -118,6 +118,18 @@ bool                 g_loaded = false;
 volatile bool g_channels_reload = false;
 uint32_t     g_channels_rev    = 0;
 
+// S556 D-B6: a rename the main task has already applied to NVS and the card, while the radio task's g_set still
+// carries the old label until its next reload. The history append paths consult this so a message or seen point
+// arriving in that short window goes to the renamed file, never recreating the old one. Cleared on every reload.
+struct PendingRename {
+    bool    used     = false;
+    uint8_t hash     = 0;
+    char    old_name[32] = {0};
+    char    new_name[32] = {0};
+};
+constexpr int kPendingRenames = 4;
+PendingRename g_pending_renames[kPendingRenames];
+
 // S513/EST-440: the channel scopes as last read from NVS "mcch" ("s<hh>" by the LIVE hash). The cache
 // only saves a flash read per redraw; the key is still the loaded table's hash, never a legacy copy.
 char g_scope[meshcore::kMaxChannels][meshcore::kScopeNameMax + 1];
@@ -1779,6 +1791,19 @@ void channelScopeHead(size_t i, char* out, size_t cap) {
 }
 
 
+// S556 D-B6: the label the SD history path must use for channel `idx`. Normally g_set's (the radio task's live
+// table); while a just-saved rename waits for the radio task's reload it is the pending new name, so the old
+// file is never recreated in the gap between the rename and the reload.
+static const char* channelHistoryName(size_t idx) {
+    if (idx >= g_set.count) return "";
+    const char* name = g_set.ch[idx].name;
+    for (int i = 0; i < kPendingRenames; ++i) {
+        const PendingRename& p = g_pending_renames[i];
+        if (p.used && p.hash == g_set.ch[idx].hash && strcmp(name, p.old_name) == 0) return p.new_name;
+    }
+    return name;
+}
+
 // One place that both writes a message to the store and appends it to its channel's log, so an incoming and an
 // outgoing message can never be numbered by two different rules. The id goes up only when the record really
 // reached the card: a message that could not be written keeps log_id 0, which is exactly what tells the seen
@@ -1787,7 +1812,7 @@ static uint32_t pushAndLog(size_t idx, Message& m) {
     const uint8_t  ch   = (uint8_t)idx;
     const uint32_t next = g_next_log_id[ch];
     m.log_id            = 0;
-    if (next != 0 && sdhistory::append(ch, g_set.ch[idx].hash, g_set.ch[idx].name, m, next)) {
+    if (next != 0 && sdhistory::append(ch, g_set.ch[idx].hash, channelHistoryName(idx), m, next)) {
         m.log_id          = next;
         g_next_log_id[ch] = next + 1;
     }
@@ -3065,9 +3090,29 @@ void serviceRequests() {
     // live table (and therefore the radio's view of which hashes it can open and which keys it sends with).
     if (g_channels_reload) {
         g_channels_reload = false;
+        const meshcore::ChannelSet before = g_set;   // S556 E-B1: what the slot-keyed stores were keyed to
         loadChannels();
+        // S556 D-B6: the reload now carries the new labels, so no rename is pending any more.
+        for (int i = 0; i < kPendingRenames; ++i) g_pending_renames[i].used = false;
+        // S556 E-B1: a removal compacts the slots. Follow each channel by its 16-byte key: its messages,
+        // unread/seen point and log-id tables move with it; the removed channel's RAM lines are dropped while its
+        // history file stays on the card, as the confirm sheet says. New slots start clean.
+        size_t dropped = 0;
+        {
+            StoreLock l;
+            int slot_map[kMaxChannels];
+            channelSlotMap(before, g_set, slot_map);
+            dropped = channelSlotsRemap(g_messages, g_read, slot_map);
+            channelSlotsPermute(g_next_log_id, kMaxChannels, slot_map);
+            channelSlotsPermute(g_seen_written, kMaxChannels, slot_map);
+            channelSlotsPermute(g_seen_pending, kMaxChannels, slot_map);
+        }
         ++g_channels_rev;
         ESP_LOGI(TAG, "channels: reloaded from NVS, %u channel(s)", (unsigned)g_set.count);
+        if (dropped > 0) {
+            ESP_LOGI(TAG, "channels: %u RAM message(s) of removed channel(s) dropped; their history stays on the card",
+                     (unsigned)dropped);
+        }
     }
 
     // The schedule first: an advert at start and every g_advint_s (NVS mcid/advint). This is what makes the node
@@ -3198,17 +3243,60 @@ bool channelsAddByKey(const char* name, const char* key_b64) {
 bool channelsRename(size_t i, const char* name) {
     if (i >= g_set.count) return false;
     if (!meshcore::channelLabelValid(name)) return false;
+    char old_name[32];
+    snprintf(old_name, sizeof(old_name), "%s", g_set.ch[i].name);
+    const uint8_t hash = g_set.ch[i].hash;
     meshcore::ChannelSet after = g_set;
     snprintf(after.ch[i].name, sizeof(after.ch[i].name), "%s", name);
     meshcore::ChannelNvsStep plan[meshcore::kChannelNvsMaxSteps];
     const int steps = meshcore::channelRewritePlan(g_set, after, plan, meshcore::kChannelNvsMaxSteps);
-    if (!channelApplyPlan(after, plan, steps)) return false;
+    // S556 D-B6: the SD history file name is derived from the sanitised label, so move the file(s) with the
+    // rename. The store lock is held across the card move, the pending-name record and the NVS write: every
+    // history append (pushAndLog / flushSeenPoints) runs under it too, so none can land on the old file path
+    // between the rename and the radio task's reload. A failed file move aborts before NVS: "Name not saved".
+    const HistoryRenamePlan file_plan = historyRenamePlan(hash, old_name, name);
+    {
+        StoreLock l;
+        int       pending_slot = -1;
+        if (file_plan.needed) {
+            if (!sdhistory::renameChannel(hash, old_name, name)) {
+                ESP_LOGW(TAG, "channels: slot %u rename NOT saved: its history file could not be renamed",
+                         (unsigned)i);
+                return false;
+            }
+            // The radio task's g_set keeps the old label until its next reload; record the new name so an append
+            // in that window (message or seen point) still uses the renamed file and cannot recreate the old one.
+            for (int k = 0; k < kPendingRenames; ++k) {
+                if (!g_pending_renames[k].used) {
+                    pending_slot = k;
+                    break;
+                }
+            }
+            if (pending_slot < 0) pending_slot = 0;   // only a short window; the oldest entry is the one to lose
+            PendingRename& p = g_pending_renames[pending_slot];
+            p.used = true;
+            p.hash = hash;
+            snprintf(p.old_name, sizeof(p.old_name), "%s", old_name);
+            snprintf(p.new_name, sizeof(p.new_name), "%s", name);
+        }
+        if (!channelApplyPlan(after, plan, steps)) {
+            // NVS kept the old table: put the history file back so name and card still agree, best effort.
+            if (file_plan.needed) {
+                if (!sdhistory::renameChannel(hash, name, old_name))
+                    ESP_LOGE(TAG, "channels: history file left under \"%s\" after a failed NVS rename", name);
+                g_pending_renames[pending_slot].used = false;
+            }
+            return false;
+        }
+    }
     ESP_LOGI(TAG, "channels: slot %u renamed to \"%s\"", (unsigned)i, name);
     return true;
 }
 
 // Index 0 is removable like any other (the ticket says so): the table compacts, and the removed channel's
-// scope record is erased only when no surviving channel carries the same 1-byte hash.
+// scope record is erased only when no surviving channel carries the same 1-byte hash. The radio task's reload
+// (serviceRequests) remaps every slot-keyed store by the channel's key, so the following channel keeps its own
+// RAM messages, unread and log ids (S556 E-B1); the removed channel's history stays on the card as before.
 bool channelsRemove(size_t i) {
     if (i >= g_set.count) return false;
     char name[32];
@@ -3383,7 +3471,7 @@ void flushSeenPoints(bool force) {
             g_seen_pending[ch] = 0;
             continue;
         }
-        if (sdhistory::appendSeen((uint8_t)ch, g_set.ch[ch].hash, g_set.ch[ch].name, g_seen_pending[ch], 0)) {
+        if (sdhistory::appendSeen((uint8_t)ch, g_set.ch[ch].hash, channelHistoryName(ch), g_seen_pending[ch], 0)) {
             g_seen_written[ch] = g_seen_pending[ch];
             ESP_LOGI(TAG, "ch%u: seen point -> log id %u", (unsigned)ch, (unsigned)g_seen_pending[ch]);
             g_seen_pending[ch] = 0;

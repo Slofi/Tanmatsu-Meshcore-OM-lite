@@ -144,6 +144,14 @@ struct VolumeSave {
     if (out != nullptr) *out = value;
     return true;
   }
+  // S556 D-B5: a forced write (leaving to the launcher / powering off) takes a pending value NOW, regardless of
+  // the 2 s idle window, so a volume key pressed just before the exit is not lost. False when nothing is pending.
+  bool takeNow(uint8_t* out) {
+    if (!pending) return false;
+    pending = false;
+    if (out != nullptr) *out = value;
+    return true;
+  }
   void clear() { pending = false; }
 };
 

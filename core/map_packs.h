@@ -104,6 +104,14 @@ bool zoomRangeCovers(const PackInfo& p, int z);
 // were written (0 = the tile is outside every pack, which must not touch the card). `cap` bounds the write.
 int packCandidates(const PackInfo* packs, int count, int z, uint32_t x, uint32_t y, int* out, int cap);
 
+// S556 D-I3: why the map at this zoom has no pack tiles, as ONE plain line (empty string when an enabled pack
+// covers the zoom, so the missing tiles are a hole or a card read, not the pack range). `z2` is the display zoom
+// (2 * zoom): a half step names what the user sees ("z16.5") while the range is checked at the source level it
+// draws from (17). No pack at all -> "No map packs on the card"; packs all off -> "All map packs are off...";
+// an ON pack with an unreadable index -> "Map pack index unreadable..."; otherwise the enabled ranges are listed,
+// e.g. "No map pack at z16: enabled packs cover z9-z15". Bounded, always NUL-terminated.
+size_t packZoomGapText(const PackInfo* packs, int count, int z2, char* out, size_t cap);
+
 // T5: the first (name order) present + ON pack with known bounds: its centre. The zoom is NOT the pack's:
 // Start zoom is the user's saved choice, so the caller keeps it exactly (only the centre moves). False when no
 // pack has bounds (the caller keeps Ljubljana).

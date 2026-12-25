@@ -36,6 +36,12 @@ size_t load(uint8_t channel, uint8_t hash, const char* name, mc::Message* out, s
 // value changed, so a channel left open does not append on every redraw. Last record wins on load.
 bool appendSeen(uint8_t channel, uint8_t hash, const char* name, uint32_t seen_log_id, uint16_t unread);
 
+// S556 D-B6: move a channel's log file(s) on the card from the old label to the new one. The file name carries
+// the sanitised label, so without this a rename hides the history at the next boot. The `.log` and any rotated
+// `.old` both move; no old file is not an error (nothing written yet), and an existing target is never
+// overwritten: that returns false and leaves both files as they were.
+bool renameChannel(uint8_t hash, const char* old_name, const char* new_name);
+
 // The seen point stored in a channel's log. `found` is false when the log has no Meta record (an older log).
 mc::SeenPoint loadSeen(uint8_t channel, uint8_t hash, const char* name);
 

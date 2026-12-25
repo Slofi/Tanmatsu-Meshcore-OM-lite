@@ -2,8 +2,11 @@
 #include "map_packs.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "map_view.h"   // S556 D-I3: zoomSourceZ / zoomText for the empty-map line
 
 namespace om {
 namespace map {
@@ -364,6 +367,94 @@ int packCandidates(const PackInfo* packs, int count, int z, uint32_t x, uint32_t
         out[n++] = i;
     }
     return n;
+}
+
+// S556 D-I3: the map's honest empty-state line, driven by the pack list the device discovered. Plain text, no
+// em dash; "" means the pack range DOES cover this zoom, so the caller must not blame the packs for a hole.
+size_t packZoomGapText(const PackInfo* packs, int count, int z2, char* out, size_t cap) {
+    if (out == nullptr || cap == 0) return 0;
+    out[0] = '\0';
+    if (packs == nullptr || count <= 0) {
+        snprintf(out, cap, "No map packs on the card");
+        return strlen(out);
+    }
+    if (count > kMaxMapPacks) count = kMaxMapPacks;
+
+    const int served = servedZoom(zoomSourceZ(z2));
+    bool      any_present = false;
+    int       on_count    = 0;
+    int       known_count = 0;
+    struct Range {
+        int lo;
+        int hi;
+    } ranges[kMaxMapPacks];
+    int nr = 0;
+    for (int i = 0; i < count; ++i) {
+        const PackInfo& p = packs[i];
+        if (!p.present) continue;
+        any_present = true;
+        if (!p.on) continue;
+        ++on_count;
+        if (!p.zoom_known) continue;
+        ++known_count;
+        if (served >= p.min_zoom && served <= p.max_zoom) return 0;   // the range covers the view: not a gap
+        ranges[nr].lo = p.min_zoom;
+        ranges[nr].hi = p.max_zoom;
+        ++nr;
+    }
+    if (on_count == 0) {
+        if (any_present)
+            snprintf(out, cap, "All map packs are off: turn one on in Settings > MAP");
+        else
+            snprintf(out, cap, "No map packs on the card");
+        return strlen(out);
+    }
+    if (known_count == 0) {
+        snprintf(out, cap, "Map pack index unreadable: check the SD card");
+        return strlen(out);
+    }
+
+    // Sort the ranges by their lower zoom, then merge overlapping or adjacent ones ("z9-z13" + "z14-z15" =
+    // "z9-z15") so the line names what the enabled packs really cover, never a gap between two packs.
+    for (int i = 1; i < nr; ++i) {
+        const Range key = ranges[i];
+        int         j   = i - 1;
+        while (j >= 0 && ranges[j].lo > key.lo) {
+            ranges[j + 1] = ranges[j];
+            --j;
+        }
+        ranges[j + 1] = key;
+    }
+    int lo[kMaxMapPacks];
+    int hi[kMaxMapPacks];
+    int nm = 0;
+    for (int i = 0; i < nr; ++i) {
+        if (nm > 0 && ranges[i].lo <= hi[nm - 1] + 1) {
+            if (ranges[i].hi > hi[nm - 1]) hi[nm - 1] = ranges[i].hi;
+        } else {
+            lo[nm] = ranges[i].lo;
+            hi[nm] = ranges[i].hi;
+            ++nm;
+        }
+    }
+    char   list[96];
+    size_t used = 0;
+    list[0]     = '\0';
+    for (int i = 0; i < nm; ++i) {
+        char part[24];
+        if (lo[i] == hi[i])
+            snprintf(part, sizeof(part), "%sz%d", i == 0 ? "" : ", ", lo[i]);
+        else
+            snprintf(part, sizeof(part), "%sz%d-z%d", i == 0 ? "" : ", ", lo[i], hi[i]);
+        const size_t plen = strlen(part);
+        if (used + plen >= sizeof(list)) break;
+        memcpy(list + used, part, plen + 1);
+        used += plen;
+    }
+    char zt[8];
+    zoomText(z2, zt, sizeof(zt));
+    snprintf(out, cap, "No map pack at %s: enabled packs cover %s", zt, list);
+    return strlen(out);
 }
 
 bool firstPackStart(const PackInfo* packs, int count, PackStart* out) {

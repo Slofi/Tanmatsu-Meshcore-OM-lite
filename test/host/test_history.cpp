@@ -7,7 +7,9 @@
 // predecessors with it, and that a log longer than the ring keeps the NEWEST window.
 #include <stdio.h>
 #include <string.h>
+#include <vector>
 
+#include "mc_channels.h"
 #include "mc_history.h"
 #include "mc_store.h"
 // S515/EST-462: the L2's own record encoder, so a v57-style fake record can be built exactly as v57 wrote it.
@@ -414,6 +416,163 @@ void test_dm_real_path_round_trip() {
     CHECK_EQ(out[0].frame_len, 0);
 }
 
+// S556 D-B2: a log larger than the 32 KB tail window whose LAST record is torn by a power cut. The tail window
+// still ends at EOF, so the L2's torn-tail rule applies (history_log.h:1453) and the newest records load. The
+// old windowStart compared st_size with the tail length, passed tornOk=false and lost the whole history.
+void test_tail_window_torn_tail_over_32k() {
+    std::vector<uint8_t> log;
+    om::mc::Message      m = mk(false, "TNMT (SI)",
+                           "a normal channel message that takes about two hundred bytes on the card ................", 0, 1);
+    for (uint32_t i = 1; i <= 500; ++i) {
+        m.ts       = 1794600000u + i;
+        m.local_ts = m.ts;
+        m.outgoing = (i % 2) == 0;
+        uint8_t rec[512];
+        const int n = om::mc::historyEncode(m, i, rec, (int)sizeof(rec));
+        CHECK_EQ(n > 0, true);
+        log.insert(log.end(), rec, rec + n);
+    }
+    CHECK(log.size() > 32u * 1024u);
+    // A power cut mid-append: only the first 11 bytes of the next record reached the card.
+    for (int i = 0; i < 11; ++i) log.push_back((uint8_t)(0xA5 ^ i));
+
+    const size_t tail = 32u * 1024u;
+    const uint8_t* buf = log.data() + (log.size() - tail);
+    const int start = om::mc::historyTailWindowStart(buf, tail);
+    CHECK_EQ(start >= 0, true);
+    om::mc::Message out[64];
+    uint32_t       max_id = 0;
+    const size_t   got    = om::mc::historyLoad(buf + start, tail - (size_t)start, 0, out, 64, &max_id);
+    CHECK_EQ(got, 64u);        // the newest 64, oldest first
+    CHECK_EQ(max_id, 500u);
+    CHECK_STR(out[63].text, "a normal channel message that takes about two hundred bytes on the card ................");
+    CHECK_EQ(om::mc::historyTailWindowStart(nullptr, 0), -1);
+}
+
+// S556 D-B1: fwrite fills the stdio buffer, so a full card fails at fflush() (flush_check_probe: fwrite=256,
+// fflush=-1, fclose=0). appendRecord must report that as failure, not success.
+void test_append_file_checks_flush() {
+    const char* path = "/tmp/tm-history-append-test.log";
+    remove(path);
+    uint8_t rec[256];
+    for (size_t i = 0; i < sizeof(rec); ++i) rec[i] = (uint8_t)(i ^ 0x5A);
+    CHECK_EQ(om::mc::historyAppendFile(path, rec, (int)sizeof(rec)), true);
+    FILE* f = fopen(path, "rb");
+    CHECK(f != nullptr);
+    uint8_t back[256] = {0};
+    const size_t got = fread(back, 1, sizeof(back), f);
+    fclose(f);
+    CHECK_EQ(got, sizeof(rec));
+    CHECK(memcmp(back, rec, sizeof(rec)) == 0);
+
+    // /dev/full accepts the buffered fwrite and fails the flush: the record did NOT reach the card.
+    CHECK_EQ(om::mc::historyAppendFile("/dev/full", rec, (int)sizeof(rec)), false);
+    CHECK_EQ(om::mc::historyAppendFile(path, rec, 0), false);
+    remove(path);
+}
+
+// S556 D-B6: the history file name carries the sanitised label, so a rename that changes it needs a file move;
+// two labels that sanitise to the same file name need none.
+void test_rename_plan() {
+    om::mc::HistoryRenamePlan p = om::mc::historyRenamePlan(0xd7, "Don't Panic", "Pani\xC4\x8Dni");
+    CHECK_EQ(p.needed, true);
+    CHECK_STR(p.from, "ch-d7-Don_t_Panic.log");
+    // sanitizeId maps EACH non-alphanumeric byte to '_': the 2-byte UTF-8 "č" becomes "__". The scan's example
+    // wrote one underscore, but the L2's sanitizeId rule (history_log.h) is per byte; the rename plan matches it.
+    CHECK_STR(p.to, "ch-d7-Pani__ni.log");
+
+    p = om::mc::historyRenamePlan(0xd7, "Don't Panic", "Don t Panic");
+    CHECK_EQ(p.needed, false);   // both sanitise to ch-d7-Don_t_Panic.log
+    CHECK_STR(p.from, "ch-d7-Don_t_Panic.log");
+    CHECK_STR(p.to, "ch-d7-Don_t_Panic.log");
+
+    p = om::mc::historyRenamePlan(0x01, "Same", "Same");
+    CHECK_EQ(p.needed, false);
+}
+
+// S556 E-B1: removing a channel compacts the table. The RAM message pool, unread/seen and the per-slot tables
+// must follow each channel by its key (not its old slot): the following channel keeps its own messages and the
+// removed channel's RAM lines are dropped (its card log stays).
+void test_channel_slot_remap() {
+    meshcore::ChannelSet before{};
+    meshcore::ChannelSet after{};
+    uint8_t keys[3][16];
+    for (int c = 0; c < 3; ++c) {
+        for (int i = 0; i < 16; ++i) keys[c][i] = (uint8_t)(0x10 * (c + 1) + i);
+        memcpy(before.ch[c].secret, keys[c], 16);
+        snprintf(before.ch[c].name, sizeof(before.ch[c].name), "ch%d", c);
+        before.ch[c].hash = (uint8_t)(0x40 + c);
+    }
+    before.count = 3;
+    // B (slot 1) removed: the table compacts to A, C.
+    after.ch[0] = before.ch[0];
+    after.ch[1] = before.ch[2];
+    after.count = 2;
+
+    int map[om::mc::kMaxChannels];
+    om::mc::channelSlotMap(before, after, map);
+    CHECK_EQ(map[0], 0);
+    CHECK_EQ(map[1], -1);
+    CHECK_EQ(map[2], 1);
+    CHECK_EQ(map[3], -1);
+
+    om::mc::MessageRing r;
+    om::mc::ReadState   rs;
+    const char* names[3] = {"A", "B", "C"};
+    for (int round = 0; round < 2; ++round) {
+        for (int c = 0; c < 3; ++c) {
+            char text[8];
+            snprintf(text, sizeof(text), "%s%d", names[c], round + 1);
+            om::mc::Message m = mk(false, "n", text, (uint32_t)(100 + c), 0);
+            m.channel = (uint8_t)c;
+            om::mc::messagesPush(r, m);
+        }
+    }
+    rs.seen[0] = 1;   // A1 read
+    rs.seen[1] = 2;   // B1 read
+    rs.seen[2] = 3;   // C1 read
+    rs.serial  = 7;
+    uint32_t slots[om::mc::kMaxChannels] = {11, 22, 33, 44, 55, 66, 77, 88};
+
+    const size_t dropped = om::mc::channelSlotsRemap(r, rs, map);
+    CHECK_EQ(dropped, 2u);   // B's two lines are gone from RAM
+    CHECK_EQ(r.count, 4u);
+    CHECK_STR(messagesAt(r, 0)->text, "A1");
+    CHECK_STR(messagesAt(r, 1)->text, "C1");
+    CHECK_STR(messagesAt(r, 2)->text, "A2");
+    CHECK_STR(messagesAt(r, 3)->text, "C2");
+    CHECK_EQ(messagesAt(r, 1)->channel, 1);   // C now lives at slot 1
+    CHECK_EQ(messagesAt(r, 2)->channel, 0);
+    CHECK_EQ(om::mc::messagesCountForChannel(r, 1), 2u);   // C keeps its own two lines; B's are not shown
+    CHECK_EQ(rs.seen[0], 1u);
+    CHECK_EQ(rs.seen[1], 3u);
+    CHECK_EQ(rs.seen[2], 0u);
+    CHECK(rs.serial > 7u);
+    CHECK_EQ(om::mc::unreadForChannel(r, rs, 1), 1u);   // C2 is still unread, C1 stays read
+
+    om::mc::channelSlotsPermute(slots, om::mc::kMaxChannels, map);
+    CHECK_EQ(slots[0], 11u);
+    CHECK_EQ(slots[1], 33u);
+    CHECK_EQ(slots[2], 0u);
+
+    // Adding a channel (no removal): existing slots keep their state and the new slot starts clean.
+    meshcore::ChannelSet grown = after;
+    memcpy(grown.ch[2].secret, keys[0], 16);
+    grown.ch[2].secret[0] ^= 0xFF;   // a distinct fourth key
+    snprintf(grown.ch[2].name, sizeof(grown.ch[2].name), "D");
+    grown.ch[2].hash = 0x77;
+    grown.count = 3;
+    om::mc::channelSlotMap(after, grown, map);
+    CHECK_EQ(map[0], 0);
+    CHECK_EQ(map[1], 1);
+    CHECK_EQ(map[2], -1);
+    rs.seen[2] = 99;   // stale state in a slot that now holds a new channel: must be cleared
+    om::mc::channelSlotsRemap(r, rs, map);
+    CHECK_EQ(rs.seen[0], 1u);
+    CHECK_EQ(rs.seen[1], 3u);
+    CHECK_EQ(rs.seen[2], 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -429,6 +588,10 @@ int main() {
     test_real_path_round_trip();           // S515/EST-462
     test_v57_fake_record_reads_unknown_hops();
     test_dm_real_path_round_trip();
+    test_tail_window_torn_tail_over_32k();   // S556 D-B2
+    test_append_file_checks_flush();         // S556 D-B1
+    test_rename_plan();                      // S556 D-B6
+    test_channel_slot_remap();               // S556 E-B1
 
     printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -529,6 +529,41 @@ void test_clock_rule() {
     CHECK_EQ(om::gps::clockPlan(bad, false, 0, 100, false, 0).set, false);
 }
 
+// S556 D-B8: "Last fix age" keeps the last REAL fix after a no-fix sentence clears pos_valid. Before, a single
+// GGA quality 0 / RMC V under a bridge turned the row to "never" although a fix existed a second ago.
+void test_last_fix_text() {
+    char         text[32];
+    om::gps::Fix fix;
+    CHECK_STR(om::gps::lastFixText(text, sizeof(text), false, fix, 1000), "No data");
+    CHECK_STR(om::gps::lastFixText(text, sizeof(text), true, fix, 1000), "never");
+
+    CHECK_EQ(om::gps::applyNmea(fix, nmea("GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,").c_str(),
+                                1000),
+             true);
+    CHECK_EQ(fix.pos_valid, true);
+    CHECK_EQ(fix.ever_fixed, true);
+    CHECK_STR(om::gps::lastFixText(text, sizeof(text), true, fix, 4000), "3 s");
+
+    // A no-fix GGA clears pos_valid but not the last real fix time.
+    CHECK_EQ(om::gps::applyNmea(fix, nmea("GPGGA,,,,,,0,00,99.9,,,,,,").c_str(), 5000), true);
+    CHECK_EQ(fix.pos_valid, false);
+    CHECK_EQ(fix.ever_fixed, true);
+    CHECK_STR(om::gps::lastFixText(text, sizeof(text), true, fix, 7000), "6 s ago");   // NOT "never"
+
+    // A real RMC refreshes it; RMC status V clears pos_valid again and the age still tracks the last REAL fix.
+    CHECK_EQ(om::gps::applyNmea(fix, nmea("GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W").c_str(),
+                                8000),
+             true);
+    CHECK_STR(om::gps::lastFixText(text, sizeof(text), true, fix, 9000), "1 s");
+    CHECK_EQ(om::gps::applyNmea(fix, nmea("GPRMC,123519,V,,,,,,,230394,,,N").c_str(), 9000), true);
+    CHECK_EQ(fix.pos_valid, false);
+    CHECK_STR(om::gps::lastFixText(text, sizeof(text), true, fix, 12000), "4 s ago");
+
+    // Only a source reset forgets it: Fix{} is what resetSnapshot() assigns on a transport change.
+    fix = om::gps::Fix{};
+    CHECK_STR(om::gps::lastFixText(text, sizeof(text), true, fix, 12000), "never");
+}
+
 }  // namespace
 
 int main() {
@@ -545,6 +580,7 @@ int main() {
     test_header_sats_text();
     test_auto_baud();
     test_clock_rule();
+    test_last_fix_text();   // S556 D-B8
 
     if (g_failures != 0) {
         printf("test_gps: %d checks, %d FAILURES\n", g_checks, g_failures);
