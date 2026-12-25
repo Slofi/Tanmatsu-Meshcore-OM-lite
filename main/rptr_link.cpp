@@ -26,10 +26,8 @@ namespace om {
 namespace rptrlink {
 namespace {
 
-// The L2 takes upstream's airtime estimate. This path has no packet-size model, so it uses the L2's own STATUS
-// FLOOR as the estimate: a login waits 8 + 2.5 s, a status request 8 s. Slower than a perfect estimate, never
-// shorter than an answer that is on its way (EST-364's lesson on the L2).
-constexpr uint32_t kEstimateMs = 8000;
+// S556 F8: the shared airtime estimate lives in core/rptr_model.h beside kLoginExtraMs and kStatusMinMs, so
+// RPTR Manage and the Ping wait the same login and request deadlines (rptr::kEstimateMs = 8000).
 // S529 P (the user's decision, 2026-11-30): the record is keyed by the repeater's FULL 32-byte public key.
 // The S528 "name, else the 3-byte hex prefix" rule is gone: one string namespace let an advert whose NAME was
 // another repeater's hex reach its stored password, and two keys sharing their first 3 bytes collided.
@@ -425,9 +423,10 @@ bool sendCliLocked(const char* line, int row, bool is_read, uint32_t now) {
         ESP_LOGW("rptr", "cli: \"%s\" not queued (radio busy)", shown);
         return false;
     }
-    s_cli.begin(line, (uint8_t)row, is_read, now, rptr::requestDeadlineMs(kEstimateMs, 0, rptr::kStatusMinMs));
+    s_cli.begin(line, (uint8_t)row, is_read, now,
+                rptr::requestDeadlineMs(rptr::kEstimateMs, 0, rptr::kStatusMinMs));
     ESP_LOGI("rptr", "cli sent: \"%s\" (one line at a time, %lu ms deadline)", shown,
-             (unsigned long)rptr::requestDeadlineMs(kEstimateMs, 0, rptr::kStatusMinMs));
+             (unsigned long)rptr::requestDeadlineMs(rptr::kEstimateMs, 0, rptr::kStatusMinMs));
     return true;
 }
 
@@ -1227,10 +1226,11 @@ bool loginStartByKey(const uint8_t* prefix6, const char* password) {
     s_answerBad = false;
     ++s_answerSerial;
     snprintf(s_pendingPassword, sizeof(s_pendingPassword), "%s", pw);
-    s_login.begin(nowMs(), kEstimateMs);
+    s_login.begin(nowMs(), rptr::kEstimateMs);
     unlock();
     ESP_LOGI("rptr", "login sent to \"%s\" (%s), waiting %lu ms", name,
-             path_len == 0xFF ? "flood" : "direct", (unsigned long)(kEstimateMs + rptr::kLoginExtraMs));
+             path_len == 0xFF ? "flood" : "direct",
+             (unsigned long)(rptr::kEstimateMs + rptr::kLoginExtraMs));
     return true;
 }
 
@@ -1300,7 +1300,7 @@ bool statusRequestLocked(bool login) {
     if (queued) {
         // S529 round J: a fresh request REPLACES any old wait (pending or late) with its own sent/deadline/late
         // end. The late window is the CLI's rule: one more deadline of the length this request waits.
-        const uint32_t deadline = rptr::requestDeadlineMs(kEstimateMs, 0, rptr::kStatusMinMs);
+        const uint32_t deadline = rptr::requestDeadlineMs(rptr::kEstimateMs, 0, rptr::kStatusMinMs);
         s_statusWait.begin(nowMs(), deadline, rptr::kStatusLateMs);
         s_statusLogin   = login;
         s_statusRetried = false;

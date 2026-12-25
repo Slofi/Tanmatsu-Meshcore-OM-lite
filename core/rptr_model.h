@@ -104,6 +104,9 @@ struct Regions {
 // Discovery keeps listening this long after the request goes out. The request is zero-hop, so every
 // repeater in range answers once with a random delay (rptr_model.h of the L2, EST-358).
 constexpr uint32_t kScanWindowMs = 20000;
+// S556 F8: the one home for the airtime estimate RPTR Manage and the Ping share. This path has no packet-size
+// model, so it uses the L2's own STATUS FLOOR as the estimate: a login waits 8 + 2.5 s, a request 8 s.
+constexpr uint32_t kEstimateMs = 8000;
 // The login deadline is upstream's own estimate plus this margin (the L2's kLoginExtraMs).
 constexpr uint32_t kLoginExtraMs = 2500;
 // A status request's deadline never drops under this floor (the L2's EST-364 rule).

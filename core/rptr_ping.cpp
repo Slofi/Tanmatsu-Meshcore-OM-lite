@@ -870,9 +870,14 @@ void PingMachine::noteSent(uint32_t tag, uint32_t nowMs) {
   // S556 F7-1: never accept a Login send while the earlier login's answer window is still open.
   if (st_ == PingStep::Login && heldForEarlierLogin(nowMs)) return;
   expected_tag_ = tag;
+  // S556 F8: one wait value for every step, and the login history records the login's REAL wait so a
+  // restarted Ping holds for the whole window the earlier login could still be answered in.
+  const uint32_t waitMs = (st_ == PingStep::Login) ? kPingLoginTimeoutMs
+                        : (st_ == PingStep::Trace && plan_ready_) ? plan_.timeoutMs
+                        : kPingRequestTimeoutMs;
   if (st_ == PingStep::Login) {
     r_.loginTried = true;
-    login_history_.noteSent(r_.key, nowMs, kPingStepTimeoutMs);
+    login_history_.noteSent(r_.key, nowMs, waitMs);
     login_held_ = false;
     login_hold_until_ = 0;
     r_.waitEarlierLogin = false;
@@ -892,7 +897,7 @@ void PingMachine::noteSent(uint32_t tag, uint32_t nowMs) {
     r_.traceTried = true;
   }
   attempt_sent_ms_ = nowMs;
-  deadline_ms_ = nowMs + ((st_ == PingStep::Trace && plan_ready_) ? plan_.timeoutMs : kPingStepTimeoutMs);
+  deadline_ms_ = nowMs + waitMs;
   ph_ = PingPhase::Wait;
   ++r_.packets;
 }

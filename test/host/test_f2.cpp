@@ -267,16 +267,17 @@ static void testClockOffsetAtReplyTime() {
   CHECK(m.onLoginReply(okLogin(1750000100u), -71, true, 7250));
   CHECK_STR(m.result().clock.text, "+94 s");
 
-  // Anonymous OWNER answered 20 s into the Ping after two 6 s login timeouts.
+  // S556 F8: Anonymous OWNER answered 32 s into the Ping after two login timeouts (2 x kPingLoginTimeoutMs).
   PingMachine m2;
   PingConfig cfg2 = baseConfig(false);
   CHECK(m2.start(cfg2, 0));
   m2.noteSent(1, 0);
-  CHECK(m2.onTimeout(6000) == true);   // direct -> flood retry
-  m2.noteSent(2, 6000);
-  CHECK(m2.onTimeout(12000) == false);
+  CHECK(m2.onTimeout(kPingLoginTimeoutMs) == true);   // direct -> flood retry
+  m2.noteSent(2, kPingLoginTimeoutMs);
+  const uint32_t anonAt = 2u * kPingLoginTimeoutMs;
+  CHECK(m2.onTimeout(anonAt) == false);
   CHECK(m2.step() == PingStep::AnonOwner && m2.needsSend());
-  m2.noteSent(3, 12000);
+  m2.noteSent(3, anonAt);
   AnonOwner ao;
   ao.valid = true;
   ao.clock = 1750000100u;
@@ -543,25 +544,27 @@ static void testAnonBudgetAndWording() {
   PingConfig cfg = baseConfig(false);
   CHECK(m.start(cfg, 0));
   m.noteSent(1, 0);
-  CHECK(m.onTimeout(6000) == true);   // direct -> flood retry
-  m.noteSent(2, 6000);
-  CHECK(m.onTimeout(12000) == false);
+  // S556 F8: the two login waits are kPingLoginTimeoutMs each.
+  CHECK(m.onTimeout(kPingLoginTimeoutMs) == true);   // direct -> flood retry
+  m.noteSent(2, kPingLoginTimeoutMs);
+  const uint32_t anonAt = 2u * kPingLoginTimeoutMs;
+  CHECK(m.onTimeout(anonAt) == false);
   CHECK(m.step() == PingStep::AnonOwner && m.needsSend());
-  CHECK(m.onAnonRateLimited(176, 12000));
+  CHECK(m.onAnonRateLimited(176, anonAt));
   CHECK(m.step() == PingStep::AnonRegions && m.needsSend());
   CHECK(m.result().anonOwnerRateLimited);
   CHECK_EQ(m.result().anonOwnerRetrySec, 176);
   CHECK(!m.result().anonOwnerTried);   // nothing was sent, so it is not a "tried and silent" step
   CHECK_EQ(m.result().packets, 2);     // only the two logins went on the air
-  CHECK(m.onAnonRateLimited(175, 12000));
+  CHECK(m.onAnonRateLimited(175, anonAt));
   CHECK(m.result().anonRegionsRateLimited);
   CHECK_EQ(m.result().anonRegionsRetrySec, 175);
   CHECK(!m.result().anonRegionsTried);
   CHECK_EQ(m.result().packets, 2);
   CHECK(m.step() == PingStep::Trace && m.needsSend());
-  CHECK(m.prepareTrace(12000));
-  m.noteSent(9, 12000);
-  CHECK(m.onTimeout(12000 + m.tracePlan().timeoutMs) == false);
+  CHECK(m.prepareTrace(anonAt));
+  m.noteSent(9, anonAt);
+  CHECK(m.onTimeout(anonAt + m.tracePlan().timeoutMs) == false);
   CHECK(m.phase() == PingPhase::Done);
   CHECK_STR(pingHonestResult(m.result()), kPingRateLimited);
 

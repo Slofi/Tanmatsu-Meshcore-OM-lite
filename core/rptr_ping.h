@@ -44,10 +44,13 @@ constexpr uint8_t kReqTypeStatus     = kReqTypeGetStatus;   // the REQ type name
 constexpr int     kPingNeighbourCount = 3;     // the 3 strongest (order_by = 2)
 constexpr uint8_t kPingNeighbourPrefix = 4;    // bytes of the neighbour's public key to request
 
-// Timing: full OM's Ping constants (mesh_mc.py:906-908) for the 6 s per-step links, and its trace timeout
+// Timing: S556 F8 matches RPTR Manage's deadlines, using the shared estimate in core/rptr_model.h: a login
+// (first try and the one flood retry) waits kEstimateMs + kLoginExtraMs = 10.5 s, and every tag-bearing
+// request waits requestDeadlineMs(kEstimateMs, 0, kStatusMinMs) = 8 s. The trace timeout stays full OM's
 // (max(8, min(30, 10 + 2 * entries)) at mesh_mc.py:8514-8515; the 10 s floor is a little over the old 12 s
 // node_ops trace deadline for short paths and grows with the out-and-back entries).
-constexpr uint32_t kPingStepTimeoutMs          = 6000;
+constexpr uint32_t kPingLoginTimeoutMs         = kEstimateMs + kLoginExtraMs;
+constexpr uint32_t kPingRequestTimeoutMs       = requestDeadlineMs(kEstimateMs, 0, kStatusMinMs);
 constexpr uint32_t kPingTraceTimeoutMinMs      = 10000;
 constexpr uint32_t kPingTraceTimeoutPerEntryMs = 2000;
 constexpr uint32_t kPingTraceMaxEntries        = 63;    // Mesh.cpp:43 (path_len < MAX_PATH_SIZE = 64)

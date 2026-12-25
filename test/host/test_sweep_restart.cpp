@@ -73,6 +73,8 @@ static void testLateLoginAfterRestart() {
     CHECK(m.start(a, 1000));
     m.noteSent(100, 1000);   // A's login is on the air
     CHECK(m.step() == PingStep::Login && m.phase() == PingPhase::Wait);
+    // S556 F8: the hold uses the login's real wait, kEstimateMs + kLoginExtraMs.
+    const uint32_t release = 1000 + kEstimateMs + kLoginExtraMs;
 
     m.cancel(1100);
     PingConfig b = a;
@@ -102,20 +104,20 @@ static void testLateLoginAfterRestart() {
     CHECK(m.needsSend());
     CHECK(m.result().waitEarlierLogin);
 
-    // Still held one millisecond before A's window ends; free exactly at 1000 + kPingStepTimeoutMs.
-    CHECK(m.heldForEarlierLogin(6999));
-    CHECK(!m.heldForEarlierLogin(7000));
+    // S556 F8: still held one millisecond before A's real wait ends; free exactly at 1000 + kPingLoginTimeoutMs.
+    CHECK(m.heldForEarlierLogin(release - 1));
+    CHECK(!m.heldForEarlierLogin(release));
     CHECK(!m.result().waitEarlierLogin);
     CHECK(m.needsSend());
 
     // A late answer from A is not accepted during the hold; B's own answer after it sends IS accepted.
-    CHECK(!m.onLoginReply(okLogin(), -70, true, 6999));
+    CHECK(!m.onLoginReply(okLogin(), -70, true, release - 1));
 
     // B now sends its own login; the answer to THAT login is accepted (no silent loss).
-    m.noteSent(200, 7000);
+    m.noteSent(200, release);
     CHECK(m.waiting());
     CHECK_EQ(m.result().packets, 1);
-    CHECK(m.onLoginReply(okLogin(), -70, true, 7100));
+    CHECK(m.onLoginReply(okLogin(), -70, true, release + 100));
     CHECK(m.result().loginOk);
     CHECK(m.step() == PingStep::Status);
     CHECK(pingShouldSaveTypedPassword(m.result().passwordSource, m.result().loginOk, m.result().rememberPasswords));
@@ -157,18 +159,20 @@ static void testLoginHistoryWindow() {
     uint8_t k2[meshcore::kPubKeyBytes] = {};
     memset(k1, 0x55, sizeof(k1));
     memset(k2, 0x66, sizeof(k2));
-    h.noteSent(k1, 0xFFFFFF00u, 6000);
+    const uint32_t untilWrapped = 0xFFFFFF00u + kPingLoginTimeoutMs;
+    h.noteSent(k1, 0xFFFFFF00u, kPingLoginTimeoutMs);
     uint32_t until = 0;
     CHECK(h.holdAt(k1, 0xFFFFFFF0u, &until));
-    CHECK_EQ(until, 0x00001670u);
-    CHECK(!h.holdAt(k1, 0x00001670u));
+    CHECK_EQ(until, untilWrapped);
+    CHECK(!h.holdAt(k1, untilWrapped));
     CHECK(!h.holdAt(k2, 0xFFFFFFF0u));
     CHECK(!h.holdAt(nullptr, 0));
     // A second send to the same key replaces the first window.
-    h.noteSent(k1, 2000, 6000);
-    h.noteSent(k1, 5000, 6000);
-    CHECK(h.holdAt(k1, 10999));
-    CHECK(!h.holdAt(k1, 11000));
+    const uint32_t last = 5000 + kPingLoginTimeoutMs;
+    h.noteSent(k1, 2000, kPingLoginTimeoutMs);
+    h.noteSent(k1, 5000, kPingLoginTimeoutMs);
+    CHECK(h.holdAt(k1, last - 1));
+    CHECK(!h.holdAt(k1, last));
 }
 
 static void testRestartFailNotice() {
