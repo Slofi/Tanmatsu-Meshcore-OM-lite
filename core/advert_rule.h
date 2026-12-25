@@ -50,6 +50,11 @@ void advertQueued(AdvertGate& g);
 // clock. A failed attempt clears `in_flight` and leaves `last_tx_ms` alone — nothing went on the air.
 void advertResolved(AdvertGate& g, uint32_t now_ms, bool ok);
 
+// S556 A-B7: the send queue that held a QUEUED advert was discarded (Stop/Start, or a new session at begin()).
+// No advert went on the air, so clear `in_flight`; ever_sent/last_tx_ms are kept so the 5 s gap still counts
+// from the last advert that really was transmitted. Returns true when an in-flight mark was cleared.
+bool advertCancel(AdvertGate& g);
+
 // The sentence the refusal shows, so the wording is pinned by a test instead of living in a key handler.
 // Returns false (and writes an empty string) when the decision is Send — a send has nothing to say.
 bool advertRefusalText(const AdvertDecision& d, char* out, size_t n);

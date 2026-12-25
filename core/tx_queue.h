@@ -70,6 +70,8 @@ class TxQueue {
 
     // A text is waiting: the advert schedule uses this to stay out of the way of what the user typed.
     bool hasText() const;
+    // S556 A-B6: how many Text requests are still waiting (the goodbye screen's "not sent yet" count).
+    size_t textCount() const;
     bool empty() const { return len_ == 0; }
     bool full() const { return len_ == kTxQueueSlots; }
     size_t size() const { return len_; }

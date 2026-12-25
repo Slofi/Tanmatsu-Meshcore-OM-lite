@@ -94,16 +94,39 @@ bool dmOpen(const Identity& self, const View& pkt, const uint8_t* peer_pubs, siz
 //   · otherwise `out_path_len` is the contact's stored path_len byte (hash mode in bits 6-7, count in 0-5) and
 //     `out_path` its path bytes; the frame is a DIRECT one that copies that route back (Mesh.cpp:693-712).
 // `ack_len` defaults to the 6-byte PLAIN ACK; a SIGNED_PLAIN arrival passes its DmMessage::ack_len (4).
+// S556 A-I2: a FLOOD ACK uses the app's Path hash size (`flood_hash_size`, 1..3), not a hardcoded 2 bytes.
 size_t dmBuildAck(const uint8_t* out_path, uint8_t out_path_len, const uint8_t ack[kAckBytes], uint8_t* out,
-                  size_t out_size, uint8_t ack_len = kAckBytes);
+                  size_t out_size, uint8_t ack_len = kAckBytes, uint8_t flood_hash_size = kFloodPathHashSize);
 
 // The path return of a FLOOD arrival: a PATH packet that carries the route back TO us and the ACK as its extra
 // data, exactly as createPathReturn builds it (Mesh.cpp:448-486):
 //   payload = dest_hash(1) src_hash(1) + encryptThenMAC(secret, path_len || path || 0x03 || ack)
-// The frame itself is a fresh flood (2-byte path hashes, count 0), which is what sendFlood does to it
-// (Mesh.cpp:641-676). `peer_src_hash` is the sender's pub_key[0] from the received payload, `self_pub` ours.
+// The frame itself is a fresh flood (count 0), which is what sendFlood does to it (Mesh.cpp:641-676).
+// `peer_src_hash` is the sender's pub_key[0] from the received payload, `self_pub` ours.
+// S556 A-I2: `flood_hash_size` is the app's Path hash size for that fresh flood header.
 size_t dmBuildPathReturn(const View& arrived, uint8_t peer_src_hash, const uint8_t self_pub[kPubKeyBytes],
                          const uint8_t secret[kSecretBytes], const uint8_t ack[kAckBytes], uint8_t* out,
-                         size_t out_size, uint8_t ack_len = kAckBytes);
+                         size_t out_size, uint8_t ack_len = kAckBytes,
+                         uint8_t flood_hash_size = kFloodPathHashSize);
+
+// S556 A-B4: should an arriving PATH / ACK get the reciprocal DIRECT path return? Upstream sends it after a
+// PATH only when the PATH itself arrived as a flood (Mesh.cpp:174-178), and after an ACK only when the ACK
+// matched a pending DM, arrived as a flood, and we have a stored direct route to that peer
+// (BaseChatMesh.cpp:371-390). A DIRECT arrival never triggers one, which is what stops a ping-pong.
+inline bool dmWantsReturnPath(bool arrival_is_flood, bool peer_has_direct_route) {
+    return arrival_is_flood && peer_has_direct_route;
+}
+
+// S556 A-B4: the reciprocal DIRECT path return Mesh::createPathReturn(..., 0, NULL, 0) + sendDirect() builds
+// (Mesh.cpp:448-486, 174-178; BaseChatMesh.cpp:371-390). The frame is DIRECT:
+//   header = (PATH << 2) | ROUTE_DIRECT, path_len = out_path_len (our stored route to the peer), path = out_path
+//   payload = peer_src_hash | self_pub[0] |
+//             encryptThenMAC(secret, arrived.path_len || arrived.path || 0xFF || random4)
+// `arrived` is the flood PATH or ACK we just received; its header path is the route the PEER can use to reach us.
+// 0xFF + 4 random bytes is createPathReturn's own no-extra-data form (Mesh.cpp:473-476: "dummy payload type").
+// Returns 0 on bad arguments / no room.
+size_t dmBuildDirectPathReturn(const uint8_t* out_path, uint8_t out_path_len, uint8_t peer_src_hash,
+                               const uint8_t self_pub[kPubKeyBytes], const uint8_t secret[kSecretBytes],
+                               const View& arrived, const uint8_t random4[4], uint8_t* out, size_t out_size);
 
 }  // namespace meshcore

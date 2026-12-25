@@ -27,8 +27,9 @@ bool validPathLen(uint8_t path_len) {
 
 bool dmCompose(const Identity& self, const uint8_t peer_pub[kPubKeyBytes],
                const uint8_t secret[kSecretBytes], uint32_t timestamp, uint8_t attempt, const char* text,
-               const uint8_t* out_path, uint8_t out_path_len, DmComposed* out) {
+               const uint8_t* out_path, uint8_t out_path_len, DmComposed* out, uint8_t flood_hash_size) {
     if (peer_pub == nullptr || secret == nullptr || text == nullptr || out == nullptr) return false;
+    if (flood_hash_size < 1 || flood_hash_size > 3) return false;   // Mesh.cpp:643-646 sendFlood refuses these
 
     const size_t text_len = strlen(text);
     if (text_len > kMaxText) return false;                             // BaseChatMesh.cpp:453
@@ -71,7 +72,8 @@ bool dmCompose(const Identity& self, const uint8_t peer_pub[kPubKeyBytes],
     out->flood = (out_path == nullptr || out_path_len == kDmPathUnknown);
     if (out->flood) {
         out->frame[0] = (uint8_t)((kTypeTxtMsg << 2) | kDmRouteFlood);
-        prefix_len    = (uint8_t)((2 - 1) << 6);   // 2-byte path hashes, count 0 (sendFlood, Mesh.cpp:641-676)
+        // S556 A-I2: the app's Path hash setting, not a hardcoded 2 bytes (sendFlood, Mesh.cpp:641-676).
+        prefix_len    = (uint8_t)((flood_hash_size - 1) << 6);
     } else {
         if (!validPathLen(out_path_len)) return false;
         const uint8_t hash_size  = (uint8_t)((out_path_len >> 6) + 1);
@@ -229,17 +231,27 @@ bool dmPendingDelay(DmPendingTable& t, uint32_t msg_id, uint32_t extra_ms, uint3
     return false;
 }
 
-bool dmPendingAck(DmPendingTable& t, const uint8_t ack[4], uint32_t* msg_id_out) {
+bool dmPendingAck(DmPendingTable& t, const uint8_t ack[4], uint32_t* msg_id_out,
+                  uint8_t* peer_pub_out) {
     if (ack == nullptr) return false;
     for (size_t i = 0; i < kDmPendingSlots; i++) {
         DmPending& e = t.slot[i];
         // FOUR bytes, as MyMesh::processAck compares them (MyMesh.cpp:425); bytes 4-5 are not part of it.
         if (!e.used || memcmp(e.ack, ack, 4) != 0) continue;
         if (msg_id_out != nullptr) *msg_id_out = e.msg_id;
+        if (peer_pub_out != nullptr) memcpy(peer_pub_out, e.peer_pub, kPubKeyBytes);
         e = DmPending{};   // the same ACK can arrive twice: a cleared slot simply does not match again
         return true;
     }
     return false;
+}
+
+int dmPendingCount(const DmPendingTable& t) {
+    int n = 0;
+    for (size_t i = 0; i < kDmPendingSlots; i++) {
+        if (t.slot[i].used) ++n;
+    }
+    return n;
 }
 
 DmTimeout dmPendingTimeout(DmPendingTable& t, uint32_t now_ms) {

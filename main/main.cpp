@@ -503,6 +503,16 @@ static void leaveToLauncher() {
     drawTextCentred(g_screen, Face::Body, kTmW / 2, 268, "The device restarts to switch apps.", kDim);
     // S526 (Filip: "no 'fish' on the restart screen?"): the same farewell as the power-off frame, same place.
     drawTextCentred(g_screen, Face::Body, kTmW / 2, 300, "So long, and thanks for all the fish.", kAcc);
+    // S556 A-B6 / F1b: Esc-to-launcher drops whatever the outbox / TX queue still holds and abandons any
+    // unconfirmed DM; say both plainly on this same goodbye screen. Never claim anything was sent.
+    const int unsent      = om::mc::unsentMessageCount();
+    const int unconfirmed = om::mc::unconfirmedDmCount();
+    if (unsent > 0 || unconfirmed > 0) {
+        char line[64];
+        om::mc::unsentMessageText(line, sizeof(line), unsent, unconfirmed);
+        drawTextCentred(g_screen, Face::Body, kTmW / 2, 332, line, kWarn);
+        ESP_LOGW(TAG, "back-to-the-menu: %s", line);
+    }
     const bool    shown       = g_screen.present();
     const int64_t t_blit_us   = esp_timer_get_time();
     // S552-P: the long goodbye is queued now that every storage write is done and the words are on the glass.
@@ -644,7 +654,18 @@ void omStop(tm::Core& core) {
         }
         g_radio_task = nullptr;
     }
+    // S556 A-B6 / F1b: Stop drops the queue and outbox (quiesce) and abandons unconfirmed DMs, so count both
+    // what is about to be lost and show it in the same notice slot the rest of the app uses. Nothing here
+    // claims a message was sent.
+    const int unsent      = om::mc::unsentMessageCount();
+    const int unconfirmed = om::mc::unconfirmedDmCount();
     om::mc::quiesce();   // S552 M3b: stop/quiesce the persist task and drop unsent session work
+    if (unsent > 0 || unconfirmed > 0) {
+        char msg[64];
+        om::mc::unsentMessageText(msg, sizeof(msg), unsent, unconfirmed);
+        om::ui::noticeSet(msg, 4000);
+        ESP_LOGW(TAG, "OM Lite stopped: %s", msg);
+    }
     om::radio::end();
     if (g_om_block != nullptr) {
         core.alloc().release("om-lite", g_om_block);
@@ -6290,16 +6311,30 @@ extern "C" void app_main(void) {
             om::led::setScreenOff(false);
             ESP_LOGI(TAG, "[screen] on (power-off)");
         }
-        // c. one full-screen frame.
-        g_screen.clear((uint16_t)kBg);
-        drawTextCentred(g_screen, Face::Row, kTmW / 2, 236, "Powering off", kInk);
-        drawTextCentred(g_screen, Face::Body, kTmW / 2, 268,
-                        "OM Lite is off the mesh until you switch the Tanmatsu on again.", kDim);
-        // Filip, S525: the CH32 firmware's own comment on its power-off call (main.c:358), on the glass.
-        drawTextCentred(g_screen, Face::Body, kTmW / 2, 300, "So long, and thanks for all the fish.", kAcc);
-        const bool    shown    = g_screen.present();
+        // c. one full-screen frame. S556 A-B6 / F1b: when the outbox or TX queue still has a message not sent
+        // yet, or a pending DM is not confirmed yet, the frame says so plainly ("1 message not sent yet",
+        // "1 DM not confirmed yet", or both joined with ", "); nothing claims it was sent.
+        int unsent      = om::mc::unsentMessageCount();
+        int unconfirmed = om::mc::unconfirmedDmCount();
+        auto drawPowerOffFrame = [&]() {
+            g_screen.clear((uint16_t)kBg);
+            drawTextCentred(g_screen, Face::Row, kTmW / 2, 236, "Powering off", kInk);
+            drawTextCentred(g_screen, Face::Body, kTmW / 2, 268,
+                            "OM Lite is off the mesh until you switch the Tanmatsu on again.", kDim);
+            // Filip, S525: the CH32 firmware's own comment on its power-off call (main.c:358), on the glass.
+            drawTextCentred(g_screen, Face::Body, kTmW / 2, 300, "So long, and thanks for all the fish.", kAcc);
+            if (unsent > 0 || unconfirmed > 0) {
+                char line[64];
+                om::mc::unsentMessageText(line, sizeof(line), unsent, unconfirmed);
+                drawTextCentred(g_screen, Face::Body, kTmW / 2, 332, line, kWarn);
+            }
+            return g_screen.present();
+        };
+        bool          shown     = drawPowerOffFrame();
         const int64_t t_blit_us = esp_timer_get_time();   // S526 rB: the frame's hold is measured from HERE
-        ESP_LOGI(TAG, "power-off frame drawn (panel blit %s)", shown ? "ok" : "REFUSED");
+        ESP_LOGI(TAG,
+                 "power-off frame drawn (panel blit %s), %d message(s) not sent yet, %d DM(s) not confirmed yet",
+                 shown ? "ok" : "REFUSED", unsent, unconfirmed);
         // d. the sheet path saves AFTER the words are on the glass AND after the phrase has finished (say it
         //    first, then do the slow work underneath the words, without touching the audio). The hold path
         //    does not save (see above).
@@ -6308,6 +6343,33 @@ extern "C" void app_main(void) {
                 const uint32_t phrase_ms = sound_ms + om::audioout::kAmpSettleMs + om::audioout::kPhraseMarginMs;
                 const uint32_t played_ms = (uint32_t)((esp_timer_get_time() - t0_us) / 1000);
                 if (played_ms < phrase_ms) vTaskDelay(pdMS_TO_TICKS(phrase_ms - played_ms));
+            }
+            // S556 A-B6 / F1b: the sheet path waits (bounded, inside the existing 3 s hold) ONLY for the
+            // NOT-SENT count (TX queue texts + outbox parts) to drain; a pending DM that is already on the air
+            // waiting for its ACK is not a reason to stall the power-off. It also stops early when both counts
+            // reach 0. We are on the main task inside this function, so tick the outbox and the DM retry here
+            // or the outbox's next part is never handed to the radio; the radio task keeps sending. 2500 ms
+            // from t0 leaves the tail of the hold for the storage save. Redraw if either count changed, so the
+            // screen never keeps a stale line.
+            if (unsent > 0) {
+                const int drawn_unsent      = unsent;
+                const int drawn_unconfirmed = unconfirmed;
+                while (unsent > 0) {
+                    const uint32_t elapsed_ms = (uint32_t)((esp_timer_get_time() - t0_us) / 1000);
+                    if (elapsed_ms >= 2500u) break;
+                    (void)om::mc::dmTick();
+                    (void)om::mc::outboxTick();
+                    vTaskDelay(pdMS_TO_TICKS(50));
+                    unsent      = om::mc::unsentMessageCount();
+                    unconfirmed = om::mc::unconfirmedDmCount();
+                }
+                if (unsent != drawn_unsent || unconfirmed != drawn_unconfirmed) {
+                    shown = drawPowerOffFrame();
+                    ESP_LOGI(TAG,
+                             "[power] drain wait ended with %d message(s) not sent yet, %d DM(s) not confirmed yet "
+                             "(blit %s)",
+                             unsent, unconfirmed, shown ? "ok" : "REFUSED");
+                }
             }
             om::brightstore::flush();
             om::msgsizestore::flush();
@@ -10895,7 +10957,24 @@ extern "C" void app_main(void) {
                         // the launcher. Measured with the sheet's Face::Body (sans_body13): 799 px in all,
                         // wrapping at the sheet's 596 px (and its 79-byte line buffer) into 521 + 278 px,
                         // two of the three body lines.
-                        sv.confirm_text   = "Reboot: restart into the launcher menu. Power off: switch the Tanmatsu off. OM Lite is off the mesh until you start it again.";
+                        // S556 A-B6 / F1b: Power off from this sheet and Reboot both drop what is not sent yet
+                        // and abandon unconfirmed DMs; say both on the same confirm screen when there is any
+                        // ("1 message not sent yet", "1 DM not confirmed yet", or both joined with ", ").
+                        // S556 F1b: static so the buffer outlives the draw (sv.confirm_text points at it); the
+                        // longest joined line is about 178 bytes including the surrounding sentence.
+                        static char leave_text[224];
+                        const int   unsent      = om::mc::unsentMessageCount();
+                        const int   unconfirmed = om::mc::unconfirmedDmCount();
+                        if (unsent > 0 || unconfirmed > 0) {
+                            char line[64];
+                            om::mc::unsentMessageText(line, sizeof(line), unsent, unconfirmed);
+                            snprintf(leave_text, sizeof(leave_text),
+                                     "Reboot: restart into the launcher menu. Power off: switch the Tanmatsu off. OM Lite is off the mesh until you start it again. %s.",
+                                     line);
+                            sv.confirm_text = leave_text;
+                        } else {
+                            sv.confirm_text = "Reboot: restart into the launcher menu. Power off: switch the Tanmatsu off. OM Lite is off the mesh until you start it again.";
+                        }
                         sv.confirm_apply  = "Reboot";
                         sv.confirm_danger = false;
                         // S525: the sheet's ONLY third button. Cancel left, Power off middle, Reboot right; the

@@ -71,6 +71,36 @@ inline int  outboxSendingPart(const Outbox& o) { return o.active ? o.next + 1 : 
 inline int  outboxPartCount(const Outbox& o) { return o.count; }
 inline void outboxCancel(Outbox& o) { o = Outbox{}; }
 
+// S556 A-B6: how many split parts the outbox has NOT handed to the radio yet (0 when idle).
+inline int outboxRemaining(const Outbox& o) {
+    if (!o.active || o.next >= o.count) return 0;
+    const int left = o.count - o.next;
+    return left > 0 ? left : 0;
+}
+
+// S556 A-B6: the goodbye/confirm screen's count of messages that have NOT BEEN SENT YET. `tx_texts` = Text
+// requests still in the TX queue, `outbox_parts` = outboxRemaining() (channel split parts not handed over).
+// Negative inputs are treated as 0. Adverts and protocol replies are not messages and are not counted.
+// S556 F1b: pending DMs are NOT included here: a pending DM is usually already transmitted and only waiting
+// for its ACK, so it belongs to the separate "not confirmed yet" count below.
+inline int unsentMessageCount(int tx_texts, int outbox_parts) {
+    int n = 0;
+    if (tx_texts > 0) n += tx_texts;
+    if (outbox_parts > 0) n += outbox_parts;
+    return n;
+}
+
+// S556 F1b: pending DMs (dmPendingCount()) are "not confirmed yet", true whether or not the first attempt
+// already went out. Negative inputs are treated as 0.
+inline int unconfirmedDmCount(int dm_pending) { return dm_pending > 0 ? dm_pending : 0; }
+
+// S556 A-B6 / F1b: the plain sentence for the goodbye/confirm screens. Each count is capped at 99:
+//   not_sent only:  "1 message not sent yet" / "3 messages not sent yet"
+//   dm_pending only: "1 DM not confirmed yet" / "2 DMs not confirmed yet"
+//   both:           "2 messages not sent yet, 3 DMs not confirmed yet"
+// "" when both are <= 0. Nothing here claims that anything was sent; no em dash.
+void unsentMessageText(char* out, size_t cap, int not_sent, int dm_pending);
+
 // S552 M2: the open chat head's split-send progress, "sending 2/5", or "" when nothing is still going out.
 // Read-only status: the message itself was accepted when the composer cleared; this only tells the user that
 // the remaining parts are still on their way. Hidden (empty) on the last hand-over and on a give-up, where

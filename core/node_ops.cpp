@@ -164,10 +164,11 @@ void traceTotalText(char* out, size_t cap, const TraceView& t) {
              (double)t.rttMs / 1000.0);
 }
 
-void traceStarted(TraceJob& j, const char* node, uint32_t now_ms) {
+void traceStarted(TraceJob& j, const char* node, uint32_t now_ms, uint32_t entries) {
     j.pending     = true;
     j.sent_ms     = now_ms;
-    j.deadline_ms = now_ms + kTraceTimeoutMs;
+    // S556 B-6: v156 doubled the path but left the deadline at 12 s; use the Ping's per-entry rule.
+    j.deadline_ms = now_ms + traceTimeoutForEntries(entries);
     snprintf(j.node, sizeof(j.node), "%s", node != nullptr ? node : "");
 }
 

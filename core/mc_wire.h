@@ -87,6 +87,9 @@ struct View {
 
     uint8_t route() const { return header & 0x03; }
     uint8_t type() const { return (header >> 2) & 0x0F; }
+    // S556 A-B3: upstream Packet::isRouteFlood() (Packet.h:64) is BOTH the plain flood and the scoped
+    // TRANSPORT_FLOOD; treating only kRouteFlood as a flood mis-handled scoped frames.
+    bool isRouteFlood() const { return route() == kRouteFlood || route() == kRouteTransportFlood; }
 };
 
 // Parse a frame from the air. False on any malformed field (bad path_len, truncated path/payload).
@@ -118,16 +121,23 @@ bool   parsePlain(const uint8_t* plain, size_t len, char* sender, size_t sender_
                   size_t text_size, uint32_t* timestamp);
 
 // ---- S513/EST-441: the seen-ring, so our own frame coming back is not "incoming" -------------------------
-// Upstream's rule, read in S513 (`firmware/lib/meshcore`): `Packet::calculatePacketHash` (Packet.cpp:41-50)
-// hashes `payload_type || payload` and NOT the path, and every send marks its packet as seen —
-// `Mesh.cpp:651, 680, 713, 723, 736` say it in as many words: *"mark this packet as already sent in case it is
-// rebroadcast back to us"*. Leaving the path out is the point: a repeater forwards our frame with its own hash
-// appended and changes nothing else, so the copy we hear back has the same payload and must match.
+// Upstream's rule: `Packet::calculatePacketHash` (Packet.cpp:41-50) hashes the PAYLOAD TYPE first, then (for
+// PAYLOAD_TYPE_TRACE only) the path_len byte, then the payload — never the path for other types. Every send marks
+// its packet as seen — `Mesh.cpp:651, 680, 713, 723, 736` say it in as many words: *"mark this packet as already
+// sent in case it is rebroadcast back to us"*. Leaving the path out is the point for an ordinary frame: a
+// repeater forwards it with its own hash appended and changes nothing else, so the copy we hear back matches.
+// S556 A-B9: the type byte was missing here, so frames of different payload types with the same bytes collided.
+// S556 B-2: TRACE is the exception upstream singles out (`if (t == PAYLOAD_TYPE_TRACE) sha.update(&path_len, 1)`):
+// its header path is the SNR list and grows on every hop, so the same payload returned after an out-and-back
+// trace has a DIFFERENT path_len from the frame we sent. Including path_len lets that answer through while a
+// duplicate of the returned copy (same path_len) is still caught as a duplicate.
 // The ring itself is `helpers/SimpleMeshTables.h:52-57` (160 slots there, because a repeater forwards for the
 // whole mesh; a leaf node only needs its own traffic).
 constexpr size_t kSeenSlots = 32;
 
-// The fingerprint of a decoded frame: sha256(payload)[0..3], little-endian. The payload only — see above.
+// The fingerprint of a decoded frame: sha256(payload_type [|| path_len for TRACE] || payload)[0..3],
+// little-endian. Every place that registers or matches a frame uses THIS function so the ring and the message
+// copy counters can never disagree.
 uint32_t frameFingerprint(const View& pkt);
 
 struct SeenRing {

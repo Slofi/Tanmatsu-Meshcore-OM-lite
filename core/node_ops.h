@@ -21,15 +21,25 @@
 #include <stdint.h>
 
 #include "mc_wire.h"
+#include "rptr_ping.h"   // S556 B-6: reuse the Ping's one out-and-back trace timeout rule
 #include "rptr_wire.h"
 
 namespace om {
 namespace ops {
 
-// The L2's timeout floor for a status request (rptr_link.cpp kEstimateMs) and its trace deadline
-// (mesh_link.cpp: meshNodeTrace sets 12 000 ms).
+// The L2's timeout floor for a status request (rptr_link.cpp kEstimateMs).
 constexpr uint32_t kPingTimeoutMs  = 8000;
-constexpr uint32_t kTraceTimeoutMs = 12000;
+// S556 B-6: the Nodes-menu trace deadline grows with the out-and-back path, using the SAME rule as the Ping's
+// trace (rptr_ping.cpp:397-400; full OM mesh_mc.py:8514-8515: 10 s + 2 s per entry, capped at 30 s). The old
+// fixed 12 s is exactly the 1-entry (direct neighbour) value, kept as kTraceTimeoutMs for that call shape.
+constexpr uint32_t kTraceTimeoutMs =
+    rptr::kPingTraceTimeoutMinMs + rptr::kPingTraceTimeoutPerEntryMs;   // 12 000 ms at entries == 1
+inline uint32_t traceTimeoutForEntries(uint32_t entries) {
+    uint32_t t = rptr::kPingTraceTimeoutMinMs + rptr::kPingTraceTimeoutPerEntryMs * entries;
+    if (t < rptr::kPingTraceTimeoutMinMs) t = rptr::kPingTraceTimeoutMinMs;
+    if (t > 30000u) t = 30000u;
+    return t;
+}
 constexpr int      kMaxTraceHops   = 8;
 constexpr size_t   kTraceNameBytes = 32;
 
@@ -122,7 +132,9 @@ struct TraceJob {
     uint32_t deadline_ms = 0;
     char     node[kTraceNameBytes] = {0};
 };
-void traceStarted(TraceJob& j, const char* node, uint32_t now_ms);
+// S556 B-6: `entries` is the out-and-back path length (2 * relays + 1); the deadline is
+// traceTimeoutForEntries(entries). Default 1 keeps the old 12 s direct-neighbour call shape.
+void traceStarted(TraceJob& j, const char* node, uint32_t now_ms, uint32_t entries = 1);
 void traceTick(TraceJob& j, uint32_t now_ms);    // pending + past the deadline -> not pending
 void traceCancel(TraceJob& j);
 
