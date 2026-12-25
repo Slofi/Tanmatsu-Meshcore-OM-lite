@@ -101,10 +101,13 @@ struct DmPendingTable {
     DmPending slot[kDmPendingSlots];
 };
 
-// Record a frame that just went on the air. The oldest entry is reused when the table is full, so a new send is
-// never lost (the L2's DmDeliveryTable rule). False only for bad arguments.
+// Record a frame that just went on the air. The entry with the smallest deadline is reused when the table is
+// full, so a new send is never lost (the L2's DmDeliveryTable rule). S556 A-I6: `evicted_msg_id` (optional)
+// receives the message id whose slot was taken, or 0 when no entry was evicted, so the caller can give that
+// message the same NotConfirmed give-up path as dmTick. False only for bad arguments.
 bool dmPendingBegin(DmPendingTable& t, const uint8_t peer_pub[kPubKeyBytes], uint32_t msg_id,
-                    const uint8_t ack[4], uint32_t timeout_ms, bool direct, uint32_t now_ms);
+                    const uint8_t ack[4], uint32_t timeout_ms, bool direct, uint32_t now_ms,
+                    uint32_t* evicted_msg_id = nullptr);
 
 // Point an existing entry at a retry's new ACK/timeout (the attempt byte is part of the ACK hash).
 bool dmPendingRearm(DmPendingTable& t, uint32_t msg_id, const uint8_t ack[4], uint32_t timeout_ms, bool direct,

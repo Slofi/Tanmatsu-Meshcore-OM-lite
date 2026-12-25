@@ -7,8 +7,13 @@
 // a second request silently REPLACED the first — a message could vanish after the composer had already cleared.
 //
 // The rules, in one place so the host tests test the code the device runs:
-//   · capacity is FOUR requests; the fifth push is refused (never a replacement, never a drop of an older one);
-//   · order is FIFO, so a burst is sent in the order it was typed;
+//   · capacity is FOUR Text/Advert requests; the fifth is refused (never a replacement, never a drop of an
+//     older one);
+//   · S556 A-I1: ONE EXTRA slot is reserved for TxKind::Frame (a DM ACK, a PATH return, a DM attempt). A
+//     frame built from a packet that just arrived cannot be retried by its sender the way a text can, so it
+//     is accepted even while all four message slots are full, and pop() sends a Frame ahead of queued
+//     Texts. Text order is unchanged; an advert keeps its own refusal rule;
+//   · order among Texts (and Adverts) is FIFO, so a burst is sent in the order it was typed;
 //   · a request is COPIED BY VALUE (channel, sender, text), so the caller's buffer is its own again the moment
 //     pushText() returns and the radio task can read the copy safely;
 //   · an advert NEVER displaces a queued text, and the schedule may ask hasText() before spending a slot on an
@@ -24,7 +29,9 @@
 namespace om {
 namespace mc {
 
-constexpr size_t kTxQueueSlots = 4;
+constexpr size_t kTxQueueSlots = 4;          // Text/Advert slots (the S513 four-message capacity)
+constexpr size_t kTxQueueFrameSlots = 1;     // S556 A-I1: the reserve that keeps reply Frames accepted
+constexpr size_t kTxQueueCapacity = kTxQueueSlots + kTxQueueFrameSlots;
 constexpr size_t kTxSenderBytes = 32;
 constexpr size_t kTxTextBytes   = 200;
 constexpr size_t kTxFrameBytes  = 256;   // one complete MeshCore frame (the radio's own packet buffer)
@@ -65,7 +72,8 @@ class TxQueue {
     // the length is zero / larger than kTxFrameBytes. The frame is COPIED: the caller's buffer is free at once.
     bool pushFrame(TxKind kind, const uint8_t* frame, size_t len);
 
-    // The oldest request, removed from the queue. False when the queue is empty.
+    // The next request, removed from the queue. S556 A-I1: a Frame goes first (FIFO among frames); otherwise
+    // the oldest request, so Texts keep their typed order. False when the queue is empty.
     bool pop(TxRequest* out);
 
     // A text is waiting: the advert schedule uses this to stay out of the way of what the user typed.
@@ -73,12 +81,16 @@ class TxQueue {
     // S556 A-B6: how many Text requests are still waiting (the goodbye screen's "not sent yet" count).
     size_t textCount() const;
     bool empty() const { return len_ == 0; }
-    bool full() const { return len_ == kTxQueueSlots; }
+    // No Text or Advert fits (all four ordinary slots are taken, or the whole ring is full).
+    bool full() const;
+    // S556 A-I1: no Frame fits even in the reserved slot.
+    bool frameFull() const { return len_ == kTxQueueCapacity; }
     size_t size() const { return len_; }
     void clear() { head_ = 0; len_ = 0; }
 
   private:
-    TxRequest q_[kTxQueueSlots];
+    size_t    ordinaryCount() const;   // Texts + Adverts in the ring
+    TxRequest q_[kTxQueueCapacity];
     size_t    head_ = 0;   // index of the oldest request
     size_t    len_  = 0;   // how many are in the ring
 };

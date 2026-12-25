@@ -288,13 +288,89 @@ void test_dm_delivery_update() {
     CHECK_EQ(out[0].outgoing, true);
     CHECK_EQ((int)out[0].delivery, (int)om::ui::DmState::Delivered);   // the restart keeps the ACK, not "sending"
 
-    // The message alone still loads as Sending: the state is written with the message, so a power cut before the
-    // ACK cannot invent a delivery.
+    // The message alone loads as NotConfirmed, not Sending: S556 A-I3: an outgoing DM restored from the card
+    // has no live pending entry on this boot, so a Sending record can never get an ACK or retry. The log id is
+    // reported so the caller can write the same Update back (appendDmState); restore itself is silent.
     int only = om::mc::historyEncodeDm(m, 11, log, (int)sizeof(log));
     CHECK_EQ(only > 0, true);
-    const size_t got2 = om::mc::historyLoadDm(log, (size_t)only, pub, "fallback", out, 4, &max_id);
+    uint32_t changed[4] = {0};
+    size_t   changed_n  = 0;
+    const size_t got2 =
+        om::mc::historyLoadDm(log, (size_t)only, pub, "fallback", out, 4, &max_id, changed, 4, &changed_n);
     CHECK_EQ(got2, 1u);
-    CHECK_EQ((int)out[0].delivery, (int)om::ui::DmState::Sending);
+    CHECK_EQ((int)out[0].delivery, (int)om::ui::DmState::NotConfirmed);
+    CHECK_EQ(changed_n, 1u);
+    CHECK_EQ(changed[0], 11u);
+}
+
+// S556 A-I3: the restore rule touches ONLY outgoing Sending rows. Incoming lines (whatever their delivery
+// byte), Delivered, NotConfirmed and Failed come back unchanged and are not reported for write-back. The
+// write-back is the ordinary Update record, so a second load finds NotConfirmed already and reports nothing.
+void test_restore_only_outgoing_sending_becomes_not_confirmed() {
+    uint8_t pub[32];
+    for (size_t i = 0; i < sizeof(pub); i++) pub[i] = (uint8_t)(0x55 + i);
+
+    auto mk = [&](uint32_t id, bool outgoing, om::ui::DmState state, const char* text) {
+        om::mc::DmMessage m;
+        memcpy(m.peer_pub, pub, sizeof(pub));
+        snprintf(m.peer_name, sizeof(m.peer_name), "Gamma");
+        m.outgoing = outgoing;
+        m.delivery = state;
+        m.ts = m.local_ts = 1750000300u + id;
+        snprintf(m.text, sizeof(m.text), "%s", text);
+        return m;
+    };
+
+    uint8_t log[4096];
+    int     at = 0;
+    auto    add = [&](const om::mc::DmMessage& m, uint32_t id) {
+        const int n = om::mc::historyEncodeDm(m, id, log + at, (int)sizeof(log) - at);
+        CHECK_EQ(n > 0, true);
+        at += n;
+    };
+    add(mk(1, false, om::ui::DmState::Sending, "incoming stays"), 1);          // incoming: untouched
+    add(mk(2, true, om::ui::DmState::Sending, "outgoing waiting"), 2);        // outgoing Sending -> NotConfirmed
+    add(mk(3, true, om::ui::DmState::Delivered, "delivered stays"), 3);
+    add(mk(4, true, om::ui::DmState::NotConfirmed, "already no conf"), 4);
+    add(mk(5, true, om::ui::DmState::Failed, "failed stays"), 5);
+    add(mk(6, true, om::ui::DmState::Sending, "acked before cut"), 6);
+    {
+        const int n = om::mc::historyEncodeDmState(6, om::ui::DmState::Delivered, 1750000400u, log + at,
+                                                   (int)sizeof(log) - at);
+        CHECK_EQ(n > 0, true);
+        at += n;
+    }
+
+    om::mc::DmMessage out[8];
+    uint32_t        max_id = 0;
+    uint32_t        changed[8] = {0};
+    size_t          changed_n = 0;
+    CHECK_EQ(om::mc::historyLoadDm(log, (size_t)at, pub, "fallback", out, 8, &max_id, changed, 8, &changed_n), 6u);
+    CHECK_EQ(max_id, 6u);
+    CHECK_EQ((int)out[0].delivery, (int)om::ui::DmState::Sending);       // incoming untouched
+    CHECK_EQ((int)out[1].delivery, (int)om::ui::DmState::NotConfirmed);  // downgraded
+    CHECK_EQ((int)out[2].delivery, (int)om::ui::DmState::Delivered);
+    CHECK_EQ((int)out[3].delivery, (int)om::ui::DmState::NotConfirmed);
+    CHECK_EQ((int)out[4].delivery, (int)om::ui::DmState::Failed);
+    CHECK_EQ((int)out[5].delivery, (int)om::ui::DmState::Delivered);     // Update won
+    CHECK_EQ(changed_n, 1u);
+    CHECK_EQ(changed[0], 2u);   // only the outgoing Sending row is written back
+
+    // Write the Update back the way sdhistory::restoreDmThreads does and reload: now nothing changes.
+    const int un = om::mc::historyEncodeDmState(2, om::ui::DmState::NotConfirmed, 0, log + at,
+                                                (int)sizeof(log) - at);
+    CHECK_EQ(un > 0, true);
+    at += un;
+    changed_n = 99;
+    CHECK_EQ(om::mc::historyLoadDm(log, (size_t)at, pub, "fallback", out, 8, nullptr, changed, 8, &changed_n), 6u);
+    CHECK_EQ(changed_n, 0u);
+    CHECK_EQ((int)out[1].delivery, (int)om::ui::DmState::NotConfirmed);
+    // And the pure predicate never matches incoming rows or any other state.
+    CHECK(om::mc::dmNeedsNotConfirmed(true, om::ui::DmState::Sending));
+    CHECK(!om::mc::dmNeedsNotConfirmed(false, om::ui::DmState::Sending));
+    CHECK(!om::mc::dmNeedsNotConfirmed(true, om::ui::DmState::Delivered));
+    CHECK(!om::mc::dmNeedsNotConfirmed(true, om::ui::DmState::NotConfirmed));
+    CHECK(!om::mc::dmNeedsNotConfirmed(true, om::ui::DmState::Failed));
 }
 
 // S515/EST-462: the REAL path, not the old fake direct/flood pair. The record is the L2's own layout, so the
@@ -585,6 +661,7 @@ int main() {
     test_seen_point_collapses_on_corruption();
     test_dm_record_round_trip();           // S513/EST-434
     test_dm_delivery_update();             // S513/EST-439
+    test_restore_only_outgoing_sending_becomes_not_confirmed();   // S556 A-I3
     test_real_path_round_trip();           // S515/EST-462
     test_v57_fake_record_reads_unknown_hops();
     test_dm_real_path_round_trip();

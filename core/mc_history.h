@@ -37,12 +37,26 @@ int historyEncodeDm(const DmMessage& m, uint32_t log_id, uint8_t* out, int cap);
 // in file order and the message comes back Delivered without re-sending anything.
 int historyEncodeDmState(uint32_t log_id, om::ui::DmState state, uint32_t ack_wall, uint8_t* out, int cap);
 
+// S556 A-I3: the ONE rule for an outgoing DM that has no live pending entry (the pending table is RAM only).
+// True only for an OUTGOING line still marked Sending; incoming lines and Delivered / NotConfirmed / Failed
+// are never touched.
+inline bool dmNeedsNotConfirmed(bool outgoing, om::ui::DmState state) {
+    return outgoing && state == om::ui::DmState::Sending;
+}
+
 // Reads a DM log back into DmMessages (newest `max_out`, oldest first), applying every Update record to the
 // message whose log id it names. `peer_pub` and `peer_name` identify the
 // file's thread: a record does not carry the peer's key (the L2 names the file dm-<8 hex>), so the caller supplies
 // them. The latest Meta record is the seen point and is applied by the caller.
+//
+// S556 A-I3: on restore an outgoing message that is still Sending has no live pending entry (the pending table
+// is RAM only), so it becomes NotConfirmed - the same state a dmTick give-up writes, silently on a restore.
+// The caller can pass `out_downgraded_ids`/`max_downgraded_ids` to receive the log ids whose state changed so it
+// can write the Update record back through appendDmState (out_downgraded_count receives how many were filled).
 size_t historyLoadDm(const uint8_t* data, size_t len, const uint8_t peer_pub[32], const char* peer_name,
-                     DmMessage* out, size_t max_out, uint32_t* out_max_log_id = nullptr);
+                     DmMessage* out, size_t max_out, uint32_t* out_max_log_id = nullptr,
+                     uint32_t* out_downgraded_ids = nullptr, size_t max_downgraded_ids = 0,
+                     size_t* out_downgraded_count = nullptr);
 
 // Reads a whole log (oldest record first) and keeps the NEWEST `max_out` messages, oldest first, so the caller
 // can push them into the ring in order. `channel` is the file's chat, not a record field. Stops at the first
