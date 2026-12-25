@@ -45,6 +45,13 @@ constexpr uint8_t kTypeControl = 0x0B;
 constexpr uint8_t kRouteFlood = 0x01;
 constexpr uint8_t kRouteDirect = 0x02;
 constexpr uint8_t kReqTypeGetStatus = 0x01;
+// S556: the rest of the Ping's request types (simple_repeater/MyMesh.cpp:46-57).
+constexpr uint8_t kReqTypeTelemetry   = 0x03;
+constexpr uint8_t kReqTypeNeighbours  = 0x06;
+constexpr uint8_t kReqTypeOwnerInfo   = 0x07;
+constexpr uint8_t kAnonTypeRegions    = 0x01;
+constexpr uint8_t kAnonTypeOwner      = 0x02;
+constexpr uint8_t kAnonTypeBasic      = 0x03;
 constexpr uint8_t kCtlDiscoverReq = 0x80;
 constexpr uint8_t kCtlDiscoverResp = 0x90;
 constexpr uint8_t kAdvTypeRepeater = 2;
@@ -55,7 +62,9 @@ constexpr uint8_t kFloodPathLen = 0x40;
 size_t buildScan(uint32_t tag, uint8_t* out, size_t cap);
 
 // The login request. `path` nullptr means "no route yet" -> a flood; otherwise `path_len` is the contact's
-// stored byte and the frame is DIRECT. `secret` is identitySharedSecret(self, dest_pub).
+// stored byte and the frame is DIRECT. `secret` is identitySharedSecret(self, dest_pub). S556: an EMPTY
+// password is legal and is sent as a 4-byte timestamp only (upstream BaseChatMesh.cpp:616-618, tlen = 4 + len;
+// simple_repeater/MyMesh.cpp:92-105 checks the ACL and then compares against `_prefs.guest_password`).
 size_t buildLogin(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                   const uint8_t secret[meshcore::kSecretBytes], uint32_t timestamp, const char* password,
                   const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap);
@@ -64,6 +73,39 @@ size_t buildLogin(const meshcore::Identity& self, const uint8_t dest_pub[kPubKey
 size_t buildStatusRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                           const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint32_t random_blob,
                           const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap);
+
+// ---- S556: the rest of the repeater Ping's requests (same route rule as buildStatusRequest) ----
+// All REQ replies begin with the request tag reflected back (MyMesh.cpp:214) and a REQ timestamp must be newer
+// than the client's last_timestamp (MyMesh.cpp:680).
+// GET_TELEMETRY_DATA (0x03): tag(4) | 0x03, exactly BaseChatMesh::sendRequest(recipient, req_type, ...) after the
+// companion's binary-request path (examples/companion_radio/MyMesh.cpp:1719-1730 with an empty payload).
+size_t buildTelemetryRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
+                             const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint32_t random_blob,
+                             const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap);
+// GET_NEIGHBOURS (0x06): tag(4) | 0x06 | version(0) | count | offset(2 LE) | order_by | pubkey_prefix_len |
+// random(4)  (the request layout from MyMesh.cpp:276-291 and meshcore/commands/binary.py:155-166).
+size_t buildNeighboursRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
+                              const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint8_t count,
+                              uint16_t offset, uint8_t order_by, uint8_t prefix_len, uint32_t random_blob,
+                              const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap);
+// GET_OWNER_INFO (0x07): tag(4) | 0x07 (FIRMWARE_VER_LEVEL >= 2, MyMesh.cpp:372-374).
+size_t buildOwnerInfoRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
+                             const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint32_t random_blob,
+                             const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap);
+
+// ANON_REQ OWNER (0x02) / REGIONS (0x01): DIRECT only, because the repeater answers anonymous requests only
+// when packet->isRouteDirect() (MyMesh.cpp:584-589). The plaintext is
+//   tag(4 LE) | anon_type(1) | reply-path-len(1) | reply-path
+// where the reply path is the stored out_path's hops REVERSED (each hop keeps its hash bytes) with the same
+// (hash_size - 1) << 6 bits (simple_repeater/MyMesh.cpp:147-182 and the companion library's encode_reply_path).
+// `out_path_len` 0xFF (unknown route) or an invalid encoding returns 0: an anonymous request is never flooded.
+size_t buildAnonRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
+                        const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint8_t anon_type,
+                        const uint8_t* out_path, uint8_t out_path_len, uint8_t* out, size_t cap);
+
+// The reply-path encoding for a stored route: reverses the hops and writes {len byte}{reversed path bytes}.
+// Returns false for an invalid path encoding or a short buffer; `written` receives the total bytes.
+bool buildReplyPath(uint8_t out_path_len, const uint8_t* out_path, uint8_t* out, size_t cap, size_t* written);
 
 // Open a RESPONSE addressed to us and sourced by `from_pub`. True and the decrypted bytes (still starting with
 // the repeater's 4-byte timestamp) on success. False for another type, another destination, a bad MAC or a

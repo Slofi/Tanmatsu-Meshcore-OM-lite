@@ -89,7 +89,7 @@ idf_component_register(
          # duplicate refusal, and the NVS rewrite ORDER that makes a power cut at any step loadable.
          "channel_admin.cpp"
          # S514/EST-453: RPTR part 1 — the found list / login / status rules and the four upstream packets.
-         "rptr_model.cpp" "rptr_wire.cpp"
+         "rptr_model.cpp" "rptr_wire.cpp" "rptr_ping.cpp"
          # S514/EST-457: the emoji SUBSET table — the L2's own blob layout and parser
          # (firmware/src/ui/emoji_table.h) and the L2's own UTF-8/emoji unit walker
          # (firmware/src/ui/text_wrap.cpp, compiled from that tree like sound_synth.cpp). The one

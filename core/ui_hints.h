@@ -81,7 +81,7 @@ inline constexpr int kSettingsPickerHintCount =
     (int)(sizeof(kSettingsPickerHints) / sizeof(kSettingsPickerHints[0]));
 
 // Map bars: LIST focus names Left/Right tab; the closed panel names 'p my pos'; a Hop list / Details / Ping
-// sheet is modal and only Esc works.
+// sheet is modal (only Esc works; a long Ping sheet adds up/dn scroll).
 inline constexpr HintSpec kMapListHints[] = {
     {"up/dn", "pick"}, {"Enter", "menu"}, {"l/r", "tab"}, {"tab", "map"},
     {"esc", "close"},  {"t", "traces"},    {"a", "all"},   {"l", "names"}};
@@ -106,6 +106,12 @@ inline constexpr int kMapMenuHintCount = (int)(sizeof(kMapMenuHints) / sizeof(kM
 
 inline constexpr HintSpec kMapSheetHints[] = {{"esc", "back"}};
 inline constexpr int kMapSheetHintCount = (int)(sizeof(kMapSheetHints) / sizeof(kMapSheetHints[0]));
+
+// S556: a Ping sheet that does not fit in kRxSheetMaxRows scrolls with Up/Down; the other sheets keep the
+// one-chip "esc back" bar above.
+inline constexpr HintSpec kMapSheetScrollHints[] = {{"up/dn", "scroll"}, {"esc", "back"}};
+inline constexpr int kMapSheetScrollHintCount =
+    (int)(sizeof(kMapSheetScrollHints) / sizeof(kMapSheetScrollHints[0]));
 
 // Open chat: every message action starts with Up to raise the selection box.
 inline constexpr HintSpec kChatOpenHints[] = {

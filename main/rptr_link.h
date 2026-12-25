@@ -26,30 +26,8 @@ using rptr::FoundList;
 using rptr::LoginMachine;
 using rptr::Status;
 
-// S527 rA: the SEPARATE ping slot (Map > NODES > a repeater > Ping). It never changes s_haveTarget,
-// s_targetKey, s_login or s_status: a status request without a login is its own small piece of state.
-struct PingState {
-    bool     pending   = false;
-    bool     answered  = false;
-    bool     timed_out = false;
-    bool     cancelled = false;
-    char     name[40]  = "";
-    uint8_t  key[meshcore::kPubKeyBytes] = {};
-    uint8_t  secret[meshcore::kSecretBytes] = {};
-    rptr::Status status;
-    uint8_t  hops      = 0;
-    uint8_t  hash_size = 0;
-    int8_t   signal_dbm = 0;
-    bool     have_signal = false;
-    uint32_t rtt_ms    = 0;
-    bool     have_rtt  = false;
-    uint32_t fp        = 0;   // the answer's rx row (a PATH draws from it)
-    uint32_t sent_ms   = 0;
-    uint32_t deadline_ms = 0;
-};
-
 void begin();       // load the remembered passwords + the switch
-void tick();        // scan window, login deadline, status deadline (main task loop)
+void tick();        // scan window, login/status deadlines and the Ping step machine (main task loop)
 
 bool scanStart();                                   // queue the zero-hop discover; false when nothing went out
 // S526 rE: the SAME login by the row's key prefix. The list re-sorts as answers arrive (answers first, then
@@ -59,19 +37,22 @@ bool loginStart(int found_index, const char* password);
 void logout();
 bool statusRequest(bool login = false);              // refresh the open repeater's status; login arms ONE retry
 
-// S527 rA: the SEPARATE ping (status request without a login). One at a time. `pingStart` derives the
-// secret and the stored route from the contact itself and never touches the session.
+// S556: the ONE repeater Ping engine (Map panel NODES > Ping and Nodes page > Ping). It never touches
+// s_haveTarget / s_targetKey / s_login / s_status: an RPTR Manage session to the same repeater stays alive,
+// and replies are attributed by the reflected tag / the waiting step (see rptr::routePingReplyEx). One Ping at
+// a time device-wide (the UI also checks mc::nodePingActive() for a non-repeater Ping).
 bool pingStart(const uint8_t pub[meshcore::kPubKeyBytes], const char* name);
-bool pingActive();          // locks internally; true while a ping waits for its answer
-void pingCancel();          // Esc/close: stop waiting, keep secrets only for one quiet late-answer log
-uint32_t pingSerial();      // locks internally; bumps on every answer/timeout/cancel
-const PingState& ping();    // lock() must be held
+bool pingActive();          // locks internally; true while a Ping is running
+void pingCancel();          // Esc/close: stop waiting; packets already sent are not recalled
+uint32_t pingSerial();      // locks internally; bumps on every state change (answer/timeout/cancel)
+void pingSnapshot(rptr::PingResult* out);   // locks internally; copies the result for the sheet
+bool pingPendingFor(const uint8_t pub[meshcore::kPubKeyBytes]);   // locks internally
 
-// Receive hooks, called by mc_link's radio task. `signal_dbm` is OUR receive signal (0 = unknown); the
-// ping answer's sheet prints it when known.
+// Receive hooks, called by mc_link's radio task. `signal_dbm` is OUR receive signal (0 = unknown).
 void onControl(const meshcore::View& pkt, int signal_dbm);
-bool onResponse(const meshcore::View& pkt, int signal_dbm);         // true when it was ours (session or ping)
-bool onPathReply(const meshcore::View& pkt, int signal_dbm);       // S514: a PATH from the login/ping target
+bool onResponse(const meshcore::View& pkt, int signal_dbm);         // true when it was ours (session or Ping)
+bool onPathReply(const meshcore::View& pkt, int signal_dbm);       // PATH from the session/ Ping target
+bool onTrace(const meshcore::View& pkt, int signal_dbm);           // S556: the Ping's out-and-back TRACE
 
 // Snapshot accessors: copy under the lock, then draw from the copy. `status_now_ms` is the caller's millis.
 void lock();

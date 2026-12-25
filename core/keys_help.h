@@ -99,7 +99,8 @@ inline constexpr KeyHelpRow kMapRows[] = {
     {"Menu: move / choose / back", "Up / Down / Enter / Esc"},
     {"Clear selection / close panel", "Esc"},
     {"Back to Launcher (panel closed)", "Esc"},
-    {"Hop list, Details, Ping: back", "Esc"},
+    {"Hop list, Details: back", "Esc"},
+    {"Ping sheet: scroll / back", "Up / Down / Esc"},
 };
 
 inline constexpr KeyHelpRow kRptrRows[] = {

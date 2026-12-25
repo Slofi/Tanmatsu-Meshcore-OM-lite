@@ -1218,8 +1218,11 @@ void drawMap(Screen& s, const MapView& v) {
             {"dpad", "move"}, {"+/-", "zoom"}, {"Enter", "save"}, {"esc", "cancel"}};
         drawHintBar(s, tm::Page::Map, hints, 4);
     } else if (v.sheet != 0) {
-        // S552 K3 (bug B3): the Hop list / Details / Ping sheets are modal; only Esc works there.
-        drawHintBarSpecs(s, tm::Page::Map, kMapSheetHints, kMapSheetHintCount);
+        // S552 K3 (bug B3): the Hop list / Details / Ping sheets are modal; a long Ping sheet adds up/dn scroll.
+        if (v.sheet_scrollable)
+            drawHintBarSpecs(s, tm::Page::Map, kMapSheetScrollHints, kMapSheetScrollHintCount);
+        else
+            drawHintBarSpecs(s, tm::Page::Map, kMapSheetHints, kMapSheetHintCount);
     } else if (v.menu_open) {
         drawHintBarSpecs(s, tm::Page::Map, kMapMenuHints, kMapMenuHintCount);
     } else if (v.panel_open && v.list_focus) {

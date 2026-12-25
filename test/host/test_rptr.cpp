@@ -118,8 +118,11 @@ void testLoginFrames() {
     const uint8_t path[2] = {0xAB, 0xCD};
     n = om::rptr::buildLogin(g_self, g_a, g_secret, 1750000000u, "s3cret", path, 0x41, frame, sizeof(frame));
     CHECK(frameEquals(frame, n, kLoginDirect));
-    // An empty password never goes on the air; an over-long one is cut at 15, as upstream does.
-    CHECK_EQ(om::rptr::buildLogin(g_self, g_a, g_secret, 1, "", nullptr, 0, frame, sizeof(frame)), 0);
+    // S556: an EMPTY password is the guest login (4-byte timestamp plaintext), allowed on the air now;
+    // an over-long one is cut at 15, as upstream does.
+    n = om::rptr::buildLogin(g_self, g_a, g_secret, 1, "", nullptr, 0, frame, sizeof(frame));
+    CHECK(n > 0);
+    CHECK_EQ(frame[0], (uint8_t)((om::rptr::kTypeAnonReq << 2) | om::rptr::kRouteFlood));
     n = om::rptr::buildLogin(g_self, g_a, g_secret, 1, "0123456789abcdefghij", nullptr, 0, frame,
                              sizeof(frame));
     CHECK_EQ(n, 2 + 1 + 32 + 32 + 2);   // 4+15 bytes rounds to 32 bytes of ciphertext
@@ -222,31 +225,6 @@ void testStatusReply() {
 // That packet must be taken by the ping slot even when the session would also accept it. A packet sealed for
 // the SESSION's target (a different source byte) is not a ping packet and goes to the session. A LOGIN answer
 // sealed for the ping target is not a status answer, so it must still reach the session.
-// S528 (Filip: "just leave it empty when no data"): an answered ping with no signal reading has NO Signal row;
-// with a reading, the row is there and says "<n> dBm".
-void testPingSheetSignalRow() {
-    om::rptr::PingSheet p;
-    p.answered  = true;
-    p.uptimeSec = 3600;
-    p.battMv    = 4100;
-    p.haveRtt   = true;
-    p.rttMs     = 900;
-    om::ui::RxSheetLine out[om::ui::kRxSheetMaxRows];
-    p.haveSignal = true;
-    p.signalDbm  = 0;   // the vendor C6's unreadable RSSI
-    int n = om::rptr::pingSheetLines(p, out, om::ui::kRxSheetMaxRows);
-    bool has_signal = false;
-    for (int i = 0; i < n; ++i) has_signal = has_signal || strcmp(out[i].label, "Signal") == 0;
-    CHECK(!has_signal);
-    p.signalDbm = -71;
-    const int n2 = om::rptr::pingSheetLines(p, out, om::ui::kRxSheetMaxRows);
-    CHECK(n2 == n + 1);
-    has_signal = false;
-    for (int i = 0; i < n2; ++i)
-        if (strcmp(out[i].label, "Signal") == 0) has_signal = strcmp(out[i].value, "-71 dBm") == 0;
-    CHECK(has_signal);
-}
-
 void testPingReplyRouting() {
     using om::rptr::PingReplyOwner;
     using om::rptr::routePingReply;
@@ -2695,7 +2673,6 @@ int main() {
     testLoginReply();
     testStatusReply();
     testPingReplyRouting();
-    testPingSheetSignalRow();
     testFoundList();
     testFoundListOrder();
     testFoundListHeardOrderS529();

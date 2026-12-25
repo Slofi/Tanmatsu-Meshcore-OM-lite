@@ -1425,6 +1425,33 @@ bool nodeResetPath(const uint8_t pub[32]) {
     return true;
 }
 
+// S556: a PATH_RETURN taught us the route to a contact (a Ping login or the RPTR Manage session). The SAME
+// fields the generic PATH handler writes, under the store lock, with the structural dirty flag so the main
+// task persists it on its next pass. Upstream BaseChatMesh.cpp:353-356 replaces out_path unconditionally.
+bool contactSetOutPath(const uint8_t pub[32], const uint8_t* path, uint8_t path_len) {
+    if (g_store_mutex == nullptr || pub == nullptr || path_len == 0xFF) return false;
+    const uint8_t hash_size = (uint8_t)((path_len >> 6) + 1);
+    const uint8_t hops      = (uint8_t)(path_len & 63);
+    if (hash_size == 4) return false;
+    const size_t bytes = (size_t)hops * hash_size;
+    if (bytes > meshcore::kMaxPath || (bytes > 0 && path == nullptr)) return false;
+    StoreLock l;
+    const int idx = contactsFind(g_contacts, pub);
+    if (idx < 0) return false;
+    Contact& c = g_contacts.c[idx];
+    contactsNoteBootHeard(g_contacts, c.pub, monotonicMs());
+    const bool moved = c.out_path_len != path_len || (bytes > 0 && memcmp(c.out_path, path, bytes) != 0);
+    if (moved) {
+        c.out_path_len = path_len;
+        memset(c.out_path, 0, sizeof(c.out_path));
+        if (bytes > 0) memcpy(c.out_path, path, bytes);
+        markContactsDirty(true);
+        ESP_LOGI(TAG, "route to \"%s\" stored from a PATH (path_len 0x%02X, %u hop(s))", c.name,
+                 (unsigned)path_len, (unsigned)hops);
+    }
+    return true;
+}
+
 size_t nodeClearRadio() {
     if (g_store_mutex == nullptr) return 0;
     StoreLock l;
@@ -1963,6 +1990,10 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
             }
         }
     }
+
+    // S556: the new repeater Ping's out-and-back TRACE. rptrlink::onTrace takes it only when the tag is the
+    // Ping's own waiting trace and parses it against the plan it sent; any other trace falls through.
+    if (v.type() == 0x09 && om::rptrlink::onTrace(v, signal_dbm)) return;
 
     // S514/EST-456: the TRACE's answer — a DIRECT TRACE packet whose path holds one SNR per hop and whose payload
     // carries the hop hashes (Mesh.cpp:42-57). Names come from the contact table; an unmatched hop is its hash.
@@ -3399,6 +3430,7 @@ bool contactByPub(const uint8_t pub[meshcore::kPubKeyBytes], Contact* out) {
 
 bool nodePing(const uint8_t pub[meshcore::kPubKeyBytes]) {
     if (!g_has_id || pub == nullptr) return false;
+    if (om::rptrlink::pingActive()) return false;   // one Ping at a time device-wide (S556)
     Contact c;
     if (!contactByPub(pub, &c) || contactKeyIncomplete(c.pub)) return false;
     uint8_t secret[meshcore::kSecretBytes];
@@ -3431,12 +3463,27 @@ bool nodeTrace(const uint8_t pub[meshcore::kPubKeyBytes]) {
     Contact c;
     if (!contactByPub(pub, &c) || contactKeyIncomplete(c.pub)) return false;
     if (!contactHasOutPath(c)) return false;   // the row is absent on screen; a stale caller sends nothing
-    const uint8_t hops      = (uint8_t)(c.out_path_len & 63);
-    const uint8_t hash_size = (uint8_t)((c.out_path_len >> 6) + 1);
-    const uint8_t path_bytes = (uint8_t)(hops * hash_size);
+    // S556 (provably broken before): this used to put c.out_path (the RELAYS only) into the TRACE payload and
+    // nothing else. A direct neighbour (0 hops) then sent an empty trace path no repeater matched, and a
+    // multi-hop path stopped at the far repeater without a way back, so it only ever reached us in the special
+    // case where we heard the last relay's rebroadcast. The fix is the SAME out-and-back rule the Ping uses:
+    // P + [target hash] + reverse(P), or just the target hash for a neighbour. The route's own hash size is
+    // used when there are relays; a neighbour uses the radio's configured path-hash size (default 2 bytes).
+    const uint8_t hops = (uint8_t)(c.out_path_len & 63);
+    uint8_t       hash_size = hops > 0 ? (uint8_t)((c.out_path_len >> 6) + 1)
+                                       : (uint8_t)om::radiosettings::pathHash();
+    if (hash_size < 1) hash_size = 1;
+    if (hash_size > 2) {
+        // 3-byte hashes have no TRACE encoding in our builder (flags bits 0..1 encode 1/2 bytes there).
+        ESP_LOGW(TAG, "trace \"%s\": %u-byte path hashes cannot be traced", c.name, (unsigned)hash_size);
+        return false;
+    }
+    om::rptr::TracePlan plan;
+    if (!om::rptr::buildOutAndBackTracePath(hash_size, c.out_path, hops, c.pub, &plan)) return false;
     uint8_t frame[kTxFrameBytes];
     const uint32_t tag = uniqueTag();
-    const size_t   n = ops::buildTraceFrame(tag, 0, hash_size, c.out_path, path_bytes, frame, sizeof(frame));
+    const size_t   n = ops::buildTraceFrame(tag, 0, plan.hashSize, plan.path, plan.pathBytes, frame,
+                                            sizeof(frame));
     if (n == 0) return false;
     {
         StoreLock l;
@@ -3452,7 +3499,8 @@ bool nodeTrace(const uint8_t pub[meshcore::kPubKeyBytes]) {
         g_trace_serial++;
         return false;
     }
-    ESP_LOGI(TAG, "trace \"%s\": %u hop(s), %u B queued", c.name, (unsigned)hops, (unsigned)n);
+    ESP_LOGI(TAG, "trace \"%s\": %u out-and-back entries, %u B queued", c.name, (unsigned)plan.entries,
+             (unsigned)n);
     return true;
 }
 
@@ -3472,6 +3520,11 @@ bool nodeTraceResult(ops::TraceView* out) {
 bool nodePingPendingFor(const uint8_t pub[meshcore::kPubKeyBytes]) {
     StoreLock l;
     return g_ping.state == ops::PingState::Sent && memcmp(g_ping.key, pub, meshcore::kPubKeyBytes) == 0;
+}
+
+bool nodePingActive() {
+    StoreLock l;
+    return g_ping.state == ops::PingState::Sent;
 }
 
 bool nodeTracePendingFor(const uint8_t pub[meshcore::kPubKeyBytes]) {

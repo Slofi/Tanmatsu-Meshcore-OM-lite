@@ -218,6 +218,10 @@ size_t              nodeClearRadio();   // clears in_radio on every row; the arc
 // exactly as a failed direct DM does, marks contacts dirty (and forces the SD archive for this user action).
 // False when there is no such row or it has no stored route.
 bool                nodeResetPath(const uint8_t pub[32]);
+// S556: store a route learned from a PATH_RETURN (the same fields the generic PATH handler writes, under the
+// store lock, marking the table dirty so the main task persists it on its next pass). Returns true when a
+// contact with this full key exists. Two rptr_link replies (the Ping login and the RPTR Manage session) use it.
+bool                contactSetOutPath(const uint8_t pub[32], const uint8_t* path, uint8_t path_len);
 
 // S516/EST-472 item 6: the cap of the store the radio list is actually persisted to — kMaxRadio (300) while
 // /int is mounted, kMaxRadioNvs (32) on the NVS fallback. "Radio full", the Nodes head and Settings' Stored
@@ -251,6 +255,7 @@ bool nodeTrace(const uint8_t pub[meshcore::kPubKeyBytes]);
 void nodePingJob(ops::PingJob* out);
 bool nodeTraceResult(ops::TraceView* out);
 bool nodePingPendingFor(const uint8_t pub[meshcore::kPubKeyBytes]);
+bool nodePingActive();   // S556: true while the non-repeater Ping is waiting (one Ping at a time device-wide)
 bool nodeTracePendingFor(const uint8_t pub[meshcore::kPubKeyBytes]);
 // Esc: stop waiting. The packet already queued is NOT recalled (it may already be on the air).
 void nodeOpsCancel();

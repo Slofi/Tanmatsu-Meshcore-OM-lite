@@ -97,11 +97,13 @@ struct MapView {
     const RxMenuRow*    menu_rows = nullptr;
     char                menu_title[40] = "";
     char                menu_sub[48] = "";
-    int                 sheet = 0;   // 0 = none, 1 = hop list, 2 = Details
+    int                 sheet = 0;   // 0 = none, 1 = hop list, 2 = Details, 3 = Ping
     int                 sheet_count = 0;
     const RxSheetLine*  sheet_lines = nullptr;
     char                sheet_title[40] = "";
     char                sheet_sub[48] = "";
+    // S556: true when the sheet has more rows than kRxSheetMaxRows and Up/Down scroll it (the Ping sheet).
+    bool                sheet_scrollable = false;
 };
 
 void drawMap(Screen& s, const MapView& v);

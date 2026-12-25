@@ -63,7 +63,9 @@ size_t buildLogin(const meshcore::Identity& self, const uint8_t dest_pub[kPubKey
   if (dest_pub == nullptr || secret == nullptr || password == nullptr || out == nullptr) return 0;
   size_t pw_len = strlen(password);
   if (pw_len > (size_t)kPasswordMax) pw_len = (size_t)kPasswordMax;
-  if (pw_len == 0) return 0;
+  // S556: a BLANK password is the guest login upstream sends as tlen = 4 (BaseChatMesh.cpp:616-618). It is not a
+  // malformed login: simple_repeater/MyMesh.cpp:92-105 first checks the ACL for a known sender, then compares the
+  // empty string with `_prefs.password` and `_prefs.guest_password` (empty by default, CommonCLI.h:231).
 
   // temp = timestamp(4) | password          (BaseChatMesh.cpp:607-617; a room adds sync_since, not us)
   uint8_t temp[4 + kPasswordMax];
@@ -116,6 +118,122 @@ size_t buildStatusRequest(const meshcore::Identity& self, const uint8_t dest_pub
   size_t o = at;
   out[o++] = dest_pub[0];
   out[o++] = self.pub[0];
+  memcpy(&out[o], sealed, sealed_len);
+  return o + sealed_len;
+}
+
+namespace {
+
+// A REQ datagram built from a complete plaintext (which already begins with the 4-byte tag). Shared by the
+// status/telemetry/neighbours/owner-info builders so the route preamble and the datagram layout cannot drift.
+size_t sealReq(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
+               const uint8_t secret[meshcore::kSecretBytes], const uint8_t* temp, size_t temp_len,
+               const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap) {
+  uint8_t sealed[meshcore::kMaxPayload];
+  const size_t sealed_len = meshcore::sealPayload(secret, sealed, sizeof(sealed), temp, temp_len);
+  if (sealed_len == 0) return 0;
+  const uint8_t header = (uint8_t)((path == nullptr ? kRouteFlood : kRouteDirect) | (kTypeReq << 2));
+  size_t path_bytes = 0;
+  const size_t at = writeRoute(out, cap, header, path, path_len, &path_bytes);
+  if (at == 0) return 0;
+  const size_t need = at + 2 + sealed_len;
+  if (need > cap) return 0;
+  size_t o = at;
+  out[o++] = dest_pub[0];
+  out[o++] = self.pub[0];
+  memcpy(&out[o], sealed, sealed_len);
+  return o + sealed_len;
+}
+
+}  // namespace
+
+size_t buildTelemetryRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
+                             const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint32_t random_blob,
+                             const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap) {
+  (void)random_blob;   // the 16-byte block padding already makes the ciphertext unique
+  if (dest_pub == nullptr || secret == nullptr || out == nullptr) return 0;
+  uint8_t temp[5];
+  putLe32(temp, tag);
+  temp[4] = kReqTypeTelemetry;
+  return sealReq(self, dest_pub, secret, temp, sizeof(temp), path, path_len, out, cap);
+}
+
+size_t buildNeighboursRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
+                              const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint8_t count,
+                              uint16_t offset, uint8_t order_by, uint8_t prefix_len, uint32_t random_blob,
+                              const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap) {
+  if (dest_pub == nullptr || secret == nullptr || out == nullptr) return 0;
+  uint8_t temp[15];
+  putLe32(temp, tag);
+  temp[4] = kReqTypeNeighbours;
+  temp[5] = 0;   // request_version 0 (MyMesh.cpp:277-278)
+  temp[6] = count;
+  temp[7] = (uint8_t)(offset & 0xFF);
+  temp[8] = (uint8_t)((offset >> 8) & 0xFF);
+  temp[9] = order_by;
+  temp[10] = prefix_len;
+  putLe32(&temp[11], random_blob);
+  return sealReq(self, dest_pub, secret, temp, sizeof(temp), path, path_len, out, cap);
+}
+
+size_t buildOwnerInfoRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
+                             const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint32_t random_blob,
+                             const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap) {
+  (void)random_blob;
+  if (dest_pub == nullptr || secret == nullptr || out == nullptr) return 0;
+  uint8_t temp[5];
+  putLe32(temp, tag);
+  temp[4] = kReqTypeOwnerInfo;
+  return sealReq(self, dest_pub, secret, temp, sizeof(temp), path, path_len, out, cap);
+}
+
+bool buildReplyPath(uint8_t out_path_len, const uint8_t* out_path, uint8_t* out, size_t cap, size_t* written) {
+  if (written != nullptr) *written = 0;
+  if (out_path == nullptr || out == nullptr) return false;
+  if (out_path_len == 0xFF || !validPathLen(out_path_len)) return false;
+  const uint8_t hash_size = (uint8_t)((out_path_len >> 6) + 1);
+  const uint8_t hops      = (uint8_t)(out_path_len & 63);
+  const size_t  bytes     = (size_t)hops * hash_size;
+  if (1 + bytes > cap) return false;
+  out[0] = out_path_len;   // hash mode in the top two bits, hop count in the low six
+  for (uint8_t i = 0; i < hops; ++i) {
+    memcpy(&out[1 + (size_t)i * hash_size], &out_path[(size_t)(hops - 1 - i) * hash_size], hash_size);
+  }
+  if (written != nullptr) *written = 1 + bytes;
+  return true;
+}
+
+size_t buildAnonRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
+                        const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint8_t anon_type,
+                        const uint8_t* out_path, uint8_t out_path_len, uint8_t* out, size_t cap) {
+  if (dest_pub == nullptr || secret == nullptr || out_path == nullptr || out == nullptr) return 0;
+  if (out_path_len == 0xFF || !validPathLen(out_path_len)) return 0;   // never flood an anonymous request
+  uint8_t reply_path[1 + meshcore::kMaxPath];
+  size_t  reply_len = 0;
+  if (!buildReplyPath(out_path_len, out_path, reply_path, sizeof(reply_path), &reply_len)) return 0;
+
+  // temp = tag(4) | anon_type(1) | reply-path-len(1) | reply-path (MyMesh.cpp:147-182).
+  uint8_t temp[4 + 1 + 1 + meshcore::kMaxPath];
+  if (5 + reply_len > sizeof(temp)) return 0;
+  putLe32(temp, tag);
+  temp[4] = anon_type;
+  memcpy(&temp[5], reply_path, reply_len);
+  const size_t temp_len = 5 + reply_len;
+
+  uint8_t sealed[meshcore::kMaxPayload];
+  const size_t sealed_len = meshcore::sealPayload(secret, sealed, sizeof(sealed), temp, temp_len);
+  if (sealed_len == 0) return 0;
+
+  const uint8_t header = (uint8_t)(kRouteDirect | (kTypeAnonReq << 2));
+  size_t path_bytes = 0;
+  const size_t at = writeRoute(out, cap, header, out_path, out_path_len, &path_bytes);
+  if (at == 0) return 0;
+  const size_t need = at + 1 + kPubKeyBytes + sealed_len;
+  if (need > cap || need > 2 + path_bytes + meshcore::kMaxPayload) return 0;
+  size_t o = at;
+  out[o++] = dest_pub[0];
+  memcpy(&out[o], self.pub, kPubKeyBytes);
+  o += kPubKeyBytes;
   memcpy(&out[o], sealed, sealed_len);
   return o + sealed_len;
 }

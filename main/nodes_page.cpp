@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "chrome.h"
+#include "chat_page.h"     // S556: drawChatSheet / SheetLine, the app's ONE sheet look
 #include "chat_meta.h"       // S525: signalText / signalDbmFromSnrX10, the ONE dBm label for OUR reading
 #include "emoji_sheet.h"     // S529 M4: the picker over the search bar
 #include "launcher_page.h"   // drawText* / textBaseline
@@ -23,6 +24,11 @@ namespace {
 
 constexpr int kNodesRowH = 48;   // two lines: name, then "direct" / "path 4". The preview's 7 rows at 800x480.
 constexpr int kPaneGap   = 8;
+
+// S556: the visible Ping sheet rows, copied out of the shared PingResult one at a time (the page's 16 KB main
+// task stack never holds the whole result). File-scope like the Map page's sheet buffers.
+om::ui::RxSheetLine g_ping_rows[om::ui::kRxSheetMaxRows];
+SheetLine           g_ping_lines[om::ui::kRxSheetMaxRows];
 
 const char* typeName(uint8_t type) {
     switch (type) {
@@ -320,9 +326,27 @@ void drawNodes(Screen& s, const NodesView& v) {
         drawText(s, Face::Body, rx, kv_y + 48, "f: favourite. DM from the menu or the Chat page.", kDimmer);
     }
 
-    // S514/EST-455: the node menu, drawn over the page (a dither scrim + bottom sheet, the confirm sheet's
-    // house style). It belongs to the FOCUSED row: a toggle re-sorts the list and moves the focus with the node.
-    if (v.menu_open && v.order_count > 0 && v.store != nullptr) {
+    // S556: the ONE repeater Ping sheet (same rows and look as the Map page's): drawn over the page while the
+    // Ping engine fills it, with the 8 visible rows scrolled by v.ping_scroll. It replaces the node menu.
+    if (v.ping != nullptr && v.ping_total > 0) {
+        int n = v.ping_total - v.ping_scroll;
+        if (n > om::ui::kRxSheetMaxRows) n = om::ui::kRxSheetMaxRows;
+        if (n < 0) n = 0;
+        for (int i = 0; i < n; ++i) {
+            om::ui::RxSheetLine row;
+            if (!rptr::pingSheetLineAt(*v.ping, v.ping_scroll + i, &row)) {
+                row = om::ui::RxSheetLine();
+            }
+            g_ping_rows[i] = row;
+            g_ping_lines[i].label   = g_ping_rows[i].label;
+            g_ping_lines[i].value   = g_ping_rows[i].value;
+            g_ping_lines[i].dim     = g_ping_rows[i].dim;
+            g_ping_lines[i].focused = false;
+        }
+        char title[40];
+        snprintf(title, sizeof(title), "%s", v.ping->name[0] != '\0' ? v.ping->name : "Ping");
+        drawChatSheet(s, title, "ping", g_ping_lines, n, 12, 56, 26);
+    } else if (v.menu_open && v.order_count > 0 && v.store != nullptr) {
         const mc::Contact& c = v.store->c[v.order[v.focused >= 0 && v.focused < v.order_count ? v.focused : 0]];
         drawNodeMenu(s, c, v.menu_focus, v.now, v.menu_ping_pending, v.menu_trace_pending, v.trace);
     } else if (v.trace != nullptr) {
@@ -354,6 +378,14 @@ void drawNodes(Screen& s, const NodesView& v) {
     if (v.picker != nullptr && v.picker->open) {
         drawEmojiSheet(s, *v.picker);
         drawEmojiHintBar(s, tm::Page::Nodes);
+    } else if (v.ping != nullptr && v.ping_total > 0) {
+        // S556: the Ping sheet is modal; a result longer than the 8-row window adds up/dn scroll.
+        static const HintItem hints_ping_scroll[] = {{"up/dn", "scroll"}, {"esc", "back"}};
+        static const HintItem hints_ping_esc[]    = {{"esc", "back"}};
+        if (v.ping_scrollable)
+            drawHintBar(s, tm::Page::Nodes, hints_ping_scroll, 2);
+        else
+            drawHintBar(s, tm::Page::Nodes, hints_ping_esc, 1);
     } else if (v.menu_open)
         drawHintBar(s, tm::Page::Nodes, hints_menu, 3);
     else if (v.search_focused)

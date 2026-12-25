@@ -3089,6 +3089,9 @@ extern "C" void app_main(void) {
     static int  node_menu_focus = 0;
     // S514/EST-456: the last trace's hop list stays up until Esc or another node is traced.
     static bool node_trace_shown = false;
+    // S556: the shared repeater Ping sheet, opened from this page's node menu (same engine/sheet as the Map).
+    static bool node_ping_open   = false;
+    static int  node_ping_scroll = 0;
     static int  node_menu_index = -1;
     // S515/EST-461: the NEW contact's frozen order + the ack dwell. `nodes_frozen` is a snapshot of STORE rows
     // taken when the page OPENS (so an acked row keeps its place until the user leaves), and `nodes_ack` is the
@@ -3190,8 +3193,9 @@ extern "C" void app_main(void) {
     bool     map_menu_open    = false;
     int      map_menu_focus   = 0;
     int      map_menu_count   = 0;
-    int      map_sheet        = 0;       // 0 = none, 1 = hop list, 2 = Details
+    int      map_sheet        = 0;       // 0 = none, 1 = hop list, 2 = Details, 3 = Ping
     int      map_sheet_count  = 0;
+    int      map_sheet_scroll = 0;       // S556: first visible Ping-sheet row (Up/Down)
     uint32_t map_menu_fp      = 0;
     int      map_menu_sender  = -1;      // the unique positioned sender, -1 = none
     // S527 rA: the NODES row's menu names its node by KEY (the row can move under it). These are only read
@@ -3504,6 +3508,10 @@ extern "C" void app_main(void) {
         node_menu_open  = false;
         node_menu_focus = 0;
         node_menu_index = -1;
+        // S556: leaving the page also closes the Ping sheet and stops it waiting (same rule as the Map panel).
+        if (node_ping_open) om::rptrlink::pingCancel();
+        node_ping_open   = false;
+        node_ping_scroll = 0;
     };
     auto openNodesPage = [&]() {
         g_nodes_list = true;
@@ -4051,6 +4059,21 @@ extern "C" void app_main(void) {
             static om::ops::TraceView trace_view;
             nv.trace = nullptr;
             if (node_trace_shown && om::mc::nodeTraceResult(&trace_view)) nv.trace = &trace_view;
+            // S556: the ONE repeater Ping sheet. Snapshot under the link lock into static storage (the main
+            // task's stack never holds the full result), clamp the scroll, and let drawNodes draw the shared rows.
+            static om::rptr::PingResult node_ping_view;
+            nv.ping = nullptr;
+            if (node_ping_open) {
+                om::rptrlink::pingSnapshot(&node_ping_view);
+                const int total = om::rptr::pingSheetLineCount(node_ping_view);
+                const int max_scroll = total > om::ui::kRxSheetMaxRows ? total - om::ui::kRxSheetMaxRows : 0;
+                if (node_ping_scroll < 0) node_ping_scroll = 0;
+                if (node_ping_scroll > max_scroll) node_ping_scroll = max_scroll;
+                nv.ping            = &node_ping_view;
+                nv.ping_scroll     = node_ping_scroll;
+                nv.ping_total      = total;
+                nv.ping_scrollable = max_scroll > 0;
+            }
             const uint32_t now = om::time_source::epochNow();
             nv.focused         = nodes_focus;
             nv.now             = now;
@@ -5264,32 +5287,29 @@ extern "C" void app_main(void) {
         mv.menu_rows     = map_menu_rows;
         snprintf(mv.menu_title, sizeof(mv.menu_title), "%s", map_menu_title);
         snprintf(mv.menu_sub, sizeof(mv.menu_sub), "%s", map_menu_sub);
-        // S527 rA: the PING sheet reads the link's slot once per frame (pending -> answer -> timeout) and
-        // points the map at the answer's own rx row when the reply came over a path.
-        mv.ping_fp = 0;
+        // S556: the ONE Ping sheet fills from the shared engine AS ANSWERS ARRIVE. The full result can be longer
+        // than the 8 rows kRxSheetMaxRows holds, so map_sheet_scroll picks the visible window (Up/Down).
+        mv.ping_fp       = 0;
+        mv.sheet_scrollable = false;
         if (map_sheet == 3) {
-            om::rptr::PingSheet ps;
-            char              pname[40] = "";
-            {
-                om::rptrlink::lock();
-                const om::rptrlink::PingState& p = om::rptrlink::ping();
-                ps.pending    = p.pending;
-                ps.answered   = p.answered;
-                ps.timed_out  = p.timed_out;
-                ps.uptimeSec  = p.status.uptimeSec;
-                ps.battMv     = p.status.battMv;
-                ps.haveSignal = p.have_signal;
-                ps.signalDbm  = p.signal_dbm;
-                ps.haveRtt    = p.have_rtt;
-                ps.rttMs      = p.rtt_ms;
-                ps.hops       = p.hops;
-                if (p.answered && p.hops > 0) mv.ping_fp = p.fp;
-                snprintf(pname, sizeof(pname), "%s", p.name);
-                om::rptrlink::unlock();
+            static om::rptr::PingResult pr;   // static: never 3 KB on the main task's 16 KB stack
+            om::rptrlink::pingSnapshot(&pr);
+            const int total = om::rptr::pingSheetLineCount(pr);
+            const int max_scroll = total > om::ui::kRxSheetMaxRows ? total - om::ui::kRxSheetMaxRows : 0;
+            if (map_sheet_scroll < 0) map_sheet_scroll = 0;
+            if (map_sheet_scroll > max_scroll) map_sheet_scroll = max_scroll;
+            const int visible = total - map_sheet_scroll > om::ui::kRxSheetMaxRows
+                                    ? om::ui::kRxSheetMaxRows
+                                    : (total - map_sheet_scroll > 0 ? total - map_sheet_scroll : 0);
+            for (int i = 0; i < visible; ++i) {
+                if (!om::rptr::pingSheetLineAt(pr, map_sheet_scroll + i, &map_sheet_lines[i])) {
+                    map_sheet_lines[i] = om::ui::RxSheetLine();
+                }
             }
-            map_sheet_count = om::rptr::pingSheetLines(ps, map_sheet_lines, om::ui::kRxSheetMaxRows);
-            snprintf(map_sheet_title, sizeof(map_sheet_title), "%s", pname[0] != '\0' ? pname : "Ping");
-            snprintf(map_sheet_sub, sizeof(map_sheet_sub), "%s", "status request");
+            map_sheet_count = visible;
+            mv.sheet_scrollable = max_scroll > 0;
+            snprintf(map_sheet_title, sizeof(map_sheet_title), "%s", pr.name[0] != '\0' ? pr.name : "Ping");
+            snprintf(map_sheet_sub, sizeof(map_sheet_sub), "%s", "ping");
         }
         mv.sheet         = map_sheet;
         mv.sheet_count   = map_sheet == 0 ? 0 : map_sheet_count;
@@ -5443,6 +5463,7 @@ extern "C" void app_main(void) {
         }
         map_menu_open = false;
         map_sheet     = 0;
+        map_sheet_scroll = 0;
         map_pos_popup = false;
         map_pick      = true;
         map_pick_return_settings = from_settings;
@@ -8897,6 +8918,7 @@ extern "C" void app_main(void) {
                         else snprintf(map_sheet_sub, sizeof(map_sheet_sub), "%d hops, nearest sender first",
                                       (int)hp.count);
                         map_sheet = 1;
+                        map_sheet_scroll = 0;
                         return true;
                     };
 
@@ -8932,6 +8954,7 @@ extern "C" void app_main(void) {
                         snprintf(map_sheet_sub, sizeof(map_sheet_sub), "%s \xC2\xB7 %s", d.heard,
                                  d.from[0] != '\0' ? d.from : "unknown");
                         map_sheet = 2;
+                        map_sheet_scroll = 0;
                         return true;
                     };
 
@@ -8983,11 +9006,24 @@ extern "C" void app_main(void) {
                     } else if (map_sheet != 0) {
                         // S524 r8: a sheet closes back to the menu, never straight to the list.
                         if (k == tm::Key::Esc) {
-                            // S527 rA: Esc leaves the PING sheet and stops waiting. A late answer finds no
-                            // slot and is dropped (one log line in rptr_link).
+                            // S556: Esc leaves the PING sheet and stops waiting. The log says it; the packets
+                            // already queued cannot be recalled and late answers are dropped there.
                             if (map_sheet == 3) om::rptrlink::pingCancel();
-                            map_sheet = 0;
+                            map_sheet        = 0;
+                            map_sheet_scroll = 0;
                             map_menu_open = true;
+                            handled = true;
+                            dirty   = true;
+                        } else if (map_sheet == 3 && (k == tm::Key::Up || k == tm::Key::Down)) {
+                            // S556: the Ping sheet scrolls: count the rows the full result needs, then move the
+                            // 8-row window by one (clamped at both ends, no wrap).
+                            static om::rptr::PingResult pr;
+                            om::rptrlink::pingSnapshot(&pr);
+                            const int total = om::rptr::pingSheetLineCount(pr);
+                            const int max_scroll = total > om::ui::kRxSheetMaxRows ? total - om::ui::kRxSheetMaxRows : 0;
+                            map_sheet_scroll += (k == tm::Key::Down ? 1 : -1);
+                            if (map_sheet_scroll < 0) map_sheet_scroll = 0;
+                            if (map_sheet_scroll > max_scroll) map_sheet_scroll = max_scroll;
                             handled = true;
                             dirty   = true;
                         } else {
@@ -9042,19 +9078,19 @@ extern "C" void app_main(void) {
                                         break;
                                     case om::ui::RxMenuAction::Ping:
                                         if (map_menu_nodes) {
-                                            if (om::rptrlink::pingActive()) {
+                                            if (om::rptrlink::pingActive() || om::mc::nodePingActive()) {
                                                 om::ui::noticeSet("Ping already running", 3000);
                                             } else {
                                                 char who[40];
                                                 snprintf(who, sizeof(who), "%s",
                                                          map_menu_title[0] != '\0' ? map_menu_title : "repeater");
                                                 if (om::rptrlink::pingStart(map_menu_node_pub, who)) {
-                                                    map_menu_open  = false;
-                                                    map_sheet      = 3;   // the link's pending/answered/timeout sheet
+                                                    map_menu_open   = false;
+                                                    map_sheet       = 3;   // the shared Ping engine's sheet
                                                     map_sheet_count = 0;
+                                                    map_sheet_scroll = 0;
                                                     snprintf(map_sheet_title, sizeof(map_sheet_title), "%s", who);
-                                                    snprintf(map_sheet_sub, sizeof(map_sheet_sub), "%s",
-                                                             "status request");
+                                                    snprintf(map_sheet_sub, sizeof(map_sheet_sub), "%s", "ping");
                                                 } else {
                                                     om::ui::noticeSet("Ping not sent (radio busy)", 3000);
                                                 }
@@ -9165,6 +9201,7 @@ extern "C" void app_main(void) {
                                 map_nodes_sel_valid = false;
                                 if (map_sheet == 3) om::rptrlink::pingCancel();   // closing the panel stops a ping
                                 map_sheet      = 0;
+                                map_sheet_scroll = 0;
                                 handled = true;
                                 dirty   = true;
                                 break;
@@ -9472,6 +9509,24 @@ extern "C" void app_main(void) {
 
                     if (tm::is_symbol(k)) {
                         handled = false;   // the core's page switch wins
+                    } else if (node_ping_open) {
+                        // S556: the Ping sheet is modal: Esc stops waiting and closes it (the log says the packets
+                        // already sent cannot be recalled); Up/Down scroll when the result is longer than 8 rows.
+                        handled = true;
+                        dirty   = true;
+                        if (k == tm::Key::Esc) {
+                            om::rptrlink::pingCancel();
+                            node_ping_open   = false;
+                            node_ping_scroll = 0;
+                        } else if (k == tm::Key::Up || k == tm::Key::Down) {
+                            static om::rptr::PingResult pr;
+                            om::rptrlink::pingSnapshot(&pr);
+                            const int total = om::rptr::pingSheetLineCount(pr);
+                            const int max_scroll = total > om::ui::kRxSheetMaxRows ? total - om::ui::kRxSheetMaxRows : 0;
+                            node_ping_scroll += (k == tm::Key::Down ? 1 : -1);
+                            if (node_ping_scroll < 0) node_ping_scroll = 0;
+                            if (node_ping_scroll > max_scroll) node_ping_scroll = max_scroll;
+                        }
                     } else if (node_trace_shown && k == tm::Key::Esc) {
                         // S514/EST-456: the trace result is a sheet of its own; Esc closes it before anything
                         // else on the page sees the key.
@@ -9601,16 +9656,42 @@ extern "C" void app_main(void) {
                                     node_menu_index = -1;
                                     break;
                                 case om::ui::NodeAction::Ping: {
-                                    // S514/EST-456: the sheet STAYS UP so the row can say "waiting..."; the
-                                    // notice carries the L2's words and the packet goes through the radio task.
+                                    // S556: a REPEATER runs the ONE new Ping engine and opens the shared sheet
+                                    // here (the Nodes page owns its own sheet, the same rows the Map draws).
+                                    // Non-repeaters (including room servers) keep today's single status request.
                                     uint8_t pub[32];
                                     if (nodeMenuPub(pub)) {
-                                        const bool ok = om::mc::nodePing(pub);
-                                        om::ops::PingJob pj;
-                                        om::mc::nodePingJob(&pj);
-                                        char text[64];
-                                        om::ops::pingText(text, sizeof(text), pj);
-                                        om::ui::noticeSet(ok ? text : "Ping: send failed", 3000);
+                                        uint8_t ctype = 0;
+                                        char    cname[40] = "";
+                                        {
+                                            om::mc::StoreLock      lck;
+                                            om::mc::ContactStore&  cs  = om::mc::contacts();
+                                            const int              idx = om::mc::contactsFind(cs, pub);
+                                            if (idx >= 0) {
+                                                ctype = cs.c[idx].type;
+                                                snprintf(cname, sizeof(cname), "%s", cs.c[idx].name);
+                                            }
+                                        }
+                                        if (om::rptrlink::pingActive() || om::mc::nodePingActive()) {
+                                            om::ui::noticeSet("Ping already running", 3000);
+                                        } else if (ctype == om::rptr::kAdvTypeRepeater) {
+                                            if (om::rptrlink::pingStart(pub, cname[0] ? cname : "repeater")) {
+                                                node_menu_open   = false;
+                                                node_menu_index  = -1;
+                                                node_ping_open   = true;
+                                                node_ping_scroll = 0;
+                                                node_trace_shown = false;
+                                            } else {
+                                                om::ui::noticeSet("Ping not sent (radio busy)", 3000);
+                                            }
+                                        } else {
+                                            const bool ok = om::mc::nodePing(pub);
+                                            om::ops::PingJob pj;
+                                            om::mc::nodePingJob(&pj);
+                                            char text[64];
+                                            om::ops::pingText(text, sizeof(text), pj);
+                                            om::ui::noticeSet(ok ? text : "Ping: send failed", 3000);
+                                        }
                                     }
                                     break;
                                 }

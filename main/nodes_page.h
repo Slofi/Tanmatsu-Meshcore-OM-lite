@@ -14,6 +14,7 @@
 #include "mc_store.h"
 #include "node_ops.h"    // S514/EST-456: the node menu's Ping/Trace result view
 #include "node_view.h"   // S515/EST-465: the All / Radio / Archive filter
+#include "rptr_ping.h"   // S556: the shared repeater Ping result sheet
 #include "screen.h"
 
 namespace om {
@@ -59,6 +60,12 @@ struct NodesView {
     bool menu_ping_pending  = false;
     bool menu_trace_pending = false;
     const ops::TraceView* trace = nullptr;
+    // S556: the ONE repeater Ping sheet (same rows as the Map page's sheet). Non-null replaces the menu/trace
+    // while it is open; `ping_scroll` is its first visible row and `ping_total` the full row count.
+    const rptr::PingResult* ping = nullptr;
+    int  ping_scroll     = 0;
+    int  ping_total      = 0;
+    bool ping_scrollable = false;
 
     // chrome
     const char* clock = "--:--:--";

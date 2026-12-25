@@ -208,7 +208,8 @@ void testK8KeysHelp() {
     CHECK(hasKeyHelp("CHAT LIST", "Open channel 1 to 8", "1-8"));
     CHECK(hasKeyHelp("CHAT LIST", "Region picker (channel card)", "R"));
     CHECK(hasKeyHelp("OPEN CHAT", "Select the newest message", "Up"));
-    CHECK(hasKeyHelp("MAP", "Hop list, Details, Ping: back", "Esc"));
+    CHECK(hasKeyHelp("MAP", "Hop list, Details: back", "Esc"));
+    CHECK(hasKeyHelp("MAP", "Ping sheet: scroll / back", "Up / Down / Esc"));
     CHECK(hasKeyHelp("MAP", "Position source (GPS / pick)", "p"));
     CHECK(hasKeyHelp("SETTINGS", "Brightness and TX power rows", "Left / Right / + / -"));
     // S555: the manual tells the truth about the own page key and the diamond in Settings.
