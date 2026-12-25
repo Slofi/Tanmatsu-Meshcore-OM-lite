@@ -762,6 +762,6 @@ constexpr bool advertScheduleDue(uint32_t interval_s, uint32_t elapsed_s, bool e
 // longer called cut; the parent picker clamps its focus; the dotted map leg is clipped exactly in step space to
 // the map rect expanded by 2 px with a per-pixel guard and a phase advance of the leg's full step count;
 // the Forget sheet and its notice name the same repeater.
-constexpr const char* kAppVersion = "157";   // v157 (Claude, S556): the v156 scan's bug batch (rounds F1-F4, F6) + Ping password entry (F5). v156: repeater Ping on ANY repeater (guest login, status, telemetry, neighbours, owner info, anonymous owner/regions on a direct route, out-and-back trace; round S556-A)
+constexpr const char* kAppVersion = "158";   // v158 (Claude, S556): bug sweep of v157 fixed (F7: a restarted Ping waits out the earlier login, rename + leave-warning fixes) + Ping waits like RPTR Manage (F8). v157: the v156 scan's bug batch (rounds F1-F4, F6) + Ping password entry (F5). v156: repeater Ping on ANY repeater (guest login, status, telemetry, neighbours, owner info, anonymous owner/regions on a direct route, out-and-back trace; round S556-A)
 
 }  // namespace tm
