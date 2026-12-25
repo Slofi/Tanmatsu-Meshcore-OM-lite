@@ -358,6 +358,34 @@ inline bool pingShouldSaveTypedPassword(PingPasswordSource source, bool loginOk,
   return source == PingPasswordSource::Typed && loginOk && rememberOn;
 }
 
+// S556 F7-1: LOGIN_OK carries no request tag (examples/simple_repeater/MyMesh.cpp:135-144), so an answer
+// can only be credited to a login that could have produced it. Remember, per repeater key, when the last
+// login was sent and how long its wait was; a restarted Ping's Login step stays in Send until that earlier
+// login's wait window has passed, and only then sends its own login.
+constexpr int kPingLoginHistoryKeys = 8;
+struct PingLoginHistory {
+  struct Entry {
+    uint8_t  key[meshcore::kPubKeyBytes] = {};
+    uint32_t sentMs = 0;
+    uint32_t waitMs = 0;
+    bool     used   = false;
+  };
+  Entry entries[kPingLoginHistoryKeys];
+  // Record a login that actually went on the air. `waitMs` is that login's own answer window.
+  void noteSent(const uint8_t key[meshcore::kPubKeyBytes], uint32_t nowMs, uint32_t waitMs);
+  // True when an earlier login to `key` is still inside its wait window at `nowMs`; *untilMs (optional)
+  // receives the absolute monotonic ms when that window ends.
+  bool holdAt(const uint8_t key[meshcore::kPubKeyBytes], uint32_t nowMs, uint32_t* untilMs = nullptr) const;
+};
+
+constexpr const char* kPingWaitingEarlierLogin = "Waiting for the earlier login to time out";
+// S556 F7-1: the notice when the Password restart could not start the new Ping. If an empty entry had
+// already cleared the saved record, the user is told that too (clear-on-empty is the confirmed choice).
+inline const char* pingRestartFailNotice(bool passwordCleared) {
+  return passwordCleared ? "Saved password cleared; Ping not sent (radio busy)"
+                         : "Ping not sent (radio busy)";
+}
+
 struct PingConfig {
   uint8_t  key[meshcore::kPubKeyBytes] = {};
   char     name[40]                    = "";
@@ -398,6 +426,8 @@ struct PingResult {
   uint8_t  stepIndex  = 0;       // 1-based
   uint8_t  stepTotal  = 0;
   char     stepText[16] = "";
+  // S556 F7-1: the restarted Ping's Login step is in Send waiting for the earlier login's window to pass.
+  bool     waitEarlierLogin = false;
 
   // 1. Login
   bool     loginTried      = false;
@@ -499,6 +529,10 @@ class PingMachine {
   void noteSent(uint32_t tag, uint32_t nowMs);
   void noteSendFailed(uint32_t nowMs);
 
+  // S556 F7-1: true while the Login step must stay in Send because an earlier login to this key may still
+  // be answered. Updates result().waitEarlierLogin for the sheet. False once the window has passed.
+  bool heldForEarlierLogin(uint32_t nowMs);
+
   // Replies. Each returns true only when it was for the step that is waiting.
   bool onLoginReply(const LoginAnswer& a, int signalDbm, bool haveSignal, uint32_t nowMs);
   bool onStatusReply(const Status& s, uint32_t nowMs);
@@ -550,6 +584,11 @@ class PingMachine {
   PingStep   cancelled_step_ = PingStep::Idle;
   uint32_t   cancelled_tag_ = 0;
   uint32_t   attempt_sent_ms_ = 0;
+  // S556 F7-1: per-key login send history, kept across reset()/start() so a restarted Ping still knows
+  // when the cancelled Ping's login window ends.
+  PingLoginHistory login_history_;
+  bool       login_held_ = false;
+  uint32_t   login_hold_until_ = 0;
 };
 
 // ---------------------------------------------------------------------------------------------- sheet rows

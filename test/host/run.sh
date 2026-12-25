@@ -106,11 +106,13 @@ REPAINT="$(mktemp /tmp/tm-repaint.XXXXXX)"
 SCREENIDLE="$(mktemp /tmp/tm-screen-idle.XXXXXX)"
 TASKSTOP="$(mktemp /tmp/tm-task-stop.XXXXXX)"
 F3TEST="$(mktemp /tmp/tm-s556-f3.XXXXXX)"
+SWEEPRESTART="$(mktemp /tmp/tm-sweep-restart.XXXXXX)"
+SWEEPOUTBOX="$(mktemp /tmp/tm-sweep-outbox.XXXXXX)"
 RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$REGIONS" "$GPS" "$SPLASH" "$WELCOME" "$S552K" "$REPAINT" "$SCREENIDLE" "$TASKSTOP" "$F3TEST" "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$PING" "$PINGASAN" "$F1" "$F2" "$F2ASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$POSS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$CHATSIZE" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$REGIONS" "$GPS" "$SPLASH" "$WELCOME" "$S552K" "$REPAINT" "$SCREENIDLE" "$TASKSTOP" "$F3TEST" "$SWEEPRESTART" "$SWEEPOUTBOX" "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$PING" "$PINGASAN" "$F1" "$F2" "$F2ASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$POSS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$CHATSIZE" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -148,6 +150,14 @@ trap 'rm -f "$REGIONS" "$GPS" "$SPLASH" "$WELCOME" "$S552K" "$REPAINT" "$SCREENI
     ../../core/msg_outbox.cpp \
     -o "$OUTBOX"
 "$OUTBOX"
+
+# S556 F7-4: one split channel message (1 part in the TX queue, parts 2-3 in the outbox) is ONE message
+# not sent yet; a split DM's remaining parts are not channel messages and are reported with the DM.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
+    test_sweep_outbox_count.cpp \
+    ../../core/msg_outbox.cpp ../../core/tx_queue.cpp \
+    -o "$SWEEPOUTBOX"
+"$SWEEPOUTBOX"
 
 # The clock's rules (S502): boundaries only, because a wrong decision there fails silently on the mesh.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -588,6 +598,19 @@ ASAN_OPTIONS=detect_leaks=1 "$NODEOPSASAN"
     -lmbedcrypto \
     -o "$PINGASAN"
 ASAN_OPTIONS=detect_leaks=1 "$PINGASAN"
+
+# S556 F7-1: a restarted Ping (Password action) must not accept the cancelled Ping's late LOGIN_OK; its
+# Login step stays in Send (sheet says so) until the earlier login's wait window passes, then its own
+# answer is accepted. Also pins the "saved password cleared; Ping not sent" notice.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core -I ../../core/ed25519 \
+    test_sweep_restart.cpp \
+    ../../core/rptr_ping.cpp ../../core/rptr_model.cpp ../../core/rptr_wire.cpp \
+    ../../core/chat_meta.cpp ../../core/mc_store.cpp ../../core/clock.cpp \
+    ../../core/mc_wire.cpp ../../core/mc_crypto_psa.cpp ../../core/mc_identity.cpp ../../core/mc_dm.cpp \
+    "$ED"/*.o \
+    -lmbedcrypto \
+    -o "$SWEEPRESTART"
+"$SWEEPRESTART"
 
 # S556 round F2: the repeater Ping / Trace / HEARD fixes. Sealed 13-byte LOGIN_OK in its 16-byte block and
 # the status answer that must NOT pass as login (B-1/B-10); complete-only out-and-back TRACE with partial

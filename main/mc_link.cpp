@@ -2766,11 +2766,11 @@ static int doAdvert(const TxRequest& req) {
     return sent > 0 ? (int)n : -1;
 }
 
-bool queueText(size_t i, const char* text) {
+bool queueText(size_t i, const char* text, bool outbox_part) {
     if (i >= g_set.count || text == nullptr || g_tx_lock == nullptr) return false;
     if (i > 0xFF) return false;   // the request carries a uint8 channel; a longer table is not a message
     xSemaphoreTake(g_tx_lock, portMAX_DELAY);
-    const bool   ok    = g_txq.pushText((uint8_t)i, g_node_name, text);
+    const bool   ok    = g_txq.pushText((uint8_t)i, g_node_name, text, outbox_part);
     const size_t depth = g_txq.size();
     xSemaphoreGive(g_tx_lock);
     if (!ok) ESP_LOGW(TAG, "tx: the send queue is full (%d waiting); the text was NOT queued", (int)depth);
@@ -2949,7 +2949,8 @@ static om::mc::Outbox g_outbox;
 
 static bool outboxPush(void* ctx, bool dm, uint8_t channel, const uint8_t peer[32], const char* text) {
     (void)ctx;
-    return dm ? queueDm(peer, text) : queueText((size_t)channel, text);
+    // S556 F7-4: a channel split part is tagged so the goodbye/confirm count sees one message, not its parts.
+    return dm ? queueDm(peer, text) : queueText((size_t)channel, text, true);
 }
 
 bool outboxBeginChannel(size_t channel, const char* const* parts, int count) {
@@ -3010,20 +3011,23 @@ bool outboxDraining() { return om::mc::outboxDraining(g_outbox); }
 int  outboxSendingPart() { return om::mc::outboxSendingPart(g_outbox); }
 int  outboxPartCount() { return om::mc::outboxPartCount(g_outbox); }
 
-// S556 A-B6 / F1b: the two counts for the goodbye/confirm screens. The radio task keeps running during the
-// power-off hold, so each count is read under its own lock. g_outbox belongs to the main task
+// S556 A-B6 / F1b / F7-4: the two counts for the goodbye/confirm screens. The radio task keeps running during
+// the power-off hold, so each count is read under its own lock. g_outbox belongs to the main task
 // (outboxBegin/outboxTick), which is also the only caller of these functions.
-//   unsentMessageCount() = channel texts still in the TX queue + outbox parts not handed over ("not sent yet")
-//   unconfirmedDmCount() = pending DMs in the table, already transmitted or not, waiting for ACK/timeout
-//                          ("not confirmed yet")
+//   unsentMessageCount() = single channel messages still in the TX queue + the draining split outbox as ONE
+//                          message ("not sent yet"); a DM outbox is not a channel message
+//   unconfirmedDmCount() = pending DMs in the table, already transmitted or not, waiting for ACK/timeout; a
+//                          draining DM outbox counts as one DM when no pending entry already stands for it
 int unsentMessageCount() {
-    int tx_texts = 0;
+    int tx_plain = 0;
+    int tx_outbox = 0;
     if (g_tx_lock != nullptr) {
         xSemaphoreTake(g_tx_lock, portMAX_DELAY);
-        tx_texts = (int)g_txq.textCount();
+        tx_plain = (int)g_txq.plainTextCount();
+        tx_outbox = (int)g_txq.outboxTextCount();
         xSemaphoreGive(g_tx_lock);
     }
-    return om::mc::unsentMessageCount(tx_texts, om::mc::outboxRemaining(g_outbox));
+    return om::mc::unsentMessageCount(tx_plain, tx_outbox, g_outbox);
 }
 
 int unconfirmedDmCount() {
@@ -3033,7 +3037,7 @@ int unconfirmedDmCount() {
         dm_pending = meshcore::dmPendingCount(g_dm_pending);
         xSemaphoreGive(g_dm_lock);
     }
-    return om::mc::unconfirmedDmCount(dm_pending);
+    return om::mc::unconfirmedDmCount(dm_pending, g_outbox);
 }
 
 // S552 M3b: cooperative Stop of OM Lite (the mc half). Unsent session work is dropped so a later Start does
@@ -3295,14 +3299,21 @@ void serviceRequests() {
         g_channels_reload = false;
         const meshcore::ChannelSet before = g_set;   // S556 E-B1: what the slot-keyed stores were keyed to
         loadChannels();
-        // S556 D-B6: the reload now carries the new labels, so no rename is pending any more.
-        for (int i = 0; i < kPendingRenames; ++i) g_pending_renames[i].used = false;
         // S556 E-B1: a removal compacts the slots. Follow each channel by its 16-byte key: its messages,
         // unread/seen point and log-id tables move with it; the removed channel's RAM lines are dropped while its
         // history file stays on the card, as the confirm sheet says. New slots start clean.
         size_t dropped = 0;
         {
             StoreLock l;
+            // S556 F7-2: the main task reads and writes g_pending_renames under StoreLock, so the clear takes
+            // the same lock. Keep an entry only while the reloaded table still carries its OLD label for that
+            // hash (loadChannels read NVS before the rename was committed: the next reload settles it). Once the
+            // old label is gone the rename has landed OR a later rename superseded it (Claude, S556 review: an
+            // A->B entry kept after A->B->C would later send a channel renamed back to "A" into B's file).
+            for (int i = 0; i < kPendingRenames; ++i) {
+                PendingRename& p = g_pending_renames[i];
+                if (p.used && meshcore::pendingRenameSettled(g_set, p.hash, p.old_name)) p.used = false;
+            }
             int slot_map[kMaxChannels];
             channelSlotMap(before, g_set, slot_map);
             dropped = channelSlotsRemap(g_messages, g_read, slot_map);

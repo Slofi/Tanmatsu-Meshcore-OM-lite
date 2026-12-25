@@ -95,6 +95,9 @@ if "clearSettingsSubState" not in transition:
 # ---- C-B4 / C-B5 / C-B7: Nodes sheets are modal, wired and one level per own-key press ----------------
 idle = block("auto idleBlockersNow = [&]() {", "return b;")
 require_all("C-B5: idleBlockersNow popup list", idle, ["node_menu_open", "node_trace_shown", "node_ping_open"])
+# S556 F7-5: the RPTR Ping sheet is a sheet too, so auto-off must pause while it is open (like Nodes/Map).
+if "g_rptr_ping_open" not in idle:
+    fails.append("F7-5: idleBlockersNow popup list omits g_rptr_ping_open (RPTR Ping sheet can auto-off)")
 
 qblock = block("tm::keyshelp::HelpKeyOwners own;", "keysHelpShortcutAllowed(own)")
 require_all("C-B5: '?' HelpKeyOwners", qblock, ["node_menu_open", "node_trace_shown", "node_ping_open"])

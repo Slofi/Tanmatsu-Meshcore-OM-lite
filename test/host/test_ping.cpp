@@ -973,14 +973,16 @@ static void testMachineCancelAndLateAnswers() {
   CHECK(pingSheetLineCount(m.result()) >= 0);
 
   // Cancel while waiting for a tag-bearing status answer: only its own tag matches.
-  CHECK(m.start(cfg, 2000));
-  m.noteSent(1, 2000);
-  CHECK(m.onLoginReply(okLogin(true), -70, true, 2100));
-  m.noteSent(0xABCD, 2100);
-  m.cancel(2200);
-  CHECK(m.cancelledMatches(false, 0xABCD));
-  CHECK(!m.cancelledMatches(false, 0xABCE));
-  CHECK(!m.cancelledMatches(true, 0xABCD));
+  // S556 F7-1: a fresh machine here (the cancelled Ping's login window still holds this key on `m`).
+  PingMachine m2;
+  CHECK(m2.start(cfg, 2000));
+  m2.noteSent(1, 2000);
+  CHECK(m2.onLoginReply(okLogin(true), -70, true, 2100));
+  m2.noteSent(0xABCD, 2100);
+  m2.cancel(2200);
+  CHECK(m2.cancelledMatches(false, 0xABCD));
+  CHECK(!m2.cancelledMatches(false, 0xABCE));
+  CHECK(!m2.cancelledMatches(true, 0xABCD));
 }
 
 static void testMachineAnonLimitAndNoAnonOnFlood() {

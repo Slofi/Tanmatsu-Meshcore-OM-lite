@@ -92,6 +92,7 @@ struct PingDevice {
     bool              cancelLogged = false;
     bool              lateLogged   = false;
     bool              waitingSessionLogin = false;   // S556 B-9: logged once while the Manage login holds the key
+    bool              waitingEarlierLogin = false;   // S556 F7-1: logged once while the restarted Ping's login holds
 };
 PingDevice s_ping;
 uint32_t  s_pingSerial = 0;
@@ -515,6 +516,19 @@ inline const uint8_t* rootPathOrNull(bool known, const uint8_t* route) { return 
 void sendPingStepLocked(uint32_t now) {
     if (s_ping.machine.phase() != rptr::PingPhase::Send) return;
     const rptr::PingStep step = s_ping.machine.step();
+
+    // S556 F7-1: LOGIN_OK has no request tag (MyMesh.cpp:135-144), so a restarted Ping's Login step stays in
+    // Send until the earlier login to this key can no longer answer. Otherwise the old answer would be
+    // credited to the new Ping and could save a typed, untested password. The sheet shows the wait row.
+    if (step == rptr::PingStep::Login && s_ping.machine.heldForEarlierLogin(now)) {
+        if (!s_ping.waitingEarlierLogin) {
+            s_ping.waitingEarlierLogin = true;
+            ESP_LOGI("rptr", "ping %.20s: login waits for the earlier login to time out",
+                     s_ping.machine.result().name);
+        }
+        return;
+    }
+    if (step == rptr::PingStep::Login) s_ping.waitingEarlierLogin = false;
 
     // S556 B-9: LOGIN_OK has no request tag, so the Ping's Login step must not go on the air while the
     // RPTR Manage session is logging in to the SAME repeater. Stay in Send and retry on the next tick.
@@ -1419,6 +1433,7 @@ bool pingStartImplEx(const uint8_t pub[meshcore::kPubKeyBytes], const char* name
     s_ping.cancelLogged = false;
     s_ping.lateLogged   = false;
     s_ping.waitingSessionLogin = false;
+    s_ping.waitingEarlierLogin = false;
     ++s_pingSerial;
     unlock();
     memset(pw, 0, sizeof(pw));
@@ -1465,7 +1480,8 @@ bool pingStartFoundByKey(const uint8_t* prefix6) {
 // typed source, and saved only after LOGIN_OK when Remember passwords is On. The new Ping goes through the
 // same step machine as pingStart, so B-9's session-login serialisation still applies (the Login step waits
 // while RPTR Manage is logging in to the same key). False when no Ping target exists or nodePing is active.
-bool pingRestartWithPassword(const char* password) {
+bool pingRestartWithPassword(const char* password, bool* passwordCleared) {
+    if (passwordCleared != nullptr) *passwordCleared = false;
     uint8_t key[meshcore::kPubKeyBytes] = {};
     char    name[40] = "";
     bool    have = false;
@@ -1487,6 +1503,9 @@ bool pingRestartWithPassword(const char* password) {
     rptr::passwordFilter(password, filtered, sizeof(filtered));
     bool cleared = false;
     if (filtered[0] == '\0') cleared = forgetPasswordByKey(key);
+    // S556 F7-1: clear-on-empty is the user's confirmed choice and stays; report it even if the start below
+    // fails, so the UI can say the saved password WAS cleared.
+    if (passwordCleared != nullptr) *passwordCleared = cleared;
     const bool ok = pingStartImplEx(key, name, false, filtered, true, cleared);
     memset(filtered, 0, sizeof(filtered));
     return ok;

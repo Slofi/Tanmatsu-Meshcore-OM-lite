@@ -458,6 +458,51 @@ void test_scope_cleanup() {
   CHECK_STR(text, "default");
 }
 
+// S556 F7-2: the radio task clears a pending rename only when the reloaded table carries its new label
+// for that hash, so a rename committed after loadChannels read NVS is not lost.
+void test_channel_label_loaded() {
+  meshcore::ChannelSet s{};
+  uint8_t a[16] = {1}, b[16] = {2}, c[16] = {3};
+  CHECK(meshcore::channelsAdd(s, a, "Alpha"));
+  CHECK(meshcore::channelsAdd(s, b, "Beta"));
+  CHECK(meshcore::channelsAdd(s, c, "Gamma"));
+  // Force two channels to share the 1-byte hash: the label, not just the hash, decides.
+  s.ch[0].hash = 0x11;
+  s.ch[1].hash = 0x22;
+  s.ch[2].hash = 0x11;
+  CHECK(meshcore::channelLabelLoaded(s, 0x11, "Alpha"));
+  CHECK(meshcore::channelLabelLoaded(s, 0x11, "Gamma"));
+  CHECK(meshcore::channelLabelLoaded(s, 0x22, "Beta"));
+  CHECK(!meshcore::channelLabelLoaded(s, 0x11, "Beta"));    // same label, wrong hash
+  CHECK(!meshcore::channelLabelLoaded(s, 0x22, "Alpha"));   // wrong hash for that label
+  CHECK(!meshcore::channelLabelLoaded(s, 0x11, "alpha"));   // exact loaded label (FAT case is F7-3)
+  CHECK(!meshcore::channelLabelLoaded(s, 0x11, "OldName")); // that label is not loaded
+  CHECK(!meshcore::channelLabelLoaded(s, 0x11, nullptr));
+  meshcore::ChannelSet empty{};
+  CHECK(!meshcore::channelLabelLoaded(empty, 0x11, "Alpha"));
+}
+
+// S556 F7-2 (Claude review): when a pending rename entry may be cleared by the radio task's reload.
+void test_pending_rename_settled() {
+  meshcore::ChannelSet s{};
+  uint8_t a[16] = {1};
+  CHECK(meshcore::channelsAdd(s, a, "A"));
+  s.ch[0].hash = 0x11;
+  // The reload read NVS BEFORE the A->B commit: the old label is still loaded, the entry must stay.
+  CHECK(!meshcore::pendingRenameSettled(s, 0x11, "A"));
+  // The reload carries B: the A->B entry is settled.
+  snprintf(s.ch[0].name, sizeof(s.ch[0].name), "%s", "B");
+  CHECK(meshcore::pendingRenameSettled(s, 0x11, "A"));
+  // A->B then B->C inside one reload window, and the reload carries C: BOTH entries are settled (the A->B
+  // entry must not survive, or a later rename back to "A" would send A's lines into B's file).
+  snprintf(s.ch[0].name, sizeof(s.ch[0].name), "%s", "C");
+  CHECK(meshcore::pendingRenameSettled(s, 0x11, "A"));
+  CHECK(meshcore::pendingRenameSettled(s, 0x11, "B"));
+  // The channel was removed: nothing carries the old label, the entry is settled.
+  meshcore::ChannelSet empty{};
+  CHECK(meshcore::pendingRenameSettled(empty, 0x11, "A"));
+}
+
 }  // namespace
 
 int main() {
@@ -467,6 +512,8 @@ int main() {
   test_duplicate();
   test_rewrite_plan();
   test_scope_cleanup();
+  test_channel_label_loaded();
+  test_pending_rename_settled();
 
   printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
