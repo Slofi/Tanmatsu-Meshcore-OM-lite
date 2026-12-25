@@ -3347,7 +3347,8 @@ extern "C" void app_main(void) {
             switch (g_chat_field) {
                 case ChatField::Tag:
                     sv.sub_hint = "One #, no spaces; A-Z becomes a-z. 30 characters maximum";
-                    sv.sub_max  = meshcore::kChannelTagMax;
+                    // S556 C-B9: 30 typed bytes; the canonicaliser adds the leading '#' inside the 31-byte cap.
+                    sv.sub_max  = meshcore::kChannelTagMax - 1;
                     break;
                 case ChatField::KeyB64:
                     sv.sub_hint = "Base64 of 16 bytes; spaces are ignored, = ends the text";
@@ -3538,15 +3539,18 @@ extern "C" void app_main(void) {
     };
     auto fieldMax = [](ChatField f) -> size_t {
         switch (f) {
-            case ChatField::Tag:         return meshcore::kChannelTagMax;
+            case ChatField::Tag:         return meshcore::kChannelTagMax - 1;   // S556 C-B9: '#' is added
             case ChatField::KeyB64:      return 64;
             case ChatField::ScopeRegion: return meshcore::kScopeNameMax;
             default:                     return tm::kNodeNameMaxBytes;
         }
     };
+    // S556 C-B1: the blanket `u > 0x7E` refusal is gone. A MeshCore node/channel name, a hashtag and a
+    // region name are UTF-8 (core/settings.h:604-618; channel_admin.h; channel_scope.h); Base64 stays
+    // ASCII through its own rule. Each byte of the typed sequence is checked by the field's own rule.
     auto fieldAllows = [](ChatField f, char c) -> bool {
         const unsigned char u = (unsigned char)c;
-        if (u < 0x20 || u > 0x7E) return false;
+        if (u < 0x20 || u == 0x7F) return false;
         switch (f) {
             case ChatField::Tag:         return true;   // the normaliser removes '#' and spaces, lowercases A-Z
             case ChatField::KeyB64:      return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') ||
@@ -3555,6 +3559,55 @@ extern "C" void app_main(void) {
             case ChatField::ScopeRegion: return u == '#' || u == ' ' || meshcore::scopeNameChar(c);
             default:                     return tm::nodeNameCharAllowed(c);
         }
+    };
+    // The whole UTF-8 sequence must pass the field's own rule before any byte is inserted.
+    auto fieldAllowsText = [&](ChatField f, const char* utf8, char ascii) -> bool {
+        if (utf8 != nullptr && utf8[0] != '\0') {
+            for (const char* p = utf8; *p != '\0'; ++p)
+                if (!fieldAllows(f, *p)) return false;
+            return true;
+        }
+        return fieldAllows(f, ascii);
+    };
+    // S556 C-B1: the RPTR shared editor's per-row rule. Name is MeshCore UTF-8 (cliName); Owner info is
+    // free UTF-8 text (cliOwner); Position, every numeric row and the Admin password stay printable ASCII.
+    auto rptrSetAllows = [](int row, char c) -> bool {
+        const unsigned char u = (unsigned char)c;
+        if (row == (int)om::rptr::SetRow::Name) return tm::nodeNameCharAllowed(c);
+        if (row == (int)om::rptr::SetRow::Owner) return u >= 0x20 && u != 0x7F;
+        return u >= 0x20 && u <= 0x7E;
+    };
+    auto rptrAllowsKey = [&](int row, const char* utf8, char ascii) -> bool {
+        if (utf8 != nullptr && utf8[0] != '\0') {
+            for (const char* p = utf8; *p != '\0'; ++p)
+                if (!rptrSetAllows(row, *p)) return false;
+            return true;
+        }
+        return rptrSetAllows(row, ascii);
+    };
+    // The same per-row byte cap the protocol enforces (Name 23 while sharing the position else 31, Owner
+    // 119, Admin password 15; the numeric rows keep the buffer and refuse on Enter's range check).
+    auto rptrRowMax = [](int row) -> size_t {
+        if (row == (int)om::rptr::SetRow::AdminPassword) return (size_t)om::rptr::kPasswordMax;
+        if (row == (int)om::rptr::SetRow::Name) {
+            om::rptrlink::lock();
+            const bool shared = om::rptrlink::settings().positionOk();
+            om::rptrlink::unlock();
+            return shared ? (size_t)om::rptr::kNameSharedMax : (size_t)om::rptr::kNameMax;
+        }
+        if (row == (int)om::rptr::SetRow::Owner) return (size_t)om::rptr::kOwnerMax;
+        return sizeof(g_rptr_set_text) - 1;
+    };
+    // A keyboard may send a non-ASCII code point whose base key is ASCII; a field whose protocol is ASCII
+    // (frequency, numeric rows, passwords) must refuse that whole key, not insert its base letter.
+    auto typedAsciiKey = [](const char* utf8, char ascii) -> char {
+        if (utf8 != nullptr && utf8[0] != '\0') {
+            if (utf8[1] != '\0') return '\0';
+            const unsigned char u = (unsigned char)utf8[0];
+            return (u >= 0x20 && u <= 0x7E) ? (char)u : '\0';
+        }
+        const unsigned char u = (unsigned char)ascii;
+        return (u >= 0x20 && u <= 0x7E) ? ascii : '\0';
     };
     auto applyChatField = [&]() {
         switch (g_chat_field) {
@@ -4661,7 +4714,8 @@ extern "C" void app_main(void) {
                     om::ui::ChatRowView& row  = cv.rows[slot];
                     const uint32_t       unread = om::mc::unreadForChannel(msgs, rs, (uint8_t)i);
                     total += (int)unread;
-                    snprintf(row.left, sizeof(row.left), "%u", (unsigned)(unread > 9 ? 9 : unread));
+                    // S556 C-B11: 1..99 exact, 99+ above (the L2's badgeText rule).
+                    om::mc::unreadBadgeText(unread, row.left, sizeof(row.left));
                     row.title = om::mc::channelName((size_t)i);
                     const om::mc::ChannelSummary sum = om::mc::channelSummary(msgs, (uint8_t)i);
                     static char previews[om::ui::kChatRows][kChatPreview];
@@ -4683,14 +4737,15 @@ extern "C" void app_main(void) {
                                                 sizeof(row.right));
                     }
                 }
-                cv.unread_total = total;
 
                 // S513/EST-434: the DM column. Threads come newest first from the store (item 3); the card is the
                 // name (or the 8-hex prefix while a restored thread has no name), unread badge, the newest text
                 // and its LOCAL HH:MM.
                 om::mc::ContactStore& cs  = om::mc::contacts();
                 om::mc::DmRing&       dmr = om::mc::dmThreads();
-                static char dm_titles[om::ui::kChatRows][20];
+                // S556 C-B10: the full contact-name width (kNameBytes); drawTextClipped does the width clip
+                // with an ellipsis, never through a UTF-8 sequence.
+                static char dm_titles[om::ui::kChatRows][om::mc::kNameBytes];
                 static char dm_previews[om::ui::kChatRows][kChatPreview];
                 om::mc::DmSummary dsums[om::ui::kChatRows];
                 const size_t      dn = om::mc::dmThreadSummaries(dmr, cs, dsums, om::ui::kChatRows);
@@ -4708,10 +4763,13 @@ extern "C" void app_main(void) {
                     snprintf(dm_previews[i], kChatPreview, "%s", dsums[i].text[0] ? dsums[i].text : "no messages yet");
                     row.body   = dm_previews[i];
                     row.unread = dsums[i].unread > 0;
-                    snprintf(row.left, sizeof(row.left), "%u", (unsigned)(dsums[i].unread > 9 ? 9 : dsums[i].unread));
+                    om::mc::unreadBadgeText(dsums[i].unread, row.left, sizeof(row.left));
+                    // S556 C-B8: the head's "N unread" counts DMs too, like the cards and the status icon.
+                    total += (int)dsums[i].unread;
                     om::time_source::hhmmOf(dsums[i].ts ? dsums[i].ts : om::time_source::epochNow(), row.right,
                                             sizeof(row.right));
                 }
+                cv.unread_total = total;
 
                 // The card columns: the channels the store gave us, and the DM threads above.
                 // The scroll is decided HERE, with the page's own grid (chatCardGrid), so the drawer and this
@@ -5325,7 +5383,8 @@ extern "C" void app_main(void) {
     auto saveMapLastView = [&](bool leaving) {
         if (!om::maplink::ready() || !g_sd_mounted) return;   // nothing on screen to remember
         if (map_wx < 0 || map_wy < 0) return;
-        if (om::map::startPositionFromStored(om::maplink::mapStartPosition(), true) != om::map::kStartLast) return;
+        // S556 D-B9: ALWAYS remember where the Map was left, whatever Start position is selected now, so
+        // choosing "Last position" later opens where the map was left instead of having saved nothing.
         const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
         if (!om::map::lastPositionWriteDue(leaving, map_view_changed, now_ms, map_last_write_ms)) return;
         // S531: a HALF step is saved as the WHOLE level below it (14.5 -> 14), with the top-left converted to that
@@ -5425,7 +5484,7 @@ extern "C" void app_main(void) {
         b.popup = settings_frame.confirmOpen() || leave_confirm_open || g_emoji_picker.open ||
                   g_radio_pick_kind != RadioPickKind::None ||
                   (pg == tm::Page::Settings && settings_frame.subPage()) ||
-                  (pg == tm::Page::Nodes && (node_menu_open || node_trace_shown)) ||
+                  (pg == tm::Page::Nodes && (node_menu_open || node_trace_shown || node_ping_open)) ||
                   (pg == tm::Page::Chat && (chat_menu_open || chat_info_open)) ||
                   (pg == tm::Page::Map && (map_menu_open || map_sheet != 0 || map_pos_popup)) ||
                   g_rptr_region_pick || g_rptr_region_menu || g_rptr_region_parent_pick ||
@@ -5510,6 +5569,23 @@ extern "C" void app_main(void) {
     // `page` is why the guard is first: OM Lite owns five pages, and one page's level must not close another's.
     g_om_lite.onTop = +[](tm::Core& core, tm::Page page) -> bool {
         if (page == tm::Page::Nodes) {
+            // S556 C-B7: the Ping sheet, the trace sheet and the node menu are inner levels, closed one
+            // press each WITHOUT moving the row box (so the loop's ack cannot clear another node's dot).
+            if (node_ping_open) {
+                om::rptrlink::pingCancel();
+                node_ping_open   = false;
+                node_ping_scroll = 0;
+                return true;
+            }
+            if (node_trace_shown) {
+                node_trace_shown = false;
+                return true;
+            }
+            if (node_menu_open) {
+                node_menu_open  = false;
+                node_menu_index = -1;
+                return true;
+            }
             tm::ListTop top;
             top.inner = nodes_bar;
             top.row   = nodes_focus;
@@ -5617,11 +5693,17 @@ extern "C" void app_main(void) {
             if (g_settings_frame->subPage()) {
                 g_settings_frame->closeSubPage();
                 g_keys_help_sub    = false;
+                g_keys_help_from_shortcut = false;
                 g_sound_sub        = false;
+                g_sound_preview_id = kNoSoundPreview;
+                g_sound_preview_row = -1;
                 g_nodes_list       = false;
                 g_chat_sub         = ChatSub::None;
                 g_chat_field       = ChatField::None;
                 g_chat_channel     = -1;
+                g_radio_sub        = RadioSub::None;        // S556 C-B3
+                g_radio_freq_edit  = false;
+                g_radio_pick_kind  = RadioPickKind::None;
                 return true;
             }
             int count = 0;
@@ -5674,6 +5756,33 @@ extern "C" void app_main(void) {
         dirty = true;
     };
 
+    // S556 C-B3: one place to drop EVERY Settings sub-page / picker flag. Only one of them may be live, and
+    // none may outlive the page or sub-page that raised it (the old openSettings reset only a few, so a stale
+    // sound/radio/frequency/picker flag won over Keys & shortcuts and blocked '?' and auto-off on other pages).
+    auto clearSettingsSubState = [&]() {
+        g_nodes_list = false;
+        g_nodes_sub_focus = -1;
+        g_nodes_sub_scroll = 0;
+        g_chat_sub = ChatSub::None;
+        g_chat_field = ChatField::None;
+        g_chat_channel = -1;
+        g_keys_help_sub = false;
+        g_keys_help_from_shortcut = false;
+        g_keys_help_focus = -1;
+        g_keys_help_scroll = 0;
+        g_sound_sub = false;
+        g_sound_preview_id = kNoSoundPreview;
+        g_sound_preview_row = -1;
+        g_radio_sub = RadioSub::None;
+        g_radio_freq_edit = false;
+        g_radio_pick_kind = RadioPickKind::None;
+        g_radio_pick_focus = 0;
+        g_radio_pick_scroll = 0;
+        settings_draft[0] = '\0';
+        settings_draft_len = 0;
+        settings_draft_cursor = 0;
+    };
+
     // EST-445/EST-448: the one way into Settings, reached by the DIAMOND from any page (S516/EST-478; the
     // old comma is gone). The tab and SECTION come from the registry
     // (core/settings.h::settingsTargetForPage): an OM Lite page lands on the OM Lite tab at that page's
@@ -5685,19 +5794,9 @@ extern "C" void app_main(void) {
         const tm::SettingsTarget target = tm::settingsTargetForPage(core.registry(), from);
         settings_frame.reset(target.tab, settings_tab_count);
         settings_frame.setBodyHeight(om::ui::kSetBodyH);
-        settings_draft[0] = '\0';
-        settings_draft_len = 0;
-        settings_draft_cursor = 0;
-        // A previous visit may have ended on a list sub-page; the frame's depth is reset above, and these
-        // flags must not outlive it (S514/EST-447: the NODES list has its own flag, like the CHAT pages).
-        g_nodes_list = false;
-        g_chat_sub   = ChatSub::None;
-        g_chat_field = ChatField::None;
-        g_chat_channel = -1;
-        g_keys_help_sub = false;   // S552 K8
-        g_keys_help_from_shortcut = false;
-        g_keys_help_focus = -1;
-        g_keys_help_scroll = 0;
+        // A previous visit may have ended on a list sub-page or an open picker; the frame's depth is reset
+        // above, and every Settings sub-page flag must not outlive it (S556 C-B3).
+        clearSettingsSubState();
         if (!cards[0].running) {
             const tm::StartResult r = core.start("om-lite");
             ESP_LOGI(TAG, "settings: start om-lite: code=%d busy=%s", (int)r.code, tm::resource_name(r.busy));
@@ -5735,8 +5834,11 @@ extern "C" void app_main(void) {
         g_keys_help_return        = from;
         int sn = 0;
         const tm::SettingsSection* ss = keysHelpSections(&sn);
-        g_keys_help_focus  = tm::settingsFirstFocusable(ss, sn);
-        g_keys_help_scroll = 0;
+        // S556 C-I1: '?' lands on the current page's group; the Settings row still opens at PAGE KEYS.
+        const int group = shortcut ? tm::keyshelp::keysHelpGroupForPage(from) : 0;
+        g_keys_help_focus  = tm::settingsFirstFocusableInSection(ss, sn, group);
+        if (g_keys_help_focus < 0) g_keys_help_focus = tm::settingsFirstFocusable(ss, sn);
+        g_keys_help_scroll = tm::settingsScrollToSection(ss, sn, group, om::ui::kSetSubBodyH);
         dirty              = true;
     };
     // S530 P4: key handlers resolve the focused row with rptrFocusRow() (by the full 6-byte row key)
@@ -6286,7 +6388,9 @@ extern "C" void app_main(void) {
         TickType_t wait = g_screen_power.heldDown()
                               ? pdMS_TO_TICKS(20)
                               : (trace_frame ? pdMS_TO_TICKS(50)
-                                             : (om::maplink::busy() ? pdMS_TO_TICKS(30) : pdMS_TO_TICKS(250)));
+                                             : ((om::maplink::busy() && !g_screen_power.off)
+                                                    ? pdMS_TO_TICKS(30)
+                                                    : pdMS_TO_TICKS(250)));
         // S533 rR (R4): a split message's next part is due 1.8 s after the previous hand-over. Wake often enough
         // that the gap is 1.8 s on the wire, not 1.8 s + a 250 ms poll.
         if (om::mc::outboxDraining() && wait > pdMS_TO_TICKS(50)) wait = pdMS_TO_TICKS(50);
@@ -6453,7 +6557,7 @@ extern "C" void app_main(void) {
                 }
                 if (page_now == tm::Page::Nodes) {
                     own.search = nodes_bar;
-                    own.sheet  = node_menu_open || node_trace_shown;
+                    own.sheet  = node_menu_open || node_trace_shown || node_ping_open;   // S556 C-B5
                 }
                 if (page_now == tm::Page::Map) {
                     own.pick_mode = map_pick;
@@ -6613,14 +6717,16 @@ extern "C" void app_main(void) {
                         if (k == tm::Key::Esc) {
                             chatLeaveOpen();   // no pop-up left to close: today's Esc
                         } else if (k == tm::Key::Up || k == tm::Key::Down) {
-                            if (chat_mention_count > 0) {
+                            // S556 C-B2: the highlight only moves while the pop-up is VISIBLE. After Esc closed
+                            // it, arrows do nothing; Enter below leaves the mention with the text as typed.
+                            if (chat_mention_pick && chat_mention_count > 0) {
                                 chat_mention_focus += (k == tm::Key::Up ? -1 : 1);
                                 if (chat_mention_focus < 0) chat_mention_focus = 0;
                                 if (chat_mention_focus >= chat_mention_count)
                                     chat_mention_focus = chat_mention_count - 1;
                             }
                         } else if (k == tm::Key::Enter) {
-                            if (chat_mention_count > 0) {
+                            if (chat_mention_pick && chat_mention_count > 0) {
                                 int focus = chat_mention_focus;
                                 if (focus < 0) focus = 0;
                                 if (focus >= chat_mention_count) focus = chat_mention_count - 1;
@@ -6638,7 +6744,8 @@ extern "C" void app_main(void) {
                                     chat_notice_until_us = esp_timer_get_time() + 3 * 1000 * 1000;
                                 }
                             } else {
-                                om::ui::mentionLeave(&chat_mention);   // no suggestion = Right arrow
+                                // S556 C-B2: no visible suggestion = leave the mention, keep the typed text.
+                                om::ui::mentionLeave(&chat_mention);
                                 chat_mention_pick = false;
                             }
                         } else if (k == tm::Key::Right) {
@@ -6652,9 +6759,16 @@ extern "C" void app_main(void) {
                             else
                                 chat_mention_pick = false;
                         } else if (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD) {
-                            const char c = (char)ev.args_keyboard.ascii;
+                            // S556 C-B1: the BSP hands the whole UTF-8 sequence in utf8[] (Alt_R+c -> "č");
+                            // ascii is only the base key. Insert the WHOLE sequence before the auto ']'.
+                            const char*             ins = ev.args_keyboard.utf8;
+                            const char              c   = (char)ev.args_keyboard.ascii;
                             const om::ui::MentionType r =
-                                om::ui::mentionTypeChar(composer, &composer_len, sizeof(composer), &chat_mention, c);
+                                (ins[0] != '\0')
+                                    ? om::ui::mentionTypeUtf8(composer, &composer_len, sizeof(composer),
+                                                              &chat_mention, ins)
+                                    : om::ui::mentionTypeChar(composer, &composer_len, sizeof(composer),
+                                                              &chat_mention, c);
                             composer_cursor = composer_len;
                             if (r == om::ui::MentionType::Inserted)
                                 mentionPickRefresh();
@@ -6912,12 +7026,16 @@ extern "C" void app_main(void) {
                                 } else {
                                     om::ui::noticeSet("Region: 1-30 chars, letters/digits - $ #", 3000);
                                 }
-                            } else if (is_char && fieldAllows(ChatField::ScopeRegion, ch)) {
-                                om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
-                                                  settings_draft_cursor};
-                                if (om::text::insertChar(de, ch, meshcore::kScopeNameMax)) {
-                                    settings_draft_len    = de.len;
-                                    settings_draft_cursor = de.cursor;
+                            } else if (is_char) {
+                                // S556 C-B1: the whole BSP UTF-8 sequence (Alt_R+c -> "č"), not only ascii.
+                                const char* ins = ev.args_keyboard.utf8;
+                                if (fieldAllowsText(ChatField::ScopeRegion, ins, ch)) {
+                                    om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
+                                                      settings_draft_cursor};
+                                    if (om::text::insertTyped(de, ins, ch, meshcore::kScopeNameMax)) {
+                                        settings_draft_len    = de.len;
+                                        settings_draft_cursor = de.cursor;
+                                    }
                                 }
                             }
                         }
@@ -7126,15 +7244,15 @@ extern "C" void app_main(void) {
                     // S514/EST-453: RPTR part 1. The page has three levels (list -> login -> status); the link owns
                     // the radio and NVS, this branch only feeds it keys and moves the cursor.
                     if (tm::is_symbol(k)) {
-                        // S529 I2: a page switch also closes the Saved login sheet, so the password does not
-                        // outlive its glass even on that path.
-                        if (settings_frame.confirmOpen() &&
-                            g_confirm_target == ConfirmTarget::RptrSavedLogin) {
-                            settings_frame.cancelConfirm();
-                            clearRptrSavedLoginPassword();
-                            dirty = true;
+                        // S556 C-B6: the confirm sheet owns every key, page keys included. A page key with a
+                        // confirm open does nothing; the sheet's own Esc cancels it (and clears the saved-login
+                        // password). Without a sheet the core's page switch wins.
+                        if (settings_frame.confirmOpen()) {
+                            handled = true;
+                            dirty   = true;
+                        } else {
+                            handled = false;
                         }
-                        handled = false;   // the core's page switch wins
                     } else {
                         handled = true;
                         const bool is_char = (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD);
@@ -7339,11 +7457,16 @@ extern "C" void app_main(void) {
                                     snprintf(g_rptr_note, sizeof(g_rptr_note), "not sent (no key or radio busy)");
                                 }
                                 dirty = true;
-                            } else if (is_char && om::rptr::passwordChar(ch) &&
-                                       om::text::insertChar(pw, ch, (size_t)om::rptr::kPasswordMax)) {
-                                g_rptr_pw_len    = pw.len;
-                                g_rptr_pw_cursor = pw.cursor;
-                                dirty = true;
+                            } else if (is_char) {
+                                // S556 C-B1: the login password stays printable ASCII; a non-ASCII base-key
+                                // combination is refused rather than inserting the wrong base letter.
+                                const char ac = typedAsciiKey(ev.args_keyboard.utf8, ch);
+                                if (ac != '\0' && om::rptr::passwordChar(ac) &&
+                                    om::text::insertChar(pw, ac, (size_t)om::rptr::kPasswordMax)) {
+                                    g_rptr_pw_len    = pw.len;
+                                    g_rptr_pw_cursor = pw.cursor;
+                                    dirty = true;
+                                }
                             }
                         } else {
                             // EST-470 item 3: the status view's SETTINGS rows. Enter edits (the shared text
@@ -7661,8 +7784,25 @@ extern "C" void app_main(void) {
                                         g_rptr_region_parent_focus = 0;
                                         g_rptr_region_parent_pick  = true;
                                     }
-                                } else if (is_char && ch >= 0x20 && ch <= 0x7E) {
-                                    if (om::text::insertChar(te, ch, sizeof(g_rptr_region_name) - 1)) {
+                                } else if (is_char) {
+                                    // S556 C-B1: the region alphabet is bytes >= 'A' (upstream takes uint8_t),
+                                    // so the whole UTF-8 sequence is inserted; control bytes stay refused and
+                                    // regionNameValid decides on Enter.
+                                    const char* ins = ev.args_keyboard.utf8;
+                                    bool        ok  = true;
+                                    if (ins[0] != '\0') {
+                                        for (const char* p = ins; *p != '\0'; ++p) {
+                                            const unsigned char u = (unsigned char)*p;
+                                            if (u < 0x20 || u == 0x7F) {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        const unsigned char u = (unsigned char)ch;
+                                        ok = u >= 0x20 && u != 0x7F;
+                                    }
+                                    if (ok && om::text::insertTyped(te, ins, ch, (size_t)om::rptr::kRegionNameMax)) {
                                         g_rptr_region_name_len    = te.len;
                                         g_rptr_region_name_cursor = te.cursor;
                                     }
@@ -7774,13 +7914,11 @@ extern "C" void app_main(void) {
                                                         false);
                                         }
                                     }
-                                } else if (is_char && ch >= 0x20 && ch <= 0x7E) {
-                                    // S526 rE: the password field stops at kPasswordMax; the other text rows
-                                    // keep the buffer's own limit. S526 rG: the insertion is AT THE CURSOR.
-                                    const size_t max_len = row == (int)om::rptr::SetRow::AdminPassword
-                                                               ? (size_t)om::rptr::kPasswordMax
-                                                               : sizeof(g_rptr_set_text) - 1;
-                                    if (om::text::insertChar(te, ch, max_len)) {
+                                } else if (is_char && rptrAllowsKey(row, ev.args_keyboard.utf8, ch)) {
+                                    // S556 C-B1: Name/Owner take the whole BSP UTF-8 sequence under their own
+                                    // rules; Position, numeric rows and the Admin password stay ASCII. S526
+                                    // rG: the insertion is AT THE CURSOR, under the field's own byte cap.
+                                    if (om::text::insertTyped(te, ev.args_keyboard.utf8, ch, rptrRowMax(row))) {
                                         g_rptr_set_text_len = te.len;
                                         g_rptr_set_cursor   = te.cursor;
                                     }
@@ -7891,7 +8029,9 @@ extern "C" void app_main(void) {
                     // a sub-page it returns to the root, at the root it changes nothing. Every OTHER page key
                     // still routes away.
                     const bool own_settings_key = tm::is_settings_key(k);
-                    if (tm::is_symbol(k) && !own_settings_key) {
+                    // S556 C-B6: while a confirm sheet is open it owns every key, page keys included; other
+                    // page keys still route away only when no sheet is up.
+                    if (tm::is_symbol(k) && !own_settings_key && !settings_frame.confirmOpen()) {
                         handled = false;   // the core's page route still wins on another page key
                     } else {
                         handled = true;
@@ -8201,14 +8341,19 @@ extern "C" void app_main(void) {
                                     om::ui::noticeSet("Frequency must be 863-870 or 902-928 MHz", 3500);
                                 }
                                 dirty = true;
-                            } else if (is_char && tm::radioFrequencyDraftAccepts(settings_draft, ch)) {
-                                om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
-                                                  settings_draft_cursor};
-                                if (om::text::insertChar(de, ch, 10)) {
-                                    settings_draft_len    = de.len;
-                                    settings_draft_cursor = de.cursor;
+                            } else if (is_char) {
+                                // S556 C-B1: the frequency field is ASCII digits and one '.', so a non-ASCII
+                                // base-key combination is refused instead of inserting its base digit.
+                                const char ac = typedAsciiKey(ev.args_keyboard.utf8, ch);
+                                if (ac != '\0' && tm::radioFrequencyDraftAccepts(settings_draft, ac)) {
+                                    om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
+                                                      settings_draft_cursor};
+                                    if (om::text::insertChar(de, ac, 10)) {
+                                        settings_draft_len    = de.len;
+                                        settings_draft_cursor = de.cursor;
+                                    }
+                                    dirty = true;
                                 }
-                                dirty = true;
                             }
                         } else if (settings_frame.subPage() && g_chat_field != ChatField::None) {
                             // A chat TEXT page: the shared field, with THAT page's character rules. Esc goes
@@ -8250,12 +8395,17 @@ extern "C" void app_main(void) {
                             } else if (k == tm::Key::Enter) {
                                 applyChatField();
                                 dirty = true;
-                            } else if (is_char && fieldAllows(g_chat_field, ch)) {
-                                om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
-                                                  settings_draft_cursor};
-                                if (om::text::insertChar(de, ch, fieldMax(g_chat_field))) {
-                                    settings_draft_len    = de.len;
-                                    settings_draft_cursor = de.cursor;
+                            } else if (is_char) {
+                                // S556 C-B1: the whole BSP UTF-8 sequence under this field's own rule and
+                                // byte cap (node/channel/tag/region take UTF-8; Base64 stays ASCII).
+                                const char* ins = ev.args_keyboard.utf8;
+                                if (fieldAllowsText(g_chat_field, ins, ch)) {
+                                    om::text::Edit de{settings_draft, sizeof(settings_draft), settings_draft_len,
+                                                      settings_draft_cursor};
+                                    if (om::text::insertTyped(de, ins, ch, fieldMax(g_chat_field))) {
+                                        settings_draft_len    = de.len;
+                                        settings_draft_cursor = de.cursor;
+                                    }
                                 }
                                 dirty = true;
                             }
@@ -9506,8 +9656,16 @@ extern "C" void app_main(void) {
                     // from either half.
                     const bool is_char = (k == tm::Key::Char && ev.type == INPUT_EVENT_TYPE_KEYBOARD);
                     const char ch      = is_char ? (char)ev.args_keyboard.ascii : '\0';
+                    // S556 C-B6: a confirm sheet raised on this page owns every key, page keys included, so
+                    // the own triangle cannot move the box and ack a node behind the question.
+                    const bool nodes_confirm_open =
+                        settings_frame.confirmOpen() &&
+                        (g_confirm_target == ConfirmTarget::RemoveContact ||
+                         g_confirm_target == ConfirmTarget::DeleteEverywhere ||
+                         g_confirm_target == ConfirmTarget::ResetPath ||
+                         g_confirm_target == ConfirmTarget::Advert);
 
-                    if (tm::is_symbol(k)) {
+                    if (tm::is_symbol(k) && !nodes_confirm_open) {
                         handled = false;   // the core's page switch wins
                     } else if (node_ping_open) {
                         // S556: the Ping sheet is modal: Esc stops waiting and closes it (the log says the packets
@@ -9527,12 +9685,12 @@ extern "C" void app_main(void) {
                             if (node_ping_scroll < 0) node_ping_scroll = 0;
                             if (node_ping_scroll > max_scroll) node_ping_scroll = max_scroll;
                         }
-                    } else if (node_trace_shown && k == tm::Key::Esc) {
-                        // S514/EST-456: the trace result is a sheet of its own; Esc closes it before anything
-                        // else on the page sees the key.
-                        node_trace_shown = false;
-                        handled          = true;
-                        dirty            = true;
+                    } else if (node_trace_shown) {
+                        // S556 C-B4: the trace result is modal like the node menu: Esc closes it, every
+                        // other non-page key is swallowed so it can never act on the list behind the sheet.
+                        handled = true;
+                        dirty   = true;
+                        if (k == tm::Key::Esc) node_trace_shown = false;
                     } else if (settings_frame.confirmOpen() &&
                                (g_confirm_target == ConfirmTarget::RemoveContact ||
                                 g_confirm_target == ConfirmTarget::DeleteEverywhere ||
@@ -9933,15 +10091,17 @@ extern "C" void app_main(void) {
                             sendAdvertKind(om::mc::AdvertKind::Flood);
                         else if (ar.event == tm::SettingsEvent::ConfirmAltApplied)
                             sendAdvertKind(om::mc::AdvertKind::Local);
+                    } else if (leave_confirm_open && page_now == tm::Page::Launcher && tm::is_symbol(k)) {
+                        // S556 C-B6: the Launcher's leave sheet owns every key, page keys included; a page
+                        // key must not dismiss the pending Reboot/Power off question and navigate away.
+                        handled = true;
+                        dirty   = true;
                     } else if (tm::is_settings_key(k)) {
                         openSettings(page_now);
                     } else if (tm::is_symbol(k)) {
-                        // S514/EST-455: a page key navigates away, so a node menu left open on this page
-                        // closes with it instead of reappearing on the next visit.
-                        if (page_now == tm::Page::Nodes) {
-                            node_menu_open  = false;
-                            node_menu_index = -1;
-                        }
+                        // S514/EST-455: a page key navigates away; the page-away cleanup below closes any
+                        // sheet that belonged to the page being left (S556 C-B5/C-B6). The page's OWN key
+                        // reaches onTop through core.handleKey, which closes one inner level there.
                         core.handleKey(k);   // the core's route: a module never sees a page key
                         if (core.lastRoute().action == tm::RouteAction::OfferStart) {
                             // S552 M3a: the router never auto-starts a stopped module. Pressing the page key
@@ -10123,6 +10283,29 @@ extern "C" void app_main(void) {
                 g_region_edit_open    = false;
                 g_region_edit_channel = -1;
             }
+            // S556 C-B5: leaving the Nodes page closes its sheets/menu and stops a Ping still waiting (the
+            // packets already sent cannot be recalled; the cancel log says so).
+            if (page_now == tm::Page::Nodes && core.router().current() != tm::Page::Nodes) {
+                if (node_ping_open) om::rptrlink::pingCancel();
+                node_ping_open   = false;
+                node_ping_scroll = 0;
+                node_trace_shown = false;
+                node_menu_open   = false;
+                node_menu_index  = -1;
+            }
+            // S556 C-B3: leaving Settings drops every sub-page / picker flag so none can win over Keys &
+            // shortcuts, block '?' or pause auto-off on the next page.
+            if (page_now == tm::Page::Settings && core.router().current() != tm::Page::Settings) {
+                if (settings_frame.subPage()) settings_frame.closeSubPage();
+                clearSettingsSubState();
+            }
+            // S556 C-B6: a confirm sheet belongs to the page that raised it; if the page changed anyway,
+            // cancel it rather than leaving confirmOpen() true (it would block '?' and auto-off elsewhere).
+            if (page_now != core.router().current() && settings_frame.confirmOpen()) {
+                if (g_confirm_target == ConfirmTarget::RptrSavedLogin) clearRptrSavedLoginPassword();
+                settings_frame.cancelConfirm();
+                dirty = true;
+            }
             // S529 M1: every ENTRY to RPTR starts the LIST at row 0 — focus and the page-local scroll. This
             // catches every door (symbol keys, Launcher, router history) after the switch and before the draw.
             // Map › Manage raises the keep-flag because landing on a named repeater is its whole purpose.
@@ -10152,7 +10335,9 @@ extern "C" void app_main(void) {
         }
 
         // A tile the worker finished: repaint, so the map fills in from the centre out while the keys stay live.
-        if (om::maplink::takeLanded() && core.router().current() == tm::Page::Map) dirty = true;
+        // S556 D-B3: while the screen is off no frame is composed; the wake path sets dirty and redraws.
+        if (!g_screen_power.off && om::maplink::takeLanded() && core.router().current() == tm::Page::Map)
+            dirty = true;
         // S525 r4: the 'p' centre mark lives 2 s; this pass clears it and repaints exactly once.
         if (map_my_centre_until_ms != 0 && core.router().current() == tm::Page::Map) {
             const uint32_t mynow = (uint32_t)(esp_timer_get_time() / 1000);
@@ -10246,12 +10431,17 @@ extern "C" void app_main(void) {
             // "you have not seen this", and you are looking at it (Filip, S502). The seen point on the card moves
             // with it, so after a restart it is still read (S503) — and it only costs a write when it moved.
             // S525: both calls append a seen point to the SD card, so they stop once the goodbye has started.
-            if (!powering_off && chat_open && core.router().current() == tm::Page::Chat) {
+            // S556 D-B4: with the screen OFF nobody is looking at the open chat, so it must not mark new
+            // messages read (the LED keeps blinking and unread survives a power-off while dark). The first
+            // poll after the screen wakes marks them read.
+            if (!powering_off && !g_screen_power.off && chat_open &&
+                core.router().current() == tm::Page::Chat) {
                 if (chat_dm_open) om::mc::noteDmRead(chat_dm_pub);
                 else om::mc::noteChannelRead((uint8_t)chat_focus);
             }
             // S530 P8: at most one SD append per 30 s while a seen point moved; leaving a chat forces it.
-            if (!powering_off) om::mc::flushSeenPoints(false);
+            // S556 D-B4: no seen-point write while the screen is off (power-off flushes on exit).
+            if (!powering_off && !g_screen_power.off) om::mc::flushSeenPoints(false);
             // S502: apply a time the radio task heard (and correct the CH32 RTC / store the floor), then show it.
             // S525: the floor is an NVS write; no NEW write after the goodbye has started.
             char old_source[16];
@@ -10270,9 +10460,10 @@ extern "C" void app_main(void) {
             // NODES tab), and a message landing in the OPEN chat raises no pop-up, so before v130 this poll
             // was what put it on screen. Only pages with nothing time-dependent (Settings) stay quiet.
             {
+                // S556 D-B3: no page work while the screen is off; the wake path repaints the page.
                 const tm::Page live_pg = core.router().current();
-                if (live_pg == tm::Page::Nodes || live_pg == tm::Page::Chat || live_pg == tm::Page::Map ||
-                    live_pg == tm::Page::Rptr)
+                if (!g_screen_power.off && (live_pg == tm::Page::Nodes || live_pg == tm::Page::Chat ||
+                                            live_pg == tm::Page::Map || live_pg == tm::Page::Rptr))
                     dirty = true;
             }
             core.tick();
@@ -10324,8 +10515,10 @@ extern "C" void app_main(void) {
         // position row's job, so the sync waits for map_wx >= 0.
         // S552-Q: while the Position source pop-up owns the Map, do not re-centre behind it; FOLLOW resumes
         // on the next pass after the pop-up closes.
-        if (core.router().current() == tm::Page::Map && !map_pos_popup && map_wx >= 0 && map_wy >= 0 &&
-            mapFollowSync())
+        // S556 D-B3: FOLLOW does not recentre (or queue tile decodes) in the dark; on wake the same compare
+        // sees the movement that happened while dark and recentres once.
+        if (!g_screen_power.off && core.router().current() == tm::Page::Map && !map_pos_popup && map_wx >= 0 &&
+            map_wy >= 0 && mapFollowSync())
             dirty = true;
 
         // S513/EST-437: the contact table's one NVS write, on the MAIN task. The radio task only raised a flag;
@@ -10593,13 +10786,14 @@ extern "C" void app_main(void) {
         // S552-L: decide between the full page path and the status-bar-only strip. A page change, any
         // page-content change, a dark-to-lit wake with no full frame yet, or a missing strip buffer all
         // fall back to the full path; only a status-bar-only change after a full present of THIS page
-        // takes the strip. While the screen is dark the existing "compose the page but do not push it"
-        // rule stays for page-dirty passes.
+        // takes the strip. S556 D-B3: while the screen is dark NOTHING is composed (a dark page would waste
+        // CPU/PSRAM on the map's showView/tile decode for a frame nobody sees); `dirty` stays set and the
+        // power-button wake sets it again, so the first lit pass draws the full page correctly.
         const tm::Page draw_page = core.router().current();
         const om::ui::RepaintMode repaint_mode =
             repaint.decide(dirty, status_dirty, !g_screen_power.off, g_screen.stripsAvailable(), (int)draw_page);
         const bool full_needed =
-            !drain_more && (dirty || repaint_mode == om::ui::RepaintMode::Full);
+            !drain_more && !g_screen_power.off && (dirty || repaint_mode == om::ui::RepaintMode::Full);
         const bool strip_needed = !drain_more && repaint_mode == om::ui::RepaintMode::Strip;
 
         if (full_needed) {

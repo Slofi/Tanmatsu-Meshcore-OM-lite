@@ -77,6 +77,14 @@ inline bool insert(Edit& e, const char* bytes, size_t n, size_t max_len) {
 
 inline bool insertChar(Edit& e, char c, size_t max_len) { return insert(e, &c, 1, max_len); }
 
+// S556 C-B1: insert one typed key the way the chat composer and Nodes search already do — the BSP hands the
+// whole UTF-8 sequence in args_keyboard.utf8 (Alt_R+e -> "é") and only the base key in ascii; when utf8 is
+// empty the plain ASCII key is inserted. The whole sequence is refused when the field cannot hold it.
+inline bool insertTyped(Edit& e, const char* utf8, char ascii, size_t max_len) {
+  if (utf8 != nullptr && utf8[0] != '\0') return insert(e, utf8, strlen(utf8), max_len);
+  return insertChar(e, ascii, max_len);
+}
+
 inline bool backspace(Edit& e) {
   if (e.buf == nullptr || e.cursor == 0) return false;
   const size_t from = prevCodepoint(e.buf, e.cursor);

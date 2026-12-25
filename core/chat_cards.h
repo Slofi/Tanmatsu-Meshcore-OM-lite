@@ -11,6 +11,7 @@
 // cannot take focus" rule is for.
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace om {
@@ -72,6 +73,41 @@ CardFocus cardMoveFocus(CardFocus from, CardMove move, const int* counts, int nc
 // `scroll` out. Clamped to 0..max(0, count - visible), so a short column has nowhere to scroll and the page never
 // scrolls away from content that does not exist.
 int cardScroll(const CardGrid& g, int count, int focused_row, int scroll);
+
+// S556 C-B11: the unread count as the card badge writes it. Ported from the L2's badgeText()
+// (l2-om-lite/src/ui/badge_font.h:55-75, EST-364): 1..99 exactly, "99+" above that, and an empty string for
+// zero. Returns the number of characters written (0..3); the caller's buffer must hold 4 bytes for "99+".
+inline int unreadBadgeText(uint32_t count, char* out, size_t cap) {
+    if (out == nullptr || cap < 2) return 0;
+    if (count == 0) {
+        out[0] = '\0';
+        return 0;
+    }
+    if (count <= 9) {
+        out[0] = (char)('0' + count);
+        out[1] = '\0';
+        return 1;
+    }
+    if (count <= 99) {
+        if (cap < 3) {
+            out[0] = '\0';
+            return 0;
+        }
+        out[0] = (char)('0' + count / 10);
+        out[1] = (char)('0' + count % 10);
+        out[2] = '\0';
+        return 2;
+    }
+    if (cap < 4) {
+        out[0] = '\0';
+        return 0;
+    }
+    out[0] = '9';
+    out[1] = '9';
+    out[2] = '+';
+    out[3] = '\0';
+    return 3;
+}
 
 }  // namespace mc
 }  // namespace om

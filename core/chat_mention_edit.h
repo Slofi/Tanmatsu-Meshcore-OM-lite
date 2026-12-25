@@ -48,6 +48,11 @@ MentionAt mentionTypeAt(char* buf, size_t* len, size_t cap, bool* active);
 enum class MentionType : uint8_t { Ignored = 0, Inserted = 1, SteppedOver = 2 };
 MentionType mentionTypeChar(char* buf, size_t* len, size_t cap, bool* active, char c);
 
+// S556 C-B1: one typed key as the BSP hands it in args_keyboard.utf8 (Alt_R+c -> "\xC4\x8D"). The WHOLE
+// sequence is inserted before the auto ']', or refused whole when the buffer cannot hold it, so a Slovenian
+// letter can never land as half a code point. ']' still steps over, '[' is still ignored.
+MentionType mentionTypeUtf8(char* buf, size_t* len, size_t cap, bool* active, const char* utf8);
+
 // The typed letters, for the picker ("" when the mode is off). Returns the length.
 size_t mentionQuery(const char* buf, size_t len, char* out, size_t cap);
 

@@ -163,7 +163,10 @@ void drawSettings(Screen& s, const SettingsView& v) {
         if (v.sections != nullptr && v.section_count > 0)
             snprintf(right, sizeof(right), "%s", v.sub_title != nullptr ? v.sub_title : "Settings");
         else
-            snprintf(right, sizeof(right), "%s · 1-31 chars", v.sub_title != nullptr ? v.sub_title : "Name");
+            // S556 C-B9: the real byte cap of THIS text page (Frequency 10, Base64 64, Tag 31, Region 30,
+            // Node/channel name 31), never one hard-coded "1-31" for every page.
+            snprintf(right, sizeof(right), "%s · up to %u chars", v.sub_title != nullptr ? v.sub_title : "Name",
+                     (unsigned)v.sub_max);
     } else {
         const int tabs = v.tab_count > 0 ? v.tab_count : 1;
         snprintf(right, sizeof(right), "%s · tab %d of %d",
