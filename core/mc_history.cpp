@@ -351,5 +351,102 @@ void historyFileName(uint8_t hash, const char* name, char* out, size_t cap) {
     snprintf(out, cap, "ch-%02x-%s.log", (unsigned)hash, id);
 }
 
+// S556 D-B2: the tail window read by main/sd_history.cpp always ends at the file's end, so the L2's end-of-file
+// torn-tail rule applies (history_log.h:1453 passes tornOk=true for the tail; :1326 needs an exact end only for
+// an earlier window). Before, comparing st_size with the 32 KB tail length turned tornOk off for every log
+// bigger than the window, and one torn last record made the whole window unreadable.
+int historyTailWindowStart(const uint8_t* data, size_t len) {
+    if (data == nullptr || len == 0) return -1;
+    return om::history::findWindowStart(data, (int)len, true, nullptr);
+}
+
+// S556 D-B1: fwrite() only copies into the stdio buffer; a full or pulled card reports the failure at fflush()
+// or fclose(). The node-file writer already checks all of them (main/mc_link.cpp:688-708); a record is on the
+// card only when the whole write AND the flush AND the close succeeded.
+bool historyAppendFile(const char* path, const uint8_t* rec, int n) {
+    if (path == nullptr || rec == nullptr || n <= 0) return false;
+    FILE* f = fopen(path, "ab");
+    if (f == nullptr) return false;
+    const size_t wrote   = fwrite(rec, 1, (size_t)n, f);
+    const int    flushed = fflush(f);
+    const int    closed  = fclose(f);
+    return wrote == (size_t)n && flushed == 0 && closed == 0;
+}
+
+// S556 D-B6: the card file name is derived from the channel's sanitised label, so a rename that changes the
+// sanitised label changes the path. Both files the app or the L2 can leave (".log" and a rotated ".old") must
+// move with it. A rename that only changes characters sanitizeId maps to '_' keeps the same file name.
+HistoryRenamePlan historyRenamePlan(uint8_t hash, const char* old_name, const char* new_name) {
+    HistoryRenamePlan plan;
+    historyFileName(hash, old_name, plan.from, sizeof(plan.from));
+    historyFileName(hash, new_name, plan.to, sizeof(plan.to));
+    plan.needed = strcmp(plan.from, plan.to) != 0;
+    return plan;
+}
+
+// S556 E-B1: match each old slot to its channel in the reloaded table by the 32-byte secret (16-byte key + zero
+// padding). The label is local and may change; the 1-byte wire hash can collide; the secret is the identity.
+void channelSlotMap(const meshcore::ChannelSet& before, const meshcore::ChannelSet& after,
+                    int out_map[kMaxChannels]) {
+    if (out_map == nullptr) return;
+    for (size_t i = 0; i < kMaxChannels; ++i) out_map[i] = -1;
+    const size_t nb = before.count < kMaxChannels ? before.count : kMaxChannels;
+    const size_t na = after.count < kMaxChannels ? after.count : kMaxChannels;
+    for (size_t i = 0; i < nb; ++i) {
+        for (size_t j = 0; j < na; ++j) {
+            if (memcmp(before.ch[i].secret, after.ch[j].secret, meshcore::kSecretBytes) == 0) {
+                out_map[i] = (int)j;
+                break;
+            }
+        }
+    }
+}
+
+size_t channelSlotsRemap(MessageRing& r, ReadState& rs, const int* map) {
+    if (map == nullptr) return 0;
+    // Unread/seen move with the channel: seen[new] = seen[old], and slots no old channel maps to start at 0.
+    uint32_t seen[kMaxChannels] = {0};
+    for (size_t old = 0; old < kMaxChannels; ++old) {
+        const int to = map[old];
+        if (to >= 0 && (size_t)to < kMaxChannels) seen[to] = rs.seen[old];
+    }
+    bool changed = false;
+    for (size_t i = 0; i < kMaxChannels; ++i) {
+        if (seen[i] != rs.seen[i]) changed = true;
+        rs.seen[i] = seen[i];
+    }
+
+    // The RAM rows of a removed channel go (its history file stays on the card, as the confirm sheet says);
+    // survivors keep their order and take their channel's new slot.
+    size_t kept    = 0;
+    size_t dropped = 0;
+    if (r.m != nullptr) {
+        for (size_t i = 0; i < r.count; ++i) {
+            const uint8_t old = r.m[i].channel;
+            if (old >= kMaxChannels || map[old] < 0 || map[old] >= (int)kMaxChannels) {
+                ++dropped;
+                continue;
+            }
+            r.m[i].channel = (uint8_t)map[old];
+            if (kept != i) r.m[kept] = r.m[i];
+            ++kept;
+        }
+        r.count = kept;
+    }
+    if (changed || dropped > 0) rs.serial++;
+    return dropped;
+}
+
+void channelSlotsPermute(uint32_t* slots, size_t count, const int* map) {
+    if (slots == nullptr || map == nullptr || count == 0) return;
+    if (count > kMaxChannels) count = kMaxChannels;
+    uint32_t tmp[kMaxChannels] = {0};
+    for (size_t old = 0; old < count; ++old) {
+        const int to = map[old];
+        if (to >= 0 && (size_t)to < count) tmp[to] = slots[old];
+    }
+    for (size_t i = 0; i < count; ++i) slots[i] = tmp[i];
+}
+
 }  // namespace mc
 }  // namespace om

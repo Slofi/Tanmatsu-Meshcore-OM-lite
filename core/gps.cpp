@@ -311,10 +311,11 @@ bool applyNmea(Fix& fix, const char* line, uint32_t now_ms) {
             fix.pos_valid = false;
             return true;
         }
-        fix.lat_e6    = lat;
-        fix.lon_e6    = lon;
-        fix.pos_valid = true;
+        fix.lat_e6     = lat;
+        fix.lon_e6     = lon;
+        fix.pos_valid  = true;
         fix.updated_ms = now_ms;
+        fix.ever_fixed = true;   // S556 D-B8: a later no-fix sentence must not erase the last real fix time
         return true;
     }
 
@@ -356,6 +357,7 @@ bool applyNmea(Fix& fix, const char* line, uint32_t now_ms) {
         fix.lon_e6     = lon;
         fix.pos_valid  = true;
         fix.updated_ms = now_ms;
+        fix.ever_fixed = true;   // S556 D-B8: same as the GGA path
         return true;
     }
 
@@ -437,6 +439,26 @@ const char* positionValueText(char* out, size_t cap, const Effective& eff, uint3
     } else {
         snprintf(out, cap, "%s %s \xC2\xB7 picked", lat, lon);
     }
+    return out;
+}
+
+// S556 D-B8: "Last fix age" keeps the last REAL fix. A GGA quality 0 / RMC V clears pos_valid (Status says
+// "No fix") but ever_fixed stays true, so the age is still shown ("5 s ago") instead of a false "never".
+const char* lastFixText(char* out, size_t cap, bool have_data, const Fix& fix, uint32_t now_ms) {
+    if (out == nullptr || cap == 0) return "";
+    if (!have_data) {
+        snprintf(out, cap, "No data");
+        return out;
+    }
+    if (!fixEverHad(fix)) {
+        snprintf(out, cap, "never");
+        return out;
+    }
+    const unsigned age = (unsigned)lastFixAgeS(fix, now_ms);
+    if (fix.pos_valid)
+        snprintf(out, cap, "%u s", age);
+    else
+        snprintf(out, cap, "%u s ago", age);
     return out;
 }
 

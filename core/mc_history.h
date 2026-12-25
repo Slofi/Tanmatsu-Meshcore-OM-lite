@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "mc_channels.h"   // S556 E-B1: ChannelSet for the channel-slot remap rule
 #include "mc_store.h"
 
 namespace om {
@@ -90,8 +91,41 @@ size_t dmRestoreThread(DmRing& ring, ContactStore& contacts, const uint8_t pub[3
                        size_t n, const SeenPoint& sp, RestoredDm* out);
 
 // The file name for one channel, in the L2's shape: "ch-<hash 2 hex>-<sanitised name>.log". The hash is what
-// identifies the channel; the name is a readable convenience and may change without breaking the history.
+// identifies the channel on the wire; the name is a readable convenience. S556 D-B6: because the name IS in the
+// path, a channel rename must rename the file on the card too (historyRenamePlan + sdhistory::renameChannel).
 void historyFileName(uint8_t hash, const char* name, char* out, size_t cap);
+
+// ---- S556 storage fixes ------------------------------------------------------------------------------------
+
+// S556 D-B2: where the first whole record starts in a window taken from the END of a log. The tail always ends
+// at the file's end, so the L2's end-of-file torn-tail rule applies: history_log.h:1453 passes tornOk=true for
+// the tail window, while an earlier window must reach its exact end (:1326). Returns -1 when no record validates.
+int historyTailWindowStart(const uint8_t* data, size_t len);
+
+// S556 D-B1: one record appended to a card log. A full or pulled card reports the error at fflush()/fclose(),
+// not at fwrite() (which only fills the stdio buffer), so all three results are checked — the same rule as the
+// node-file writer (main/mc_link.cpp:688-708). True only when the whole record reached the card.
+bool historyAppendFile(const char* path, const uint8_t* rec, int n);
+
+// S556 D-B6: what renaming a channel does to its history file names. A label change changes the sanitised file
+// name, so the log (and any rotated .old beside it) must follow the rename or the history disappears from Chat
+// at the next boot. `needed` is false when both labels sanitise to the same file name.
+struct HistoryRenamePlan {
+    bool needed   = false;
+    char from[64] = {0};   // old file name, including .log
+    char to[64]   = {0};   // new file name, including .log
+};
+HistoryRenamePlan historyRenamePlan(uint8_t hash, const char* old_name, const char* new_name);
+
+// S556 E-B1: after the channel table is reloaded (a removal compacts the slots), every slot-keyed table must
+// follow its channel by the 16-byte key — the real identity; the label is local and the 1-byte hash collides.
+// `out_map[old]` is the new slot, or -1 when that channel was removed. channelSlotsRemap drops the removed
+// channel's RAM messages (its card log stays), moves the survivors to their new slot and permutes
+// ReadState::seen; channelSlotsPermute does the same for one per-slot uint32_t table (log id, seen points).
+void   channelSlotMap(const meshcore::ChannelSet& before, const meshcore::ChannelSet& after,
+                      int out_map[kMaxChannels]);
+size_t channelSlotsRemap(MessageRing& r, ReadState& rs, const int* map);
+void   channelSlotsPermute(uint32_t* slots, size_t count, const int* map);
 
 }  // namespace mc
 }  // namespace om

@@ -39,6 +39,9 @@ bool setChoice(tm::soundcfg::Event ev, uint8_t id);
 bool setVolumeLive(uint8_t volume, uint32_t now_ms);
 void volumeTouch(uint32_t now_ms);
 void volumeTick(uint32_t now_ms);
+// S556 D-B5: write a pending volume change NOW (leaving to the launcher / powering off), past the 2 s idle
+// window. No pending change = no NVS write. A failed write keeps the pending value.
+bool flush();
 
 // True when the namespace opened and the last read/write succeeded at least once.
 bool available();

@@ -82,8 +82,11 @@ bool tick(uint32_t now_ms) {
 bool flush() {
     if (!s_save.pending) return false;
     const om::mc::MsgSize pending = (om::mc::MsgSize)s_save.value;
+    // S556 D-B5: clear only after the write succeeded; clearing first dropped the change on a failed NVS write
+    // (tick() keeps it for retry, which is the rule).
+    if (!writeOne((uint8_t)pending)) return false;
     s_save.clear();
-    return writeOne((uint8_t)pending);
+    return true;
 }
 
 }  // namespace msgsizestore

@@ -119,8 +119,6 @@ namespace {
 
 const char* TAG = "tm/app";
 
-void batteryPoll();   // defined below the modules; the radio task needs it for the beacon's millivolts
-
 Screen          g_screen;
 
 // S531 (Claude): the diagnostic frame split. Summed over the same 5 s window as g_frame_stats (main task only,
@@ -472,6 +470,7 @@ static void leaveToLauncher() {
     // coalescing window. Nothing here forces 100 — the launcher inherits what the user chose.
     om::brightstore::flush();
     om::msgsizestore::flush();
+    om::soundstore::flush();   // S556 D-B5: a volume change still inside its 2 s window is saved before the restart
     // S515/EST-461: the launcher must never start DARK. Esc with the screen off is a wake as well as an exit.
     if (g_screen_power.off) {
         g_screen_power.off = false;
@@ -573,7 +572,6 @@ bool rptrRememberedLogin(const om::rptr::Found& f, char* pw, size_t pwCap) {
 // onPacket()/StoreLock, so Stop can wait for the task to finish and exit itself.
 void radioTask(void*) {
     uint8_t buf[256];
-    int64_t next_batt = esp_timer_get_time() + 10 * 1000 * 1000;
     while (!g_radio_stop.shouldExit()) {
         int rssi   = -127;
         int snr    = 0;
@@ -590,10 +588,9 @@ void radioTask(void*) {
         const int n = om::radio::poll(buf, sizeof(buf), &rssi, &snr, 250, &signal);
         if (g_radio_stop.shouldExit()) break;
         if (n > 0) om::mc::onPacket(buf, (size_t)n, rssi, snr, signal);
-        if (esp_timer_get_time() >= next_batt) {
-            next_batt = esp_timer_get_time() + 10 * 1000 * 1000;
-            batteryPoll();   // the status bar's millivolts; no transmission involved
-        }
+        // S556 D-B7: the radio task no longer polls the battery. g_batt has ONE writer (the main task's 2 s
+        // poll below), so the struct is never seen zeroed mid-read and bsp_power_get_battery_information() is
+        // never re-entered from two tasks at once.
     }
     g_radio_stop.exited();   // S552 M3b: omStop may now finish the stop
     vTaskDelete(nullptr);
@@ -1797,10 +1794,8 @@ const char* gpsLastFixValue(tm::Core&) {
     om::gps::Fix fix;
     bool        have = false;
     om::gpslink::snapshot(&fix, &have);
-    if (!have) return "No data";
-    if (!fix.pos_valid) return "never";
-    snprintf(buf, sizeof(buf), "%u s", (unsigned)om::gps::fixAgeS(fix, (uint32_t)(esp_timer_get_time() / 1000)));
-    return buf;
+    // S556 D-B8: the rule is core/gps's lastFixText — a no-fix sentence keeps the last real fix's age, not "never".
+    return om::gps::lastFixText(buf, sizeof(buf), have, fix, (uint32_t)(esp_timer_get_time() / 1000));
 }
 
 const char* gpsClockValue(tm::Core&) {
@@ -2417,6 +2412,8 @@ tm::Module g_mesh_torry = {"mesh-torry", "Mesh-Torry", "the territory game", 0, 
                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 
 // --------------------------------------------------------------------------------------------- helpers
+// S556 D-B7: called from the MAIN task only (boot and the 2 s poll) so g_batt is written by one task and the
+// BSP battery read is never re-entered.
 void batteryPoll() {
     g_batt = {};
     if (bsp_power_get_battery_information(&g_batt) != ESP_OK) g_batt.battery_available = false;
@@ -6161,6 +6158,7 @@ extern "C" void app_main(void) {
         if (!clean) {
             om::brightstore::flush();
             om::msgsizestore::flush();
+            om::soundstore::flush();   // S556 D-B5: save a pending volume change before the CH32 can cut power
             om::mc::flushSeenPoints(true);
             om::mc::stopNewWrites();   // S530 P7: drop any queued contact write; no new flash starts
         }
@@ -6194,6 +6192,7 @@ extern "C" void app_main(void) {
             }
             om::brightstore::flush();
             om::msgsizestore::flush();
+            om::soundstore::flush();   // S556 D-B5: same rule on the Launcher sheet's Power off
             om::mc::flushSeenPoints(true);
             om::mc::nodeStorageShutdown();
             ESP_LOGI(TAG, "[power] sheet: storage shut down (full save, /int unmounted)");

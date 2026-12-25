@@ -271,9 +271,11 @@ g++ -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
 # record fallback, bounds parse/contains/overlap, the OWNER'S layout at every zoom 9..18 (slo, slo16, slo17 must
 # match packDirForZoom), a two-country try order with a bounds skip, the NVS OFF list (default all ON), the first
 # ON pack's start centre/min-zoom clamp and the T5 start rule, and the UTF-8 attribution cut.
+# S556 D-I3: the map's empty-state line (core/map_packs.cpp packZoomGapText) calls map_view's zoomText, so
+# map_view.cpp is linked here too.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
     test_map_packs.cpp \
-    ../../core/map_packs.cpp ../../core/map_pack.cpp \
+    ../../core/map_packs.cpp ../../core/map_pack.cpp ../../core/map_view.cpp \
     -lm \
     -o "$MAPPACKS"
 "$MAPPACKS"
