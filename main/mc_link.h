@@ -19,6 +19,7 @@
 #include "node_ops.h"     // S514/EST-456: Ping/Trace jobs (the L2's node actions)
 #include "node_table.h"   // S515/EST-465: HeardToRadio / RadioResult for the store UI
 #include "mc_store.h"
+#include "msg_outbox.h"   // S556 A-B6: unsentMessageText() beside unsentMessageCount()
 #include "rx_log.h"     // S524 r5: the HEARD ring the Map panel reads
 
 namespace om {
@@ -294,6 +295,16 @@ bool outboxDraining();
 int  outboxSendingPart();   // 1-based next part, 0 when idle
 int  outboxPartCount();     // N of the draining message, 0 when idle
 
+// S556 A-B6 / F1b: the two honest counts the goodbye/confirm screens report:
+//   unsentMessageCount()  = channel texts still in the TX queue + outbox parts not handed over
+//                           ("... not sent yet");
+//   unconfirmedDmCount()  = DMs in the pending table waiting for an ACK or timeout ("... not confirmed yet";
+//                           true whether or not the first attempt already went out).
+// unsentMessageText() joins them with ", " when both are non-zero.
+// Main task only (the power-off / launcher / Stop paths read them).
+int  unsentMessageCount();
+int  unconfirmedDmCount();
+
 // S513/EST-439: called by the MAIN task in its loop. Polls the pending table: a retry composes the next attempt
 // (1, 2; the LAST is a flood, and a failed DIRECT attempt clears the stored route) and queues it; when every
 // attempt is spent the message becomes "no confirmation". Returns true when a state changed, so the page repaints.
@@ -320,6 +331,8 @@ void flushSeenPoints(bool force);
 // S552 M3b: cooperative Stop of OM Lite. Drops unsent session work (split outbox, tx queue, pending DM
 // retries, node ops) and stops the node persist task with a bounded wait, so no task keeps writing or
 // holding the store lock after Stop. Called by omStop() after the radio task has exited.
+// S556 A-B7: also clears an in-flight advert gate whose queued advert was just dropped.
+// S556 A-B6: logs how many messages were still unsent when the queue was dropped.
 void quiesce();
 
 // The goodbye path's "no new write" flag (S525). A queued contact-table write started before this is

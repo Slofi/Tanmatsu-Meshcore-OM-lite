@@ -110,7 +110,9 @@ void test_contact_store_limits() {
     memset(longname, 'x', sizeof(longname));
     longname[sizeof(longname) - 1] = '\0';
     pubOf(pub, 5);
-    om::mc::contactsUpsert(s, pub, longname, 1, 0, 1, 1, 0, 0);
+    // S556 A-B1: the repeat advert must be NEWER than the stored timestamp (row 5 has remote_ts 5), or the
+    // replay rule ignores it before the name is even looked at.
+    om::mc::contactsUpsert(s, pub, longname, 1, 0, 6, 6, 0, 0);
     CHECK_EQ(strlen(s.c[5].name), om::mc::kNameBytes - 1);
 }
 

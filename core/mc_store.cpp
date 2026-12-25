@@ -117,11 +117,68 @@ int contactsFind(const ContactStore& s, const uint8_t pub[32]) {
     return -1;
 }
 
+bool contactAdvertNewer(const ContactStore& s, const uint8_t pub[32], uint32_t remote_ts) {
+    const int idx = contactsFind(s, pub);
+    return idx < 0 || remote_ts > s.c[idx].remote_ts;
+}
+
+// S556 A-B8: append a plain marker so a failed channel line can never look like a sent one. If the buffer cannot
+// hold even the marker, the text is cut rather than overflowing.
+void channelFailedLineText(char* out, size_t cap, const char* text) {
+    if (out == nullptr || cap == 0) return;
+    const char* const t    = text != nullptr ? text : "";
+    const char* const tail = " (not sent)";
+    const size_t      tail_len = strlen(tail);
+    if (cap <= tail_len + 1) {
+        snprintf(out, cap, "%s", t);
+        return;
+    }
+    const size_t max_text = cap - tail_len - 1;
+    snprintf(out, cap, "%.*s%s", (int)max_text, t, tail);
+}
+
+// S556 A-B8: the notice for a failed channel text. A split part carries the splitter's "[i/N] " prefix, so the
+// notice can name it ("Part 2/4 not sent"); anything else says "Message NOT sent". No em dash, plain words.
+void channelFailedNoticeText(char* out, size_t cap, const char* text) {
+    if (out == nullptr || cap == 0) return;
+    out[0] = '\0';
+    if (text != nullptr && text[0] == '[') {
+        const char* p = text + 1;
+        int         part = 0;
+        int         digits = 0;
+        while (*p >= '0' && *p <= '9' && digits < 3) {
+            part = part * 10 + (*p - '0');
+            ++p;
+            ++digits;
+        }
+        if (digits > 0 && *p == '/') {
+            ++p;
+            int total = 0;
+            int tdigits = 0;
+            while (*p >= '0' && *p <= '9' && tdigits < 3) {
+                total = total * 10 + (*p - '0');
+                ++p;
+                ++tdigits;
+            }
+            if (tdigits > 0 && *p == ']' && p[1] == ' ' && part >= 1 && total >= part) {
+                snprintf(out, cap, "Part %d/%d not sent", part, total);
+                return;
+            }
+        }
+    }
+    snprintf(out, cap, "Message NOT sent");
+}
+
 int contactsUpsert(ContactStore& s, const uint8_t pub[32], const char* name, uint8_t type, uint8_t path_len,
                    uint32_t remote_ts, uint32_t heard_at, int rssi, int snr_x10, bool has_position,
                    int32_t lat_e6, int32_t lon_e6, int signal_dbm) {
     if (pub == nullptr || s.c == nullptr) return -1;
     int idx = contactsFind(s, pub);
+    // S556 A-B1: MeshCore rejects an advert that is not NEWER than the stored one (replay protection,
+    // BaseChatMesh.cpp:131-137: `if (timestamp <= from->last_advert_timestamp) return;`). It must change NOTHING:
+    // name, position, timestamp and last-heard stay as the newer advert set them. The insert branch below is
+    // untouched, so a new key is always accepted whatever its timestamp.
+    if (idx >= 0 && remote_ts <= s.c[idx].remote_ts) return idx;
     if (idx < 0) {
         if (s.count >= s.cap) return -1;   // full: a new node is dropped, an OLD one is not overwritten
         idx = (int)s.count++;

@@ -74,5 +74,14 @@ bool TxQueue::hasText() const {
     return false;
 }
 
+// S556 A-B6: the exact number of Text requests still waiting. Adverts and protocol frames are not messages.
+size_t TxQueue::textCount() const {
+    size_t n = 0;
+    for (size_t i = 0; i < len_; i++) {
+        if (q_[(head_ + i) % kTxQueueSlots].kind == TxKind::Text) ++n;
+    }
+    return n;
+}
+
 }  // namespace mc
 }  // namespace om

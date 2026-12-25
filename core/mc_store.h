@@ -148,10 +148,24 @@ size_t contactsTableBytes();
 // Insert or refresh by public key. A repeat advert UPDATES the row (newer timestamp, new name/RSSI) rather
 // than adding a second one — that is the whole point of identifying by key. Returns the index, or -1 when the
 // store is full and the key is new. `s.cap == 0` (the PSRAM allocation failed) behaves like a full store.
+// S556 A-B1: a verified advert whose timestamp is NOT newer than the stored row's is a replay and is ignored
+// (upstream BaseChatMesh.cpp:131-137: `if (timestamp <= from->last_advert_timestamp) return;`); the function
+// returns the existing index without changing any field. A key not in the table is always inserted.
 int contactsUpsert(ContactStore& s, const uint8_t pub[32], const char* name, uint8_t type, uint8_t path_len,
                    uint32_t remote_ts, uint32_t heard_at, int rssi, int snr_x10, bool has_position = false,
                    int32_t lat_e6 = 0, int32_t lon_e6 = 0, int signal_dbm = 0);
 int contactsFind(const ContactStore& s, const uint8_t pub[32]);
+
+// S556 A-B1: MeshCore's advert replay predicate (BaseChatMesh.cpp:131-137), asked BEFORE the clock sample is
+// recorded: true when the key is new (the insert path is unconditional) or when `remote_ts` is strictly newer
+// than the row's stored advert timestamp.
+bool contactAdvertNewer(const ContactStore& s, const uint8_t pub[32], uint32_t remote_ts);
+
+// S556 A-B8: a channel text whose radio send FAILED (mc_link's doText). The channel chat has no delivery column
+// (only DMs carry DmState), so the stored outgoing line ends with a plain " (not sent)" suffix and the notice
+// names the split part when `text` starts with the splitter's "[i/N] " prefix. Pure, so the host test pins both.
+void channelFailedLineText(char* out, size_t cap, const char* text);
+void channelFailedNoticeText(char* out, size_t cap, const char* text);
 
 // The order the Nodes list shows (S515/EST-461): favourites first, then rows that are still FRESH (newest
 // heard first), then everything else by last heard. Writes indices, returns how many.

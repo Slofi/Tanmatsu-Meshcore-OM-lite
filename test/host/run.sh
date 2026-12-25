@@ -91,6 +91,7 @@ SPLIT="$(mktemp /tmp/tm-msg-split.XXXXXX)"
 LIMITS="$(mktemp /tmp/tm-msg-limits.XXXXXX)"
 COUNTER="$(mktemp /tmp/tm-msg-counter.XXXXXX)"
 OUTBOX="$(mktemp /tmp/tm-msg-outbox.XXXXXX)"
+F1="$(mktemp /tmp/tm-f1.XXXXXX)"
 REGIONS="$(mktemp /tmp/tm-region-list.XXXXXX)"
 GPS="$(mktemp /tmp/tm-gps.XXXXXX)"
 SPLASH="$(mktemp /tmp/tm-boot-splash.XXXXXX)"
@@ -103,7 +104,7 @@ RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$REGIONS" "$GPS" "$SPLASH" "$WELCOME" "$S552K" "$REPAINT" "$SCREENIDLE" "$TASKSTOP" "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$PING" "$PINGASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$POSS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$CHATSIZE" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$REGIONS" "$GPS" "$SPLASH" "$WELCOME" "$S552K" "$REPAINT" "$SCREENIDLE" "$TASKSTOP" "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$PING" "$PINGASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$POSS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$CHATSIZE" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX" "$F1"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -914,3 +915,20 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$NODESTOREASAN"
     ../../core/gps.cpp ../../core/clock.cpp \
     -o "$POSS"
 "$POSS"
+
+# S556 round F1 (mesh core): the fixes of this round as permanent tests.
+#   A-B9 + B-2 (fingerprint = type [|| path_len for TRACE] || payload; a returned TRACE is not our own echo),
+#   A-B1 (stale advert changes nothing, new key still inserts), B-6 (Nodes Trace deadline per entry, cap 30 s),
+#   A-B3 (TRANSPORT_FLOOD is a flood), A-B4 (reciprocal DIRECT path return frame + flood-only trigger),
+#   A-B7 (advertCancel clears in_flight, keeps the 5 s gap), A-B8 (failed channel line/notice),
+#   A-B6 (unsent count/wording, TxQueue::textCount), A-I2 (DM flood/ACK/path-return hash size).
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core -I ../../core/ed25519 \
+    test_f1.cpp \
+    ../../core/advert_rule.cpp ../../core/dm_send.cpp ../../core/mc_dm.cpp ../../core/mc_wire.cpp \
+    ../../core/mc_store.cpp ../../core/node_table.cpp ../../core/node_ops.cpp ../../core/rptr_model.cpp \
+    ../../core/rptr_wire.cpp ../../core/msg_outbox.cpp ../../core/tx_queue.cpp ../../core/clock.cpp \
+    ../../core/mc_crypto_psa.cpp ../../core/mc_identity.cpp \
+    "$ED"/*.o \
+    -lmbedcrypto \
+    -o "$F1"
+"$F1"

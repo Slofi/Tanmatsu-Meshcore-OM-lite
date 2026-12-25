@@ -86,5 +86,23 @@ bool outboxRefused(Outbox& o, uint32_t now_ms) {
     return false;
 }
 
+void unsentMessageText(char* out, size_t cap, int not_sent, int dm_pending) {
+    if (out == nullptr || cap == 0) return;
+    if (not_sent < 0) not_sent = 0;
+    if (dm_pending < 0) dm_pending = 0;
+    if (not_sent > 99) not_sent = 99;
+    if (dm_pending > 99) dm_pending = 99;
+    out[0] = '\0';
+    if (not_sent > 0 && dm_pending > 0) {
+        // S556 F1b: two different facts, one plain line, joined with ", " (no em dash).
+        snprintf(out, cap, "%d message%s not sent yet, %d DM%s not confirmed yet", not_sent,
+                 not_sent == 1 ? "" : "s", dm_pending, dm_pending == 1 ? "" : "s");
+    } else if (not_sent > 0) {
+        snprintf(out, cap, "%d message%s not sent yet", not_sent, not_sent == 1 ? "" : "s");
+    } else if (dm_pending > 0) {
+        snprintf(out, cap, "%d DM%s not confirmed yet", dm_pending, dm_pending == 1 ? "" : "s");
+    }
+}
+
 }  // namespace mc
 }  // namespace om

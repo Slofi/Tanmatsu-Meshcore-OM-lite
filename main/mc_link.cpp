@@ -380,8 +380,11 @@ meshcore::SeenRing g_seen;
 
 // The one place a frame of OURS is remembered, called BEFORE it goes out (the radio's send, or the queue that
 // leads to it). Upstream's own words for this are in Mesh.cpp:651/680/713/723/736 — "mark this packet as already
-// sent in case it is rebroadcast back to us" — and its hash is the payload, never the path (Packet.cpp:41-50),
-// which is exactly why a repeater's copy of our frame matches: it only adds path bytes.
+// sent in case it is rebroadcast back to us" — and its hash is payload_type || payload (plus path_len for TRACE)
+// and never the path for other types (Packet.cpp:41-50, S556 A-B9), which is exactly why a repeater's copy of
+// our frame matches: it only adds path bytes. For TRACE the path_len byte IS hashed (S556 B-2), so the same
+// payload returned after an out-and-back trace is a new fingerprint and reaches rptrlink::onTrace instead of
+// being dropped here as our own echo.
 //
 // The ring is touched by BOTH tasks now (the main task composes DMs and retries into queueFrame; the radio task
 // receives and sends), so the few microseconds of an entry are taken under the existing transmit lock rather than
@@ -429,13 +432,14 @@ void markDmDelivered(uint32_t seq) {
 }
 
 // Radio task: a 4-byte ACK crc from the air. The table decides WHICH message it proves (four bytes only, as
-// MyMesh::processAck compares); a repeat simply matches nothing.
-bool dmNoteAck(const uint8_t ack[4]) {
+// MyMesh::processAck compares); a repeat simply matches nothing. S556 A-B4: `peer_pub` (optional) receives the
+// matched message's peer key so a flooded ACK can send the reciprocal direct path return.
+bool dmNoteAck(const uint8_t ack[4], uint8_t* peer_pub = nullptr) {
     if (g_dm_lock == nullptr || ack == nullptr) return false;
     uint32_t seq      = 0;
     bool     matched  = false;
     xSemaphoreTake(g_dm_lock, portMAX_DELAY);
-    matched = meshcore::dmPendingAck(g_dm_pending, ack, &seq);
+    matched = meshcore::dmPendingAck(g_dm_pending, ack, &seq, peer_pub);
     xSemaphoreGive(g_dm_lock);
     if (matched) markDmDelivered(seq);
     return matched;
@@ -1598,6 +1602,16 @@ void begin() {
     if (g_store_mutex == nullptr) g_store_mutex = xSemaphoreCreateRecursiveMutex();
     if (g_tx_lock == nullptr) g_tx_lock = xSemaphoreCreateMutex();   // S513: the send queue, created once
     if (g_dm_lock == nullptr) g_dm_lock = xSemaphoreCreateMutex();   // S513/EST-439: the pending DM table
+    // S556 A-B7: a Stop/Start must not carry a stale "advert in flight" mark into the new session (the queued
+    // advert it named was dropped by quiesce). Clearing it here too makes begin() safe on its own; the 5 s gap
+    // from the last advert that really went out stays in ever_sent/last_tx_ms.
+    if (g_tx_lock != nullptr) {
+        xSemaphoreTake(g_tx_lock, portMAX_DELAY);
+        if (om::mc::advertCancel(g_advert_gate)) {
+            ESP_LOGI(TAG, "advert: in-flight gate cleared at begin (the queued advert was never sent)");
+        }
+        xSemaphoreGive(g_tx_lock);
+    }
     // S530 P7: one small persist task for radio.bin. Created before any contact can arrive; 4 KiB is
     // enough for the FatFs/VFS write path (the buffer it writes is in PSRAM, not on this stack).
     if (g_persist_lock == nullptr) g_persist_lock = xSemaphoreCreateMutex();
@@ -1921,18 +1935,32 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
         ESP_LOGW(TAG, "rx %u B: not a MeshCore frame", (unsigned)len);
         return;
     }
-    // S524 r5: every decoded frame gets a HEARD row, unless the seen ring says it is our own echo. The branch
-    // below names it when it can (channel sender / DM peer / advert signer); nothing here invents a label.
+    // S513/EST-441: ONE seen-ring check for every type, before any of them is acted on and BEFORE the HEARD row
+    // is pushed (S556 B-7: pushing first left our own echoed frame as a phantom unlabelled row in "All packets").
+    // A frame whose fingerprint we have already seen is either our OWN transmission heard back (registered by
+    // markOwnFrame before it went out) or a second copy of a flood. Upstream's hash is payload_type || payload
+    // (plus path_len for TRACE), never the path for other types (Packet.cpp:41-50), so a repeater's copy matches.
+    bool           ours = false;
+    bool           seen = false;
+    const uint32_t fp   = meshcore::frameFingerprint(v);
+    {
+        // Same lock as markOwnFrame(): the ring is written by both tasks (see the comment there).
+        const bool locked = g_tx_lock != nullptr;
+        if (locked) xSemaphoreTake(g_tx_lock, portMAX_DELAY);
+        seen = g_seen.seen(fp, &ours);
+        if (locked) xSemaphoreGive(g_tx_lock);
+    }
+    // S524 r5: every decoded frame EXCEPT our own echo gets a HEARD row. The branch below names it when it can
+    // (channel sender / DM peer / advert signer); nothing here invents a label.
     {
         StoreLock l;
-        pushRxRow(v, snr_db, signal_dbm);
+        if (!seen) pushRxRow(v, snr_db, signal_dbm);
         // S527 v108 (Claude): every hop in the path is a repeater that TRANSMITTED this frame. Mark it heard this
         // boot when its hash names exactly one repeater (core/mc_store.h). Done before the duplicate drop on
         // purpose: a second copy of a flood, or our own frame heard back, came through real repeaters too.
         // FLOOD only: a direct packet's path is the route still AHEAD (each forwarder removes itself, upstream
         // Mesh.cpp:334 removeSelfFromPath), so those repeaters have not transmitted it.
-        const bool flood = v.route() == meshcore::kRouteFlood || v.route() == meshcore::kRouteTransportFlood;
-        if (flood && v.path != nullptr && v.hash_size >= 1 && v.hash_size <= 3) {
+        if (v.isRouteFlood() && v.path != nullptr && v.hash_size >= 1 && v.hash_size <= 3) {
             const uint32_t now = monotonicMs();
             for (uint8_t h = 0; h < v.hash_count; ++h) {
                 const size_t off = (size_t)h * v.hash_size;
@@ -1941,27 +1969,13 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
             }
         }
     }
-    // S513/EST-441: ONE check for every type, before any of them is acted on. A frame whose payload we have
-    // already seen is either our OWN transmission heard back (registered by markOwnFrame before it went out) or a
-    // second copy of a flood. The path is not part of the fingerprint, so a repeater's copy — same payload, its
-    // hash added to the path — matches. This is what stopped v41 from opening its own DM as an incoming one.
-    {
-        bool ours = false;
-        bool seen = false;
-        // Same lock as markOwnFrame(): the ring is written by both tasks (see the comment there).
-        const bool     locked = g_tx_lock != nullptr;
-        const uint32_t fp     = meshcore::frameFingerprint(v);
-        if (locked) xSemaphoreTake(g_tx_lock, portMAX_DELAY);
-        seen = g_seen.seen(fp, &ours);
-        if (locked) xSemaphoreGive(g_tx_lock);
-        if (seen) {
-            // S515/EST-462: the drop is still a fact worth counting — a duplicate copy of a peer's line, or our
-            // own frame heard back. It lands on the message in the store, never on the log.
-            noteDroppedCopy(fp, ours);
-            ESP_LOGI(TAG, "rx %u B type %u: %s, dropped", (unsigned)len, (unsigned)v.type(),
-                     ours ? "our own echo" : "duplicate, already shown");
-            return;
-        }
+    if (seen) {
+        // S515/EST-462: the drop is still a fact worth counting — a duplicate copy of a peer's line, or our
+        // own frame heard back. It lands on the message in the store, never on the log.
+        noteDroppedCopy(fp, ours);
+        ESP_LOGI(TAG, "rx %u B type %u: %s, dropped", (unsigned)len, (unsigned)v.type(),
+                 ours ? "our own echo" : "duplicate, already shown");
+        return;
     }
     // ---------------------------------------------- S514/EST-453: RPTR part 1's two answer types
     // A CONTROL frame is the discovery answer; a RESPONSE is a login or a status reply. Both are handled on the
@@ -2044,28 +2058,67 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
             ESP_LOGI(TAG, "rx %u B PATH, no contact of ours opens it", (unsigned)len);
             return;
         }
+        // S556 A-B5: p.peer is an index into the SNAPSHOT above, not into the live table (dmOpenPath ran its
+        // ECDH outside StoreLock and the main task may have removed/shifted a contact meanwhile). Keep the
+        // matched 32-byte key and re-find the row under the lock, as the TXT_MSG path does.
+        uint8_t peer_pub[meshcore::kPubKeyBytes];
+        memcpy(peer_pub, &peer_pubs[(size_t)p.peer * meshcore::kPubKeyBytes], sizeof(peer_pub));
+        bool peer_stored = false;
+        bool send_return = false;
         {
             StoreLock l;
-            Contact&      c     = g_contacts.c[p.peer];
-            // S527 rA: a PATH reply decrypts with this contact's full key, so the peer was VERIFIED from the
-            // air in this boot (the route it carries may be old or new; this is the receive).
-            contactsNoteBootHeard(g_contacts, c.pub, monotonicMs());
-            const uint8_t hops  = (uint8_t)(p.out_path_len & 63);
-            const size_t  bytes = (size_t)hops * (size_t)((p.out_path_len >> 6) + 1);
-            const bool    moved = c.out_path_len != p.out_path_len ||
-                                  (bytes > 0 && memcmp(c.out_path, p.out_path, bytes) != 0);
-            if (moved) {
-                c.out_path_len = p.out_path_len;
-                memset(c.out_path, 0, sizeof(c.out_path));
-                if (bytes > 0) memcpy(c.out_path, p.out_path, bytes);
-                markContactsDirty(true);   // a new route is written to NVS on the main task's next pass
+            const int ci = contactsFind(g_contacts, peer_pub);
+            if (ci < 0) {
+                ESP_LOGW(TAG, "DM: PATH opened for a contact removed meanwhile; route not stored");
+            } else {
+                Contact& c = g_contacts.c[ci];
+                // S527 rA: a PATH reply decrypts with this contact's full key, so the peer was VERIFIED from the
+                // air in this boot (the route it carries may be old or new; this is the receive).
+                contactsNoteBootHeard(g_contacts, c.pub, monotonicMs());
+                const uint8_t hops  = (uint8_t)(p.out_path_len & 63);
+                const size_t  bytes = (size_t)hops * (size_t)((p.out_path_len >> 6) + 1);
+                const bool    moved = c.out_path_len != p.out_path_len ||
+                                      (bytes > 0 && memcmp(c.out_path, p.out_path, bytes) != 0);
+                if (moved) {
+                    c.out_path_len = p.out_path_len;
+                    memset(c.out_path, 0, sizeof(c.out_path));
+                    if (bytes > 0) memcpy(c.out_path, p.out_path, bytes);
+                    markContactsDirty(true);   // a new route is written to NVS on the main task's next pass
+                }
+                ESP_LOGI(TAG, "DM: route to \"%s\" %s (path_len 0x%02X, %u hop(s))", c.name,
+                         c.out_path_len == kOutPathUnknown ? "unknown" : "stored", (unsigned)c.out_path_len,
+                         (unsigned)hops);
+                peer_stored = true;
+                // S556 A-B4: Mesh.cpp:174-178 — after a FLOODED PATH, send the reciprocal DIRECT return path.
+                // Only for flood arrivals (a DIRECT path return never triggers another one: no ping-pong).
+                send_return = meshcore::dmWantsReturnPath(v.isRouteFlood(), true);
             }
-            ESP_LOGI(TAG, "DM: route to \"%s\" %s (path_len 0x%02X, %u hop(s))", c.name,
-                     c.out_path_len == kOutPathUnknown ? "unknown" : "stored", (unsigned)c.out_path_len,
-                     (unsigned)hops);
         }
         if (p.extra_type == meshcore::kTypeAck && p.extra_len >= 4) {
             if (!dmNoteAck(p.extra)) ESP_LOGI(TAG, "DM: PATH carried an ACK no pending message expected");
+        }
+        if (peer_stored && send_return) {
+            // S556 A-B4: createPathReturn(&src_hash, secret, pkt->path, pkt->path_len, 0, NULL, 0) then
+            // sendDirect(rpath, path, path_len, 500) (Mesh.cpp:174-178). The payload carries the arriving frame's
+            // header path — the route the PEER can use to reach us — and the DIRECT frame copies our stored route.
+            uint8_t secret[meshcore::kSecretBytes];
+            if (meshcore::identitySharedSecret(g_id, peer_pub, secret)) {
+                uint8_t rnd[4];
+                esp_fill_random(rnd, sizeof(rnd));
+                uint8_t      rframe[kTxFrameBytes];
+                const size_t rn = meshcore::dmBuildDirectPathReturn(p.out_path, p.out_path_len, peer_pub[0],
+                                                                    g_id.pub, secret, v, rnd, rframe,
+                                                                    sizeof(rframe));
+                if (rn == 0) {
+                    ESP_LOGW(TAG, "DM: could not build the reciprocal DIRECT path return");
+                } else if (!queueFrame(rframe, rn)) {
+                    ESP_LOGW(TAG, "DM: the reciprocal DIRECT path return (%u B) could not be queued",
+                             (unsigned)rn);
+                } else {
+                    ESP_LOGI(TAG, "DM: queued reciprocal DIRECT path return (%u B) after a flooded PATH",
+                             (unsigned)rn);
+                }
+            }
         }
         return;
     }
@@ -2077,7 +2130,45 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
             ESP_LOGI(TAG, "rx %u B ACK with a payload shorter than 4 bytes", (unsigned)len);
             return;
         }
-        if (!dmNoteAck(ack)) ESP_LOGI(TAG, "rx %u B ACK: no pending DM expects it", (unsigned)len);
+        uint8_t peer_pub[meshcore::kPubKeyBytes];
+        if (!dmNoteAck(ack, peer_pub)) {
+            ESP_LOGI(TAG, "rx %u B ACK: no pending DM expects it", (unsigned)len);
+            return;
+        }
+        // S556 A-B4: BaseChatMesh.cpp:371-390 (onAckRecv -> handleReturnPathRetry): a FLOOD ACK for a DM we
+        // sent, from a peer we already have a direct route to, gets a reciprocal DIRECT path return. Only flood
+        // arrivals, so our own DIRECT path return can never trigger another one.
+        if (!v.isRouteFlood()) return;
+        uint8_t route[meshcore::kMaxPath];
+        uint8_t route_len = kOutPathUnknown;
+        {
+            StoreLock l;
+            const int ci = contactsFind(g_contacts, peer_pub);
+            if (ci >= 0 && contactHasOutPath(g_contacts.c[ci])) {
+                route_len = g_contacts.c[ci].out_path_len;
+                const size_t bytes = (size_t)(route_len & 63) * (size_t)((route_len >> 6) + 1);
+                if (bytes <= sizeof(route)) {
+                    if (bytes > 0) memcpy(route, g_contacts.c[ci].out_path, bytes);
+                } else {
+                    route_len = kOutPathUnknown;
+                }
+            }
+        }
+        if (!meshcore::dmWantsReturnPath(true, route_len != kOutPathUnknown)) return;
+        uint8_t secret[meshcore::kSecretBytes];
+        if (!meshcore::identitySharedSecret(g_id, peer_pub, secret)) return;
+        uint8_t rnd[4];
+        esp_fill_random(rnd, sizeof(rnd));
+        uint8_t      rframe[kTxFrameBytes];
+        const size_t rn = meshcore::dmBuildDirectPathReturn(route, route_len, peer_pub[0], g_id.pub, secret, v,
+                                                            rnd, rframe, sizeof(rframe));
+        if (rn == 0) {
+            ESP_LOGW(TAG, "DM: could not build the reciprocal DIRECT path return for a flooded ACK");
+        } else if (!queueFrame(rframe, rn)) {
+            ESP_LOGW(TAG, "DM: the reciprocal DIRECT path return (%u B) could not be queued", (unsigned)rn);
+        } else {
+            ESP_LOGI(TAG, "DM: queued reciprocal DIRECT path return (%u B) after a flooded ACK", (unsigned)rn);
+        }
         return;
     }
 
@@ -2247,12 +2338,17 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
 
         uint8_t      frame[256];
         size_t       n = 0;
-        if (v.route() == meshcore::kRouteFlood) {
+        // S556 A-B3: upstream Packet::isRouteFlood() (Packet.h:64) covers BOTH the plain flood and the scoped
+        // TRANSPORT_FLOOD (0x00); a scoped flood DM therefore gets the flooded PATH return, not a direct ACK.
+        const bool   flood_arrival = v.isRouteFlood();
+        // S556 A-I2: DM flood frames, flood ACKs and PATH returns use the app's Path hash setting.
+        const uint8_t path_hash = (uint8_t)om::radiosettings::pathHash();
+        if (flood_arrival) {
             // A flood arrival gets a PATH packet carrying the route back plus the ACK (createPathReturn).
             uint8_t secret[meshcore::kSecretBytes];
             if (meshcore::identitySharedSecret(g_id, peer_pub, secret)) {
                 n = meshcore::dmBuildPathReturn(v, peer_pub[0], g_id.pub, secret, dm.ack, frame, sizeof(frame),
-                                                dm.ack_len);
+                                                dm.ack_len, path_hash);
             }
         } else {
             // A direct arrival is answered with createAck (BaseChatMesh.cpp:43-58). If we have learned a route to
@@ -2270,18 +2366,16 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
                 }
             }
             n = meshcore::dmBuildAck(ack_path_len == kOutPathUnknown ? nullptr : ack_path, ack_path_len, dm.ack,
-                                     frame, sizeof(frame), dm.ack_len);
+                                     frame, sizeof(frame), dm.ack_len, path_hash);
         }
         if (n == 0) {
-            ESP_LOGW(TAG, "DM: could not build the %s reply", v.route() == meshcore::kRouteFlood ? "path return"
-                                                                                              : "ACK");
+            ESP_LOGW(TAG, "DM: could not build the %s reply", flood_arrival ? "path return" : "ACK");
             return;
         }
         if (!queueFrame(frame, n)) {
             ESP_LOGW(TAG, "DM: the reply (%u B) could not be queued", (unsigned)n);
         } else {
-            ESP_LOGI(TAG, "DM: queued a %s (%u B)", v.route() == meshcore::kRouteFlood ? "path return" : "flood ACK",
-                     (unsigned)n);
+            ESP_LOGI(TAG, "DM: queued a %s (%u B)", flood_arrival ? "path return" : "ACK", (unsigned)n);
         }
         return;
     }
@@ -2314,18 +2408,26 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
         for (size_t i = 0; i < 8; i++) snprintf(&prefix[2 * i], 3, "%02x", pub[i]);
         ESP_LOGI(TAG, "ADVERT \"%s\" from %s (ts %u, %d dBm, snr %d dB, %u B)", name, prefix,
                  (unsigned)ts, rssi_dbm, snr_db, (unsigned)len);
-        // A verified advert is a verified CLOCK CANDIDATE, not a clock: the signature proves who signed it,
-        // never that their clock is right. The radio task only records the sample (with the key that signed
-        // it); the main task adopts it only when a second, DIFFERENT node agrees (core/clock.h, S513/EST-429).
-        om::time_source::noteAdvert(ts, pub, sizeof(pub));
         {
             StoreLock l;
             rxLogAnnotate(g_rx, meshcore::frameFingerprint(v), (uint8_t)RxKind::Advert, name);
-            rebindRestoredDmPeer(pub, name);
             // S513/EST-437: remember the row BEFORE the upsert so "new" means "was not in the table", not
             // "the name changed". A restored contact (NVS or a DM thread from the card) is known, so its advert
             // is silent; our own echo returned above.
             const int before = contactsFind(g_contacts, pub);
+            // S556 A-B1: MeshCore's replay rule (BaseChatMesh.cpp:131-137: `if (timestamp <=
+            // from->last_advert_timestamp) return;`). A stale advert must change nothing, and must not become a
+            // clock witness either; the insert path for a new key stays unconditional.
+            if (!om::mc::contactAdvertNewer(g_contacts, pub, ts)) {
+                ESP_LOGI(TAG, "ADVERT \"%s\" from %s ts %u is not newer than stored %u: replay dropped", name,
+                         prefix, (unsigned)ts, (unsigned)g_contacts.c[before].remote_ts);
+                return;
+            }
+            // A verified advert is a verified CLOCK CANDIDATE, not a clock: the signature proves who signed it,
+            // never that their clock is right. The radio task only records the sample (with the key that signed
+            // it); the main task adopts it only when a second, DIFFERENT node agrees (core/clock.h, S513/EST-429).
+            om::time_source::noteAdvert(ts, pub, sizeof(pub));
+            rebindRestoredDmPeer(pub, name);
             char      old_name[kNameBytes] = {0};
             uint8_t   old_path = 0;
             uint8_t   old_type = 0;
@@ -2489,7 +2591,7 @@ static int doText(size_t i, const char* sender, const char* text) {
         snprintf(scope_log, sizeof(scope_log), "unscoped");
     ESP_LOGI(TAG, "TX ch%u \"%s\" %u B ts %u scope=%s -> %s", (unsigned)i, g_set.ch[i].name, (unsigned)n,
              (unsigned)ts, scope_log, sent > 0 ? "ok" : "FAILED");
-    if (sent > 0) {
+    {
         // Keep the outgoing line in the store ourselves, so the chat has it the instant Enter is pressed. The echo
         // is already accounted for: the frame was registered above, and RX drops it as our own — and since
         // S515/EST-462 that drop also COUNTS on this line ("repeated 2×").
@@ -2508,14 +2610,28 @@ static int doText(size_t i, const char* sender, const char* text) {
         m.hash_size  = 0;
         m.frame_len  = (uint16_t)n;
         m.route      = plan.region[0] != '\0' ? RouteType::ScopedFlood : RouteType::Flood;
-        m.frame_fp   = outgoingFingerprint(frame, n);
         snprintf(m.sender, sizeof(m.sender), "%.*s", (int)(sizeof(m.sender) - 1), sender);
-        snprintf(m.text, sizeof(m.text), "%.*s", (int)(sizeof(m.text) - 1), text);
+        if (sent > 0) {
+            m.frame_fp = outgoingFingerprint(frame, n);
+            snprintf(m.text, sizeof(m.text), "%.*s", (int)(sizeof(m.text) - 1), text);
+        } else {
+            // S556 A-B8: the radio refused the frame. The composer already cleared and "Sent" played when the
+            // queue accepted it, so the loss must be visible: store a FAILED outgoing line (marked "(not sent)";
+            // a channel row has no delivery column) and raise the notice naming the part for a split message.
+            m.frame_fp = 0;
+            char failed[kTextBytes];
+            om::mc::channelFailedLineText(failed, sizeof(failed), text);
+            snprintf(m.text, sizeof(m.text), "%s", failed);
+        }
         const uint32_t seq = pushAndLog(i, m);
         (void)seq;
-    } else {
+    }
+    if (sent <= 0) {
         // S514/EST-450: the radio refused the frame. "Sent" was the queue accepting it on the main task
-        // (the L2's own rule); this is the real failure, so it is the error sound.
+        // (the L2's own rule); this is the real failure, so the error sound and the honest notice.
+        char notice[40];
+        om::mc::channelFailedNoticeText(notice, sizeof(notice), text);
+        om::ui::noticeSet(notice, 3000);
         om::audioout::playEvent(tm::soundcfg::Event::Error);
     }
     return sent > 0 ? (int)n : -1;
@@ -2694,7 +2810,9 @@ bool queueDm(const uint8_t pub[32], const char* text) {
 
     const uint32_t          ts = (uint32_t)om::time_source::epochNow();
     meshcore::DmComposed    c;
-    if (!meshcore::dmCompose(g_id, pub, secret, ts, 0, text, path, path_len, &c)) {
+    // S556 A-I2: a flood DM uses the app's configured Path hash size.
+    if (!meshcore::dmCompose(g_id, pub, secret, ts, 0, text, path, path_len, &c,
+                             (uint8_t)om::radiosettings::pathHash())) {
         ESP_LOGW(TAG, "DM: could not compose \"%s\" (%u chars)", text, (unsigned)strlen(text));
         return false;
     }
@@ -2829,14 +2947,49 @@ bool outboxDraining() { return om::mc::outboxDraining(g_outbox); }
 int  outboxSendingPart() { return om::mc::outboxSendingPart(g_outbox); }
 int  outboxPartCount() { return om::mc::outboxPartCount(g_outbox); }
 
+// S556 A-B6 / F1b: the two counts for the goodbye/confirm screens. The radio task keeps running during the
+// power-off hold, so each count is read under its own lock. g_outbox belongs to the main task
+// (outboxBegin/outboxTick), which is also the only caller of these functions.
+//   unsentMessageCount() = channel texts still in the TX queue + outbox parts not handed over ("not sent yet")
+//   unconfirmedDmCount() = pending DMs in the table, already transmitted or not, waiting for ACK/timeout
+//                          ("not confirmed yet")
+int unsentMessageCount() {
+    int tx_texts = 0;
+    if (g_tx_lock != nullptr) {
+        xSemaphoreTake(g_tx_lock, portMAX_DELAY);
+        tx_texts = (int)g_txq.textCount();
+        xSemaphoreGive(g_tx_lock);
+    }
+    return om::mc::unsentMessageCount(tx_texts, om::mc::outboxRemaining(g_outbox));
+}
+
+int unconfirmedDmCount() {
+    int dm_pending = 0;
+    if (g_dm_lock != nullptr) {
+        xSemaphoreTake(g_dm_lock, portMAX_DELAY);
+        dm_pending = meshcore::dmPendingCount(g_dm_pending);
+        xSemaphoreGive(g_dm_lock);
+    }
+    return om::mc::unconfirmedDmCount(dm_pending);
+}
+
 // S552 M3b: cooperative Stop of OM Lite (the mc half). Unsent session work is dropped so a later Start does
 // not replay frames from the old session, and the persist task is asked to leave at a safe boundary with a
 // bounded wait. It is never deleted from outside: it may be holding the store lock or writing /int.
 void quiesce() {
+    // S556 A-B6 / F1b: remember what is being thrown away, so the log and the Stop notice tell the truth.
+    const int unsent      = unsentMessageCount();
+    const int unconfirmed = unconfirmedDmCount();
     om::mc::outboxCancel(g_outbox);
     if (g_tx_lock != nullptr) {
         xSemaphoreTake(g_tx_lock, portMAX_DELAY);
         g_txq.clear();
+        // S556 A-B7: the queued advert named by `in_flight` was just dropped, so clear the mark or no advert
+        // (manual or scheduled) could ever pass the 5 s gate again until the app restarted. The gap from the last
+        // advert that really went out is kept.
+        if (om::mc::advertCancel(g_advert_gate)) {
+            ESP_LOGW(TAG, "advert: queued advert dropped at Stop; in-flight gate cleared (not sent)");
+        }
         xSemaphoreGive(g_tx_lock);
     }
     if (g_dm_lock != nullptr) {
@@ -2849,6 +3002,11 @@ void quiesce() {
         ops::pingCancel(g_ping);
         g_trace_pending = false;
         g_trace_job     = ops::TraceJob{};
+    }
+    if (unsent > 0 || unconfirmed > 0) {
+        char detail[64];
+        om::mc::unsentMessageText(detail, sizeof(detail), unsent, unconfirmed);
+        ESP_LOGW(TAG, "quiesce: dropped at Stop: %s", detail);
     }
     if (g_persist_task != nullptr) {
         g_persist_stop.request();
@@ -2954,8 +3112,9 @@ bool dmTick() {
     }
     meshcore::DmComposed c;
     const uint8_t        attempt = due.attempt;
+    // S556 A-I2: a retry that floods uses the app's configured Path hash size too.
     if (!meshcore::dmCompose(g_id, pub, secret, ts, attempt, text, path, due.flood ? kOutPathUnknown : path_len,
-                             &c)) {
+                             &c, (uint8_t)om::radiosettings::pathHash())) {
         ESP_LOGW(TAG, "DM: retry %u could not be composed", (unsigned)attempt);
         return false;
     }
@@ -3487,7 +3646,8 @@ bool nodeTrace(const uint8_t pub[meshcore::kPubKeyBytes]) {
     if (n == 0) return false;
     {
         StoreLock l;
-        traceStarted(g_trace_job, c.name, monotonicMs());
+        // S556 B-6: the deadline grows with the out-and-back path (the Ping's rule), not a fixed 12 s.
+        traceStarted(g_trace_job, c.name, monotonicMs(), plan.entries);
         memcpy(g_trace_key, c.pub, sizeof(g_trace_key));
         g_trace_tag     = tag;
         g_trace_pending = true;

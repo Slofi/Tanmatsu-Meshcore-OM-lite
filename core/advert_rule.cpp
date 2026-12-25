@@ -40,6 +40,12 @@ void advertResolved(AdvertGate& g, uint32_t now_ms, bool ok) {
     g.last_tx_ms = now_ms;
 }
 
+bool advertCancel(AdvertGate& g) {
+    if (!g.in_flight) return false;
+    g.in_flight = false;
+    return true;
+}
+
 bool advertRefusalText(const AdvertDecision& d, char* out, size_t n) {
     if (out == nullptr || n == 0) return false;
     out[0] = '\0';

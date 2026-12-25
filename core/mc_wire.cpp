@@ -210,10 +210,23 @@ bool openGroupText(const Channel& ch, const View& pkt, char* sender, size_t send
 }
 
 // ---- S513/EST-441: the seen-ring ------------------------------------------------------------------------------
+// S556 A-B9/B-2: Packet::calculatePacketHash (Packet.cpp:41-50):
+//   uint8_t t = getPayloadType();
+//   sha.update(&t, 1);
+//   if (t == PAYLOAD_TYPE_TRACE) sha.update(&path_len, sizeof(path_len));
+//   sha.update(payload, payload_len);
 uint32_t frameFingerprint(const View& pkt) {
     if (pkt.payload == nullptr) return 0;
+    if (pkt.payload_len > kMaxPayload) return 0;
+    // 1 type byte + (1 path_len byte for TRACE) + the payload; one stack buffer, no allocation.
+    uint8_t buf[2 + kMaxPayload];
+    size_t  n = 0;
+    buf[n++]  = pkt.type();
+    if (pkt.type() == kTypeTrace) buf[n++] = pkt.path_len;
+    memcpy(&buf[n], pkt.payload, pkt.payload_len);
+    n += pkt.payload_len;
     uint8_t full[32];
-    if (!sha256(pkt.payload, pkt.payload_len, full)) return 0;
+    if (!sha256(buf, n, full)) return 0;
     return (uint32_t)full[0] | ((uint32_t)full[1] << 8) | ((uint32_t)full[2] << 16) |
            ((uint32_t)full[3] << 24);
 }

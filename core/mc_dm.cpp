@@ -116,19 +116,21 @@ bool dmOpen(const Identity& self, const View& pkt, const uint8_t* peer_pubs, siz
 }
 
 size_t dmBuildAck(const uint8_t* out_path, uint8_t out_path_len, const uint8_t ack[kAckBytes], uint8_t* out,
-                  size_t out_size, uint8_t ack_len) {
+                  size_t out_size, uint8_t ack_len, uint8_t flood_hash_size) {
     if (ack == nullptr || out == nullptr) return 0;
     if (ack_len < 4 || ack_len > kAckBytes) return 0;
     if (ack_len > kMaxPayload) return 0;
 
     if (out_path == nullptr) {
         // OUT_PATH_UNKNOWN: sendAckTo takes the createAck() branch and floods it (BaseChatMesh.cpp:44-47). A
-        // fresh 2-byte-hash flood, exactly like our other floods; the payload is the ACK bytes and nothing else
-        // (6 for PLAIN, 4 for SIGNED_PLAIN — BaseChatMesh.cpp:256 and :305).
+        // fresh flood with the app's configured path hash size (S556 A-I2), exactly like our other floods; the
+        // payload is the ACK bytes and nothing else (6 for PLAIN, 4 for SIGNED_PLAIN — BaseChatMesh.cpp:256
+        // and :305).
+        if (flood_hash_size < 1 || flood_hash_size > 3) return 0;   // Mesh.cpp:643-646
         const size_t need = 2 + ack_len;
         if (need > out_size) return 0;
         out[0] = (uint8_t)((kTypeAck << 2) | kRouteFlood);
-        out[1] = (uint8_t)((2 - 1) << 6);   // 2-byte hashes, count 0
+        out[1] = (uint8_t)((flood_hash_size - 1) << 6);   // count 0
         memcpy(&out[2], ack, ack_len);
         return need;
     }
@@ -150,10 +152,11 @@ size_t dmBuildAck(const uint8_t* out_path, uint8_t out_path_len, const uint8_t a
 
 size_t dmBuildPathReturn(const View& arrived, uint8_t peer_src_hash, const uint8_t self_pub[kPubKeyBytes],
                          const uint8_t secret[kSecretBytes], const uint8_t ack[kAckBytes], uint8_t* out,
-                         size_t out_size, uint8_t ack_len) {
+                         size_t out_size, uint8_t ack_len, uint8_t flood_hash_size) {
     if (self_pub == nullptr || secret == nullptr || ack == nullptr || out == nullptr) return 0;
     if (arrived.path_bytes > 0 && arrived.path == nullptr) return 0;
     if (ack_len < 4 || ack_len > kAckBytes) return 0;
+    if (flood_hash_size < 1 || flood_hash_size > 3) return 0;   // Mesh.cpp:643-646
 
     // createPathReturn's size check: path bytes + extra + path_len byte + extra_type byte + 2 hashes <= the
     // payload MeshCore will accept (MAX_PACKET_PAYLOAD - 2 - CIPHER_BLOCK_SIZE, Mesh.cpp:440).
@@ -176,10 +179,58 @@ size_t dmBuildPathReturn(const View& arrived, uint8_t peer_src_hash, const uint8
     if (payload_len > kMaxPayload || need > out_size) return 0;
 
     out[0] = (uint8_t)((kTypePath << 2) | kRouteFlood);   // Mesh.cpp:456 + sendFlood's route bits
-    out[1] = (uint8_t)((2 - 1) << 6);                    // fresh flood, 2-byte path hashes (the SLO mesh)
+    // S556 A-I2: the fresh flood header carries the app's Path hash size, not a hardcoded 2 bytes.
+    out[1] = (uint8_t)((flood_hash_size - 1) << 6);      // count 0
     out[2] = peer_src_hash;                              // dest hash: the sender's pub_key[0]
     out[3] = self_pub[0];                                // src hash: ours
     memcpy(&out[4], sealed, sealed_len);
+    return need;
+}
+
+size_t dmBuildDirectPathReturn(const uint8_t* out_path, uint8_t out_path_len, uint8_t peer_src_hash,
+                               const uint8_t self_pub[kPubKeyBytes], const uint8_t secret[kSecretBytes],
+                               const View& arrived, const uint8_t random4[4], uint8_t* out, size_t out_size) {
+    if (self_pub == nullptr || secret == nullptr || out == nullptr || random4 == nullptr) return 0;
+    if (out_path_len == 0xFF) return 0;   // OUT_PATH_UNKNOWN is not a route a direct frame can carry
+    const uint8_t hash_size  = (uint8_t)((out_path_len >> 6) + 1);
+    const uint8_t hash_count = (uint8_t)(out_path_len & 63);
+    if (hash_size == 4) return 0;   // reserved (Packet.cpp:13-18)
+    const size_t route_bytes = (size_t)hash_count * hash_size;
+    if (route_bytes > kMaxPath) return 0;
+    if (route_bytes > 0 && out_path == nullptr) return 0;
+
+    // The arriving frame's header path is the route the PEER can use to reach us; copy it into the payload
+    // exactly as createPathReturn(..., path, path_len, 0, NULL, 0) does (Mesh.cpp:448-486). Its path_len byte
+    // carries the hash mode + count, so decode the byte count the same way.
+    const uint8_t arr_hash_size  = (uint8_t)((arrived.path_len >> 6) + 1);
+    const uint8_t arr_hash_count = (uint8_t)(arrived.path_len & 63);
+    if (arr_hash_size == 4) return 0;
+    const size_t arr_bytes = (size_t)arr_hash_count * arr_hash_size;
+    if (arr_bytes > kMaxPath) return 0;
+    if (arr_bytes > 0 && arrived.path == nullptr) return 0;
+    // createPathReturn's own size check: path bytes + extra (0) + 5 <= MAX_PACKET_PAYLOAD - 2 - CIPHER_BLOCK_SIZE.
+    if (arr_bytes + 5 > kMaxPayload - 2 - kBlockBytes) return 0;
+
+    uint8_t data[kMaxPayload];
+    data[0] = arrived.path_len;
+    if (arr_bytes > 0) memcpy(&data[1], arrived.path, arr_bytes);
+    data[1 + arr_bytes] = 0xFF;   // dummy payload type (Mesh.cpp:474)
+    memcpy(&data[2 + arr_bytes], random4, 4);
+
+    uint8_t sealed[kMaxPayload];
+    const size_t sealed_len = sealPayload(secret, sealed, sizeof(sealed), data, 2 + arr_bytes + 4);
+    if (sealed_len == 0) return 0;
+
+    const size_t payload_len = kPathHashSize + kPathHashSize + sealed_len;
+    const size_t need        = 2 + route_bytes + payload_len;
+    if (payload_len > kMaxPayload || need > out_size) return 0;
+
+    out[0] = (uint8_t)((kTypePath << 2) | kRouteDirect);   // sendDirect's route bits (Mesh.cpp:692-712)
+    out[1] = out_path_len;                                 // copyPath: the stored route to the peer
+    if (route_bytes > 0) memcpy(&out[2], out_path, route_bytes);
+    out[2 + route_bytes] = peer_src_hash;                  // dest hash: the sender's pub_key[0]
+    out[3 + route_bytes] = self_pub[0];                    // src hash: ours
+    memcpy(&out[4 + route_bytes], sealed, sealed_len);
     return need;
 }
 

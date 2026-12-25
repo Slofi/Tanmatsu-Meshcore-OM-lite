@@ -58,9 +58,12 @@ struct DmComposed {
 // other VALID path encoding is a DIRECT frame copying `out_path_len` and its bytes. A path count of 0 is a valid
 // direct route: the recipient is a neighbour heard directly, and MeshCore's sendMessage() sends it that way
 // (BaseChatMesh.cpp:481-486 tests only OUT_PATH_UNKNOWN). False when the text does not fit or a length is bad.
+// S556 A-I2: `flood_hash_size` (1..3) is the app's Path hash setting for a FLOOD header (Mesh::sendFlood takes
+// the size as its argument, Mesh.cpp:637-652); it defaults to the mesh's 2-byte standard.
 bool dmCompose(const Identity& self, const uint8_t peer_pub[kPubKeyBytes],
                const uint8_t secret[kSecretBytes], uint32_t timestamp, uint8_t attempt, const char* text,
-               const uint8_t* out_path, uint8_t out_path_len, DmComposed* out);
+               const uint8_t* out_path, uint8_t out_path_len, DmComposed* out,
+               uint8_t flood_hash_size = kFloodPathHashSize);
 
 // ---- the route we learn from a PATH packet ---------------------------------------------------------------
 constexpr uint8_t  kDmPathUnknown    = 0xFF;   // OUT_PATH_UNKNOWN (MeshCore.h:19) — path_len 0xFF, never a route
@@ -119,8 +122,13 @@ bool dmPendingForPeer(const DmPendingTable& t, const uint8_t peer_pub[kPubKeyByt
 bool dmPendingDelay(DmPendingTable& t, uint32_t msg_id, uint32_t extra_ms, uint32_t now_ms);
 
 // A received 4-byte ACK crc. True and the slot is CLEARED when it matches (MyMesh.cpp:430-434: the same ACK can
-// arrive more than once, so a cleared slot simply does not match again). Fills the message id.
-bool dmPendingAck(DmPendingTable& t, const uint8_t ack[4], uint32_t* msg_id_out);
+// arrive more than once, so a cleared slot simply does not match again). Fills the message id and, when
+// `peer_pub_out` is not null, the peer's full key (S556 A-B4 needs it to know whose route to re-send).
+bool dmPendingAck(DmPendingTable& t, const uint8_t ack[4], uint32_t* msg_id_out,
+                  uint8_t* peer_pub_out = nullptr);
+
+// S556 A-B6: how many DM attempts are still waiting for an ACK or a retry (used by the goodbye screen).
+int dmPendingCount(const DmPendingTable& t);
 
 enum class DmTimeoutAction : uint8_t { None, Retry, GiveUp };
 
