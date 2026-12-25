@@ -7,10 +7,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "keys_help.h"   // S556 F5: the Ping sheet's Password key is named in the manual
 #include "mc_identity.h"
 #include "mc_wire.h"
 #include "rptr_ping.h"
 #include "rptr_wire.h"
+#include "ui_hints.h"    // S556 F5: the Ping sheet / entry hint bars name the Password key
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -1118,6 +1120,213 @@ static void testMachineManageSessionSameKey() {
   CHECK(o == Owner::Session);
 }
 
+// S556 F5: the Ping sheet's Password action — the pure rules (prominent only for the three no-answer
+// wordings, save only a typed password after LOGIN_OK with Remember On, empty entry clears + blank login),
+// the sheet's role/source/not-saved wordings, and the hint/Keys-manual naming of the chosen key.
+static void testPasswordActionRulesAndSheet() {
+  using namespace om::rptr;
+  CHECK_STR(pingPasswordSourceText(PingPasswordSource::Blank), "blank");
+  CHECK_STR(pingPasswordSourceText(PingPasswordSource::Saved), "saved");
+  CHECK_STR(pingPasswordSourceText(PingPasswordSource::Typed), "typed");
+
+  // Empty (after passwordFilter) = clear the saved password and Ping blank; non-empty = typed.
+  char filtered[16] = "";
+  CHECK_EQ(passwordFilter("\t", filtered, sizeof(filtered)), 0);
+  PingPasswordEntryPlan plan = pingPlanPasswordEntry(filtered);
+  CHECK(plan.clearSaved);
+  CHECK(plan.source == PingPasswordSource::Blank);
+  plan = pingPlanPasswordEntry("guestpw");
+  CHECK(!plan.clearSaved);
+  CHECK(plan.source == PingPasswordSource::Typed);
+
+  // Save ONLY a typed password, ONLY after LOGIN_OK (guest or admin), ONLY with Remember passwords On.
+  CHECK(pingShouldSaveTypedPassword(PingPasswordSource::Typed, true, true));
+  CHECK(!pingShouldSaveTypedPassword(PingPasswordSource::Typed, false, true));
+  CHECK(!pingShouldSaveTypedPassword(PingPasswordSource::Typed, true, false));
+  CHECK(!pingShouldSaveTypedPassword(PingPasswordSource::Saved, true, true));
+  CHECK(!pingShouldSaveTypedPassword(PingPasswordSource::Blank, true, true));
+
+  // Exact wordings from the ticket.
+  CHECK_STR(kPingPasswordPrompt, "Has a guest password? Enter it to read battery and status.");
+  CHECK_STR(kPingPasswordNotSavedNoAnswer, "Not saved: no answer to this password.");
+
+  // Prominent ONLY for the three no-answer wordings; a rate-limited Ping is not a password problem.
+  PingResult pr;
+  pr.finished = true;
+  pr.loginTried = true;
+  pr.hasSavedPassword = true;
+  pr.passwordSource = PingPasswordSource::Saved;
+  CHECK_STR(pingHonestResult(pr), kPingNoAnswerSaved);
+  CHECK(pingPasswordActionProminent(pr));
+  pr.hasSavedPassword = false;
+  pr.passwordSource = PingPasswordSource::Blank;
+  pr.anyAnswered = true;
+  CHECK_STR(pingHonestResult(pr), kPingNoAnswerReachable);
+  CHECK(pingPasswordActionProminent(pr));
+  pr.anyAnswered = false;
+  CHECK_STR(pingHonestResult(pr), kPingNoAnswerNothing);
+  CHECK(pingPasswordActionProminent(pr));
+  pr.anonOwnerRateLimited = true;
+  CHECK_STR(pingHonestResult(pr), kPingRateLimited);
+  CHECK(!pingPasswordActionProminent(pr));
+  // Even when another anonymous step answered, a partially rate-limited result is not a password problem.
+  pr.anyAnswered = true;
+  CHECK(!pingPasswordActionProminent(pr));
+  PingResult ok;
+  ok.finished = true;
+  ok.loginOk = true;
+  ok.loginTried = true;
+  ok.passwordSource = PingPasswordSource::Typed;
+  CHECK(!pingPasswordActionProminent(ok));
+  PingResult active;
+  active.active = true;
+  active.loginTried = true;
+  CHECK(!pingPasswordActionProminent(active));
+
+  // The machine copies the F5 config into the result (role/source and remember state live there, never a
+  // password string).
+  PingMachine m;
+  PingConfig cfg = directConfig(false, false);
+  cfg.passwordSource = PingPasswordSource::Typed;
+  cfg.rememberPasswords = false;
+  cfg.passwordCleared = true;
+  CHECK(m.start(cfg, 0));
+  CHECK(m.result().passwordSource == PingPasswordSource::Typed);
+  CHECK(!m.result().rememberPasswords);
+  CHECK(m.result().passwordCleared);
+
+  om::ui::RxSheetLine rows[24];
+  auto findRow = [](const om::ui::RxSheetLine* rr, int n, const char* label) -> const om::ui::RxSheetLine* {
+    for (int i = 0; i < n; ++i)
+      if (strcmp(rr[i].label, label) == 0) return &rr[i];
+    return nullptr;
+  };
+  auto anyLabel = [&](const om::ui::RxSheetLine* rr, int n, const char* label) {
+    return findRow(rr, n, label) != nullptr;
+  };
+
+  // Saved login silent: the Password prompt is the sheet's FIRST action row, then the saved-password wording.
+  PingResult sr;
+  sr.finished = true;
+  sr.loginTried = true;
+  sr.hasSavedPassword = true;
+  sr.passwordSource = PingPasswordSource::Saved;
+  int n = pingSheetLines(sr, rows, 24);
+  CHECK(n >= 2);
+  CHECK_STR(rows[0].label, kPingPasswordPrompt);
+  CHECK(strstr(rows[0].value, "p Password") != nullptr);
+  CHECK(strstr(rows[0].value, "saved") != nullptr);
+  CHECK_STR(rows[1].label, kPingNoAnswerSaved);
+  CHECK(!anyLabel(rows, n, "Password"));   // prominent row replaces the quiet one
+
+  // Reachable blank and nothing answered: both promote the prompt, name the blank source.
+  PingResult rr = sr;
+  rr.hasSavedPassword = false;
+  rr.passwordSource = PingPasswordSource::Blank;
+  rr.anyAnswered = true;
+  n = pingSheetLines(rr, rows, 24);
+  CHECK_STR(rows[0].label, kPingPasswordPrompt);
+  CHECK(strstr(rows[0].value, "blank") != nullptr);
+  CHECK_STR(rows[1].label, kPingNoAnswerReachable);
+  PingResult nr = rr;
+  nr.anyAnswered = false;
+  n = pingSheetLines(nr, rows, 24);
+  CHECK_STR(rows[0].label, kPingPasswordPrompt);
+  CHECK_STR(rows[1].label, kPingNoAnswerNothing);
+
+  // Typed password got no answer: NOT saved, the exact line is on the sheet, and the prompt offers it again.
+  PingResult tr;
+  tr.finished = true;
+  tr.loginTried = true;
+  tr.passwordSource = PingPasswordSource::Typed;
+  n = pingSheetLines(tr, rows, 24);
+  CHECK_STR(rows[0].label, kPingPasswordPrompt);
+  CHECK(strstr(rows[0].value, "typed") != nullptr);
+  CHECK(anyLabel(rows, n, kPingPasswordNotSavedNoAnswer));
+  CHECK(anyLabel(rows, n, kPingNoAnswerNothing));
+
+  // Rate limited: NOT prominent, honest rate-limit wording first, quiet Password row names source + key.
+  PingResult rl;
+  rl.finished = true;
+  rl.loginTried = true;
+  rl.anonOwnerRateLimited = true;
+  rl.passwordSource = PingPasswordSource::Blank;
+  n = pingSheetLines(rl, rows, 24);
+  CHECK_STR(rows[0].label, kPingRateLimited);
+  CHECK(!anyLabel(rows, n, kPingPasswordPrompt));
+  const om::ui::RxSheetLine* q = findRow(rows, n, "Password");
+  CHECK(q != nullptr);
+  CHECK(strstr(q->value, "blank") != nullptr);
+  CHECK(strstr(q->value, "p") != nullptr);
+
+  // Login OK: role (admin/guest) and source (saved/typed) are named, never the password.
+  PingResult ar;
+  ar.finished = true;
+  ar.loginTried = true;
+  ar.loginOk = true;
+  ar.loginAdmin = true;
+  ar.loginHaveRtt = true;
+  ar.loginRttMs = 1200;
+  ar.hasSavedPassword = true;
+  ar.passwordSource = PingPasswordSource::Saved;
+  n = pingSheetLines(ar, rows, 24);
+  const om::ui::RxSheetLine* reached = findRow(rows, n, "Reached");
+  const om::ui::RxSheetLine* login = findRow(rows, n, "Login");
+  CHECK(reached != nullptr && strstr(reached->value, "admin") != nullptr &&
+        strstr(reached->value, "saved") != nullptr);
+  CHECK(login != nullptr && strstr(login->value, "admin") != nullptr &&
+        strstr(login->value, "saved") != nullptr);
+  q = findRow(rows, n, "Password");
+  CHECK(q != nullptr && strstr(q->value, "saved") != nullptr && strstr(q->value, "p") != nullptr);
+
+  PingResult gr = ar;
+  gr.loginAdmin = false;
+  gr.hasSavedPassword = false;
+  gr.passwordSource = PingPasswordSource::Typed;
+  gr.rememberPasswords = true;
+  n = pingSheetLines(gr, rows, 24);
+  reached = findRow(rows, n, "Reached");
+  login = findRow(rows, n, "Login");
+  CHECK(reached != nullptr && strstr(reached->value, "guest") != nullptr &&
+        strstr(reached->value, "typed") != nullptr);
+  CHECK(login != nullptr && strstr(login->value, "guest") != nullptr &&
+        strstr(login->value, "typed") != nullptr);
+  CHECK(!anyLabel(rows, n, kPingPasswordNotSavedNoAnswer));
+  CHECK(!anyLabel(rows, n, kPingPasswordNotSavedRememberOff));
+
+  // Remember passwords Off: the typed password was used for this Ping only, and the sheet says so.
+  gr.rememberPasswords = false;
+  n = pingSheetLines(gr, rows, 24);
+  CHECK(anyLabel(rows, n, kPingPasswordNotSavedRememberOff));
+
+  // Empty entry cleared the saved password: one-line confirm on the sheet.
+  PingResult cr = nr;
+  cr.passwordCleared = true;
+  n = pingSheetLines(cr, rows, 24);
+  CHECK(anyLabel(rows, n, kPingPasswordCleared));
+
+  // The chosen key is 'p', and the hint bars and Keys & shortcuts manual all name it.
+  CHECK_EQ(kPingPasswordKey, 'p');
+  CHECK_STR(om::ui::kPingSheetHints[0].key, "p");
+  CHECK_STR(om::ui::kPingSheetHints[0].label, "password");
+  CHECK_STR(om::ui::kPingSheetScrollHints[1].key, "p");
+  CHECK_STR(om::ui::kPingSheetScrollHints[1].label, "password");
+  CHECK_STR(om::ui::kPingPasswordHints[1].key, "Enter");
+  CHECK_STR(om::ui::kPingPasswordHints[1].label, "ping");
+  auto manualNamesPassword = [](int group) {
+    const tm::keyshelp::KeyHelpGroup& g = tm::keyshelp::kGroups[group];
+    for (int i = 0; i < g.count; ++i) {
+      if (strstr(g.rows[i].label, "Ping sheet: enter password") != nullptr &&
+          strcmp(g.rows[i].keys, "p") == 0)
+        return true;
+    }
+    return false;
+  };
+  CHECK(manualNamesPassword(2));   // NODES
+  CHECK(manualNamesPassword(5));   // MAP
+  CHECK(manualNamesPassword(6));   // RPTR
+}
+
 int main() {
   testBatteryMapping();
   testClockOffsetFlag();
@@ -1139,6 +1348,7 @@ int main() {
   testSheetRowsForNoAnswerAndProgress();
   testTelemetryZeroTempNoFakeRow();
   testMachineManageSessionSameKey();
+  testPasswordActionRulesAndSheet();
 
   if (g_failures != 0) {
     printf("test_ping: %d of %d checks FAILED\n", g_failures, g_checks);

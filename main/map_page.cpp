@@ -20,6 +20,7 @@
 #include "map_panel.h"    // S527 rA: the NODES tab's age/hop/type text and its key-following order
 #include "map_view.h"
 #include "nodes_page.h"   // drawTextClipped, drawTextRightClipped, nodeTypeColour
+#include "rptr_page.h"    // S556 F5: the shared Ping password field painter
 #include "rx_path.h"      // S524 r5: hash -> positioned hop (whole-route rule)
 #include "time_source.h"  // hhmmOf: the panel row's HH:MM
 #include "diag_log.h"     // S552 K7: gate the per-frame view log on a USB host
@@ -871,7 +872,11 @@ void drawPanel(Screen& s, const MapView& v, int drawW) {
 void drawTransmissionOverlay(Screen& s, const MapView& v) {
     // A sheet sits ON the menu: while it is open the menu is still the state Esc returns to, but only the
     // sheet may be drawn (one plate at a time).
-    if (v.sheet != 0 && v.sheet_lines != nullptr && v.sheet_count > 0) {
+    if (v.sheet == 3 && v.sheet_pw_edit) {
+        // S556 F5: the Ping sheet's Password field replaces the sheet while the user types.
+        drawPingPasswordEntry(s, v.sheet_title, v.sheet_pw_text, v.sheet_pw_len, v.sheet_pw_cursor,
+                              v.sheet_pw_remember);
+    } else if (v.sheet != 0 && v.sheet_lines != nullptr && v.sheet_count > 0) {
         int n = v.sheet_count > om::ui::kRxSheetMaxRows ? om::ui::kRxSheetMaxRows : v.sheet_count;
         for (int i = 0; i < n; ++i) {
             g_sheet_lines[i].label   = v.sheet_lines[i].label;
@@ -1242,7 +1247,15 @@ void drawMap(Screen& s, const MapView& v) {
         drawHintBar(s, tm::Page::Map, hints, 4);
     } else if (v.sheet != 0) {
         // S552 K3 (bug B3): the Hop list / Details / Ping sheets are modal; a long Ping sheet adds up/dn scroll.
-        if (v.sheet_scrollable)
+        // S556 F5: a Ping sheet's bar names the Password key, and the entry field has its own typing bar.
+        if (v.sheet == 3) {
+            if (v.sheet_pw_edit)
+                drawHintBarSpecs(s, tm::Page::Map, kPingPasswordHints, kPingPasswordHintCount);
+            else if (v.sheet_scrollable)
+                drawHintBarSpecs(s, tm::Page::Map, kPingSheetScrollHints, kPingSheetScrollHintCount);
+            else
+                drawHintBarSpecs(s, tm::Page::Map, kPingSheetHints, kPingSheetHintCount);
+        } else if (v.sheet_scrollable)
             drawHintBarSpecs(s, tm::Page::Map, kMapSheetScrollHints, kMapSheetScrollHintCount);
         else
             drawHintBarSpecs(s, tm::Page::Map, kMapSheetHints, kMapSheetHintCount);

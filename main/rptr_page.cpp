@@ -555,6 +555,58 @@ void drawStatusDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
 // S529 M1: public, because main.cpp resets it on a page ENTRY. It reaches the file-local first-visible row.
 void rptrListResetScroll() { s_rptr_first = 0; }
 
+// S556 F5: the Ping sheet's Password field, in the SAME look as drawLoginDetail()'s field (S529 I1: clear
+// text on this personal device, the ONE caret painter, kPasswordMax counter, never logged).
+void drawPingPasswordEntry(Screen& s, const char* title, const char* text, size_t len, size_t cursor,
+                           bool remember_on) {
+    const int W = kTmW, H = kTmH;
+    for (int y = 0; y < H; y += 2) s.fillRect(0, y, W, 1, kBg);
+    const int sheet_w = 620;
+    const int pad     = 12;
+    const int head_h  = 56;
+    const int field_h = 52;
+    const int sheet_h = 2 * pad + head_h + 20 + field_h + 14 + 22 + 22 + 20;
+    const int x0      = (W - sheet_w) / 2;
+    int       y0      = H - kTmHintH - 8 - sheet_h;
+    if (y0 < 4) y0 = 4;
+
+    s.fillRect(x0, y0, sheet_w, sheet_h, kPanel);
+    s.frame(x0, y0, sheet_w, sheet_h, 2, kAcc);
+    drawTextClipped(s, Face::Title, x0 + 20, textBaseline(s, Face::Title, y0 + pad, 34), sheet_w - 40,
+                    title != nullptr ? title : "Ping", kInk);
+    drawTextClipped(s, Face::Meta, x0 + 20, textBaseline(s, Face::Meta, y0 + pad + 34, 22), sheet_w - 40,
+                    "ping password", kDim);
+    s.hline(x0 + 1, x0 + sheet_w - 1, y0 + pad + head_h - 1, kLine);
+
+    int y = y0 + pad + head_h;
+    drawText(s, Face::Meta, x0 + 20, textBaseline(s, Face::Meta, y, 20), "Password (never logged)", kDim);
+    y += 20;
+    const int fx = x0 + 20;
+    const int fw = sheet_w - 40;
+    s.fillRect(fx, y, fw, field_h, kFieldBg);
+    s.frame(fx, y, fw, field_h, 2, kAcc);
+    const char* typed = text != nullptr ? text : "";
+    if (typed[0] == '\0')
+        drawText(s, Face::Meta, fx + 14, textBaseline(s, Face::Meta, y, field_h), "type the password",
+                 kDimmer);
+    drawTextField(s, Face::Row, fx + 14, y, field_h, fw - 24, typed, cursor, kInk, false);
+    y += field_h + 14;
+    char line[128];
+    snprintf(line, sizeof(line), "%u / %d characters · Enter pings · Esc back", (unsigned)len,
+             rptr::kPasswordMax);
+    drawText(s, Face::Meta, x0 + 20, textBaseline(s, Face::Meta, y, 22), line, kDimmer);
+    y += 22;
+    drawText(s, Face::Hint, x0 + 20, textBaseline(s, Face::Hint, y, 22),
+             "Empty entry clears the saved password", kDimmer);
+    y += 22;
+    if (remember_on)
+        drawText(s, Face::Hint, x0 + 20, textBaseline(s, Face::Hint, y, 20), "Remember passwords is On",
+                 kDimmer);
+    else
+        drawText(s, Face::Hint, x0 + 20, textBaseline(s, Face::Hint, y, 20),
+                 "Remember passwords is Off: used for this Ping only", kDimmer);
+}
+
 void drawRptr(Screen& s, const RptrView& v) {
     const int W = kTmW, H = kTmH;
     s.clear((uint16_t)kBg);
@@ -608,21 +660,26 @@ void drawRptr(Screen& s, const RptrView& v) {
     // the scan list while it is open.
     const bool ping_open = v.mode == RptrMode::List && v.ping != nullptr && v.ping_total > 0;
     if (ping_open) {
-        int n = v.ping_total - v.ping_scroll;
-        if (n > kRxSheetMaxRows) n = kRxSheetMaxRows;
-        if (n < 0) n = 0;
-        for (int i = 0; i < n; ++i) {
-            RxSheetLine row;
-            if (!rptr::pingSheetLineAt(*v.ping, v.ping_scroll + i, &row)) row = RxSheetLine();
-            g_rptr_ping_rows[i] = row;
-            g_rptr_ping_lines[i].label   = g_rptr_ping_rows[i].label;
-            g_rptr_ping_lines[i].value   = g_rptr_ping_rows[i].value;
-            g_rptr_ping_lines[i].dim     = g_rptr_ping_rows[i].dim;
-            g_rptr_ping_lines[i].focused = false;
-        }
         char title[40];
         snprintf(title, sizeof(title), "%s", v.ping->name[0] != '\0' ? v.ping->name : "Ping");
-        drawChatSheet(s, title, "ping", g_rptr_ping_lines, n, 12, 56, 26);
+        if (v.ping_pw_edit) {
+            drawPingPasswordEntry(s, title, v.ping_pw_text, v.ping_pw_len, v.ping_pw_cursor,
+                                  v.ping_pw_remember);
+        } else {
+            int n = v.ping_total - v.ping_scroll;
+            if (n > kRxSheetMaxRows) n = kRxSheetMaxRows;
+            if (n < 0) n = 0;
+            for (int i = 0; i < n; ++i) {
+                RxSheetLine row;
+                if (!rptr::pingSheetLineAt(*v.ping, v.ping_scroll + i, &row)) row = RxSheetLine();
+                g_rptr_ping_rows[i] = row;
+                g_rptr_ping_lines[i].label   = g_rptr_ping_rows[i].label;
+                g_rptr_ping_lines[i].value   = g_rptr_ping_rows[i].value;
+                g_rptr_ping_lines[i].dim     = g_rptr_ping_rows[i].dim;
+                g_rptr_ping_lines[i].focused = false;
+            }
+            drawChatSheet(s, title, "ping", g_rptr_ping_lines, n, 12, 56, 26);
+        }
     }
 
     HintItem hints[7];
@@ -698,6 +755,14 @@ void drawRptr(Screen& s, const RptrView& v) {
     if (v.picker != nullptr && v.picker->open) {
         drawEmojiSheet(s, *v.picker);
         drawEmojiHintBar(s, tm::Page::Rptr);
+    } else if (ping_open) {
+        // S556 F5: the Ping sheet's bar names the Password key; the entry field replaces it while typing.
+        if (v.ping_pw_edit)
+            drawHintBarSpecs(s, tm::Page::Rptr, kPingPasswordHints, kPingPasswordHintCount);
+        else if (v.ping_scrollable)
+            drawHintBarSpecs(s, tm::Page::Rptr, kPingSheetScrollHints, kPingSheetScrollHintCount);
+        else
+            drawHintBarSpecs(s, tm::Page::Rptr, kPingSheetHints, kPingSheetHintCount);
     } else {
         drawHintBar(s, tm::Page::Rptr, hints, n);
     }

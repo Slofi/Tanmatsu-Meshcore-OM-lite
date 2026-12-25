@@ -45,6 +45,12 @@ struct RptrView {
     int  ping_scroll     = 0;
     int  ping_total      = 0;
     bool ping_scrollable = false;
+    // S556 F5: the Ping sheet's Password entry over the sheet (same field look as the login sub-page).
+    bool        ping_pw_edit = false;
+    const char* ping_pw_text = "";
+    size_t      ping_pw_len = 0;
+    size_t      ping_pw_cursor = 0;
+    bool        ping_pw_remember = true;
 
     // Login sub-page.
     const char*  target = "";          // the repeater's name (or its key prefix)
@@ -102,6 +108,11 @@ struct RptrView {
 };
 
 void drawRptr(Screen& s, const RptrView& v);
+
+// S556 F5: the Ping sheet's Password field, in the SAME look as the RPTR login field (clear text, caret,
+// kPasswordMax counter, never logged). Shared by the Map, Nodes and RPTR Ping sheets.
+void drawPingPasswordEntry(Screen& s, const char* title, const char* text, size_t len, size_t cursor,
+                           bool remember_on);
 
 // S529 M1: entering the RPTR page starts the LIST at row 0, so the page-local scroll that follows the focus
 // must start there too. main.cpp calls this on a page ENTRY (never on a redraw or a Map › Manage landing).
