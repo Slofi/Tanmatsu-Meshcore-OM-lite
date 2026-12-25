@@ -2265,9 +2265,13 @@ bool settingsApplyRead(Settings* s, const char* read_cmd, const char* reply) {
     return true;
   }
   if (strcmp(read_cmd, kCliGetOwner) == 0) {
-    char v[kOwnerMax + 1];
-    if (!cliStripPrefix(reply, v, sizeof(v))) return false;
-    snprintf(s->owner, sizeof(s->owner), "%s", v);
+    // S556 B-4: CommonCLI.cpp:730-739 answers exactly "> " when owner_info is empty (the default on a
+    // fresh repeater, and the state after clearing it), so an empty body is a VALID empty value. The
+    // ">" prefix is still required, so an Error/ERR line can never clear the row.
+    if (reply[0] != '>') return false;
+    const char* p = reply + 1;
+    while (*p == ' ') p++;
+    snprintf(s->owner, sizeof(s->owner), "%s", p);
     s->ownerOk = true;
     return true;
   }

@@ -55,8 +55,15 @@ constexpr uint8_t kAnonTypeBasic      = 0x03;
 constexpr uint8_t kCtlDiscoverReq = 0x80;
 constexpr uint8_t kCtlDiscoverResp = 0x90;
 constexpr uint8_t kAdvTypeRepeater = 2;
-// sendFlood() uses the app's flood hash size (2 on this mesh); a DIRECT frame copies the contact's path_len.
-constexpr uint8_t kFloodPathLen = 0x40;
+// S556 B-11: a flood's path_len byte comes from the app's Path hash setting (1..3 bytes), NOT a hardcoded
+// 2-byte hash. Upstream sendFlood calls setPathHashSizeAndCount(path_hash_size, 0) (Mesh.cpp:637-646,
+// Packet.h:83), so the byte is ((hash_size - 1) << 6) | 0: 0x00, 0x40, 0x80. A DIRECT frame copies the
+// contact's stored path_len. `flood_hash_bytes` defaults to 2 so old callers keep today's frame; the
+// device passes om::radiosettings::pathHash().
+constexpr uint8_t kDefaultFloodHashBytes = 2;
+inline uint8_t floodPathLen(uint8_t hash_bytes) {
+  return (hash_bytes >= 1 && hash_bytes <= 3) ? (uint8_t)((hash_bytes - 1) << 6) : (uint8_t)0xFF;
+}
 
 // The scan request. `tag` is the random value the answers must echo. Returns the frame length or 0.
 size_t buildScan(uint32_t tag, uint8_t* out, size_t cap);
@@ -67,12 +74,14 @@ size_t buildScan(uint32_t tag, uint8_t* out, size_t cap);
 // simple_repeater/MyMesh.cpp:92-105 checks the ACL and then compares against `_prefs.guest_password`).
 size_t buildLogin(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                   const uint8_t secret[meshcore::kSecretBytes], uint32_t timestamp, const char* password,
-                  const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap);
+                  const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap,
+                  uint8_t flood_hash_bytes = kDefaultFloodHashBytes);
 
 // The status request. Same route rule as buildLogin.
 size_t buildStatusRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                           const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint32_t random_blob,
-                          const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap);
+                          const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap,
+                          uint8_t flood_hash_bytes = kDefaultFloodHashBytes);
 
 // ---- S556: the rest of the repeater Ping's requests (same route rule as buildStatusRequest) ----
 // All REQ replies begin with the request tag reflected back (MyMesh.cpp:214) and a REQ timestamp must be newer
@@ -81,17 +90,20 @@ size_t buildStatusRequest(const meshcore::Identity& self, const uint8_t dest_pub
 // companion's binary-request path (examples/companion_radio/MyMesh.cpp:1719-1730 with an empty payload).
 size_t buildTelemetryRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                              const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint32_t random_blob,
-                             const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap);
+                             const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap,
+                             uint8_t flood_hash_bytes = kDefaultFloodHashBytes);
 // GET_NEIGHBOURS (0x06): tag(4) | 0x06 | version(0) | count | offset(2 LE) | order_by | pubkey_prefix_len |
 // random(4)  (the request layout from MyMesh.cpp:276-291 and meshcore/commands/binary.py:155-166).
 size_t buildNeighboursRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                               const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint8_t count,
                               uint16_t offset, uint8_t order_by, uint8_t prefix_len, uint32_t random_blob,
-                              const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap);
+                              const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap,
+                              uint8_t flood_hash_bytes = kDefaultFloodHashBytes);
 // GET_OWNER_INFO (0x07): tag(4) | 0x07 (FIRMWARE_VER_LEVEL >= 2, MyMesh.cpp:372-374).
 size_t buildOwnerInfoRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                              const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint32_t random_blob,
-                             const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap);
+                             const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap,
+                             uint8_t flood_hash_bytes = kDefaultFloodHashBytes);
 
 // ANON_REQ OWNER (0x02) / REGIONS (0x01): DIRECT only, because the repeater answers anonymous requests only
 // when packet->isRouteDirect() (MyMesh.cpp:584-589). The plaintext is
@@ -135,7 +147,8 @@ constexpr uint8_t kTxtTypeCliData = 1;
 
 size_t buildCli(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                 const uint8_t secret[meshcore::kSecretBytes], uint32_t timestamp, const char* line,
-                const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap);
+                const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap,
+                uint8_t flood_hash_bytes = kDefaultFloodHashBytes);
 
 // The repeater's ANSWER: a TXT_MSG with the SAME CLI type, from the node whose key we logged in to (usually not in
 // the contact table). openCliAnswer accepts a frame addressed to us and sourced by `from_pub` whose MAC opens with

@@ -42,6 +42,10 @@ bool statusRequest(bool login = false);              // refresh the open repeate
 // and replies are attributed by the reflected tag / the waiting step (see rptr::routePingReplyEx). One Ping at
 // a time device-wide (the UI also checks mc::nodePingActive() for a non-repeater Ping).
 bool pingStart(const uint8_t pub[meshcore::kPubKeyBytes], const char* name);
+// S556 B-I2: start the SAME Ping engine from the RPTR scan list for any scanned repeater carrying its
+// full 32-byte key (no contact row needed; flood route when no stored route is known). False when the
+// row is gone, the key is not full (rptr::pingFoundKeyNotice() says why), or another Ping is running.
+bool pingStartFoundByKey(const uint8_t* prefix6);
 bool pingActive();          // locks internally; true while a Ping is running
 void pingCancel();          // Esc/close: stop waiting; packets already sent are not recalled
 uint32_t pingSerial();      // locks internally; bumps on every state change (answer/timeout/cancel)

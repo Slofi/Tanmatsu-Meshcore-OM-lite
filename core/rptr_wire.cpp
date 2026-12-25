@@ -24,12 +24,15 @@ bool validPathLen(uint8_t path_len) {
 }
 
 // A shared route preamble: header already decided, then path_len/path. Returns bytes written or 0.
+// S556 B-11: `flood_hash_bytes` (1..3) is the app's Path hash setting; the flood path_len byte is
+// ((hash_size - 1) << 6) | 0 (Mesh.cpp:637-646 sendFlood -> Packet.h:83 setPathHashSizeAndCount).
 size_t writeRoute(uint8_t* out, size_t cap, uint8_t header, const uint8_t* path, uint8_t path_len,
-                  size_t* path_bytes) {
+                  uint8_t flood_hash_bytes, size_t* path_bytes) {
   const bool flood = (path == nullptr);
   uint8_t len = 0;
   if (flood) {
-    len = kFloodPathLen;
+    len = floodPathLen(flood_hash_bytes);
+    if (len == 0xFF) return 0;
   } else {
     if (!validPathLen(path_len)) return 0;
     len = path_len;
@@ -59,7 +62,8 @@ size_t buildScan(uint32_t tag, uint8_t* out, size_t cap) {
 
 size_t buildLogin(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                   const uint8_t secret[meshcore::kSecretBytes], uint32_t timestamp, const char* password,
-                  const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap) {
+                  const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap,
+                  uint8_t flood_hash_bytes) {
   if (dest_pub == nullptr || secret == nullptr || password == nullptr || out == nullptr) return 0;
   size_t pw_len = strlen(password);
   if (pw_len > (size_t)kPasswordMax) pw_len = (size_t)kPasswordMax;
@@ -78,7 +82,7 @@ size_t buildLogin(const meshcore::Identity& self, const uint8_t dest_pub[kPubKey
 
   const uint8_t header = (uint8_t)((path == nullptr ? kRouteFlood : kRouteDirect) | (kTypeAnonReq << 2));
   size_t path_bytes = 0;
-  const size_t at = writeRoute(out, cap, header, path, path_len, &path_bytes);
+  const size_t at = writeRoute(out, cap, header, path, path_len, flood_hash_bytes, &path_bytes);
   if (at == 0) return 0;
 
   // createAnonDatagram (Mesh.cpp:520-533): dest hash, the SENDER'S FULL PUBLIC KEY, then MAC+ciphertext.
@@ -94,7 +98,8 @@ size_t buildLogin(const meshcore::Identity& self, const uint8_t dest_pub[kPubKey
 
 size_t buildStatusRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                           const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint32_t random_blob,
-                          const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap) {
+                          const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap,
+                          uint8_t flood_hash_bytes) {
   if (dest_pub == nullptr || secret == nullptr || out == nullptr) return 0;
   // temp = tag(4) | REQ_TYPE_GET_STATUS | reserved(4 zero) | random(4)   (BaseChatMesh.cpp:690-700)
   uint8_t temp[13];
@@ -109,7 +114,7 @@ size_t buildStatusRequest(const meshcore::Identity& self, const uint8_t dest_pub
 
   const uint8_t header = (uint8_t)((path == nullptr ? kRouteFlood : kRouteDirect) | (kTypeReq << 2));
   size_t path_bytes = 0;
-  const size_t at = writeRoute(out, cap, header, path, path_len, &path_bytes);
+  const size_t at = writeRoute(out, cap, header, path, path_len, flood_hash_bytes, &path_bytes);
   if (at == 0) return 0;
 
   // createDatagram (Mesh.cpp:490-509): dest hash, src hash, then MAC+ciphertext.
@@ -128,13 +133,13 @@ namespace {
 // status/telemetry/neighbours/owner-info builders so the route preamble and the datagram layout cannot drift.
 size_t sealReq(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                const uint8_t secret[meshcore::kSecretBytes], const uint8_t* temp, size_t temp_len,
-               const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap) {
+               const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap, uint8_t flood_hash_bytes) {
   uint8_t sealed[meshcore::kMaxPayload];
   const size_t sealed_len = meshcore::sealPayload(secret, sealed, sizeof(sealed), temp, temp_len);
   if (sealed_len == 0) return 0;
   const uint8_t header = (uint8_t)((path == nullptr ? kRouteFlood : kRouteDirect) | (kTypeReq << 2));
   size_t path_bytes = 0;
-  const size_t at = writeRoute(out, cap, header, path, path_len, &path_bytes);
+  const size_t at = writeRoute(out, cap, header, path, path_len, flood_hash_bytes, &path_bytes);
   if (at == 0) return 0;
   const size_t need = at + 2 + sealed_len;
   if (need > cap) return 0;
@@ -149,19 +154,21 @@ size_t sealReq(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyByt
 
 size_t buildTelemetryRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                              const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint32_t random_blob,
-                             const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap) {
+                             const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap,
+                             uint8_t flood_hash_bytes) {
   (void)random_blob;   // the 16-byte block padding already makes the ciphertext unique
   if (dest_pub == nullptr || secret == nullptr || out == nullptr) return 0;
   uint8_t temp[5];
   putLe32(temp, tag);
   temp[4] = kReqTypeTelemetry;
-  return sealReq(self, dest_pub, secret, temp, sizeof(temp), path, path_len, out, cap);
+  return sealReq(self, dest_pub, secret, temp, sizeof(temp), path, path_len, out, cap, flood_hash_bytes);
 }
 
 size_t buildNeighboursRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                               const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint8_t count,
                               uint16_t offset, uint8_t order_by, uint8_t prefix_len, uint32_t random_blob,
-                              const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap) {
+                              const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap,
+                              uint8_t flood_hash_bytes) {
   if (dest_pub == nullptr || secret == nullptr || out == nullptr) return 0;
   uint8_t temp[15];
   putLe32(temp, tag);
@@ -173,18 +180,19 @@ size_t buildNeighboursRequest(const meshcore::Identity& self, const uint8_t dest
   temp[9] = order_by;
   temp[10] = prefix_len;
   putLe32(&temp[11], random_blob);
-  return sealReq(self, dest_pub, secret, temp, sizeof(temp), path, path_len, out, cap);
+  return sealReq(self, dest_pub, secret, temp, sizeof(temp), path, path_len, out, cap, flood_hash_bytes);
 }
 
 size_t buildOwnerInfoRequest(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                              const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint32_t random_blob,
-                             const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap) {
+                             const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap,
+                             uint8_t flood_hash_bytes) {
   (void)random_blob;
   if (dest_pub == nullptr || secret == nullptr || out == nullptr) return 0;
   uint8_t temp[5];
   putLe32(temp, tag);
   temp[4] = kReqTypeOwnerInfo;
-  return sealReq(self, dest_pub, secret, temp, sizeof(temp), path, path_len, out, cap);
+  return sealReq(self, dest_pub, secret, temp, sizeof(temp), path, path_len, out, cap, flood_hash_bytes);
 }
 
 bool buildReplyPath(uint8_t out_path_len, const uint8_t* out_path, uint8_t* out, size_t cap, size_t* written) {
@@ -226,7 +234,7 @@ size_t buildAnonRequest(const meshcore::Identity& self, const uint8_t dest_pub[k
 
   const uint8_t header = (uint8_t)(kRouteDirect | (kTypeAnonReq << 2));
   size_t path_bytes = 0;
-  const size_t at = writeRoute(out, cap, header, out_path, out_path_len, &path_bytes);
+  const size_t at = writeRoute(out, cap, header, out_path, out_path_len, kDefaultFloodHashBytes, &path_bytes);
   if (at == 0) return 0;
   const size_t need = at + 1 + kPubKeyBytes + sealed_len;
   if (need > cap || need > 2 + path_bytes + meshcore::kMaxPayload) return 0;
@@ -306,7 +314,8 @@ bool parseStatusAnswer(const uint8_t* plain, size_t len, Status* out) {
 // ------------------------------------------------------------------------------- EST-470: the CLI path
 size_t buildCli(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBytes],
                 const uint8_t secret[meshcore::kSecretBytes], uint32_t timestamp, const char* line,
-                const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap) {
+                const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap,
+                uint8_t flood_hash_bytes) {
   if (dest_pub == nullptr || secret == nullptr || line == nullptr || out == nullptr) return 0;
   const size_t text_len = strlen(line);
   if (text_len == 0 || text_len > meshcore::kMaxText) return 0;
@@ -323,7 +332,7 @@ size_t buildCli(const meshcore::Identity& self, const uint8_t dest_pub[kPubKeyBy
 
   const uint8_t header = (uint8_t)((path == nullptr ? kRouteFlood : kRouteDirect) | (kTypeTxtMsg << 2));
   size_t path_bytes = 0;
-  const size_t at = writeRoute(out, cap, header, path, path_len, &path_bytes);
+  const size_t at = writeRoute(out, cap, header, path, path_len, flood_hash_bytes, &path_bytes);
   if (at == 0) return 0;
 
   // createDatagram (Mesh.cpp:490-509): dest hash, src hash, then MAC+ciphertext.

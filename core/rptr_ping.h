@@ -81,6 +81,12 @@ inline PingReplyOwner routePingReply(bool ping_pending, bool opens_with_ping_sec
                           ping_pending && opens_with_ping_secret && is_status_answer, false, session_takes);
 }
 
+// S556 B-9: LOGIN_OK carries no request tag (MyMesh.cpp:135-144), so two logins to the SAME repeater must
+// never be on the air together: the Ping's Login step waits while the RPTR Manage session is logging in to
+// that key, and a Manage login to that key is refused while a Ping's Login step is in flight.
+inline bool pingLoginMaySend(bool sameKeySessionLoginBusy) { return !sameKeySessionLoginBusy; }
+inline bool sessionLoginMaySend(bool sameKeyPingLoginInFlight) { return !sameKeyPingLoginInFlight; }
+
 // --------------------------------------------------------------------------------------------- parsers
 // LOGIN_OK (simple_repeater/MyMesh.cpp:136-144). The body is the 4-byte repeater clock followed by either the
 // 13-byte RESP_SERVER_LOGIN_OK record or legacy "OK". Stricter than loginParse(): a status reply whose first
@@ -202,9 +208,16 @@ struct PingTrace {
   uint32_t rttMs         = 0;
   bool     haveRtt       = false;
 };
+// S556 B-3: upstream Mesh.cpp:53-57 only calls onTraceRecv when the header path has consumed the whole
+// planned hash path: `offset = pkt->path_len << path_sz; if (offset >= len)`. A relay's copy still on the
+// way has offset < len and must keep the Ping's Trace step waiting, never finish it as a partial answer.
+bool pingTracePathComplete(const meshcore::View& pkt, uint32_t expected_tag, const TracePlan& plan);
+bool pingTraceIsPartialCopy(const meshcore::View& pkt, uint32_t expected_tag, const TracePlan& plan);
+
 // Parse a received TRACE answer against the plan we sent. `pkt.path` holds one SNR (x4) per forwarding entry;
 // `signal_dbm` is OUR receive signal for the frame that came back (the final "-> us" leg). The parser checks
-// the reflected tag, route DIRECT and the flags' hash size, and bounds every read by the frame lengths.
+// the reflected tag, route DIRECT, the flags' hash size, the complete end-of-path rule, and bounds every read
+// by the frame lengths.
 bool parsePingTraceAnswer(const meshcore::View& pkt, uint32_t expected_tag, const TracePlan& plan,
                           const char* targetName, PingNamer namer, void* namer_ctx, int signal_dbm,
                           PingTrace* out);
@@ -247,6 +260,65 @@ void pingClockInfo(uint32_t repeaterClock, uint32_t ourEpoch, bool ourClockPlaus
 enum class PingStep : uint8_t { Idle = 0, Login, Status, Telemetry, Neighbours, OwnerInfo, AnonOwner, AnonRegions, Trace, Done };
 enum class PingPhase : uint8_t { Idle = 0, Send, Wait, Done, Cancelled };
 
+// S556 B-10: which answer belongs to the step that is waiting. A login reply has no request tag (it starts
+// with the repeater's clock, MyMesh.cpp:135-144), so ONLY the Login step may take one; `tag == expected`
+// is not enough for a tag-bearing step, because a login reply's first 4 bytes (the repeater's clock in
+// epoch seconds) can equal our epoch-second request tag on a clock-synced mesh.
+inline bool pingReplyMatchesStep(bool waiting, PingStep step, bool is_login, uint32_t tag, uint32_t expected) {
+  if (!waiting) return false;
+  if (step == PingStep::Login) return is_login;
+  if (step == PingStep::Trace) return false;
+  return !is_login && tag == expected;
+}
+
+// S556 B-1 + B-10: a 16-byte tag-bearing answer whose body is all zeros (a zero-neighbour
+// Neighbours reply is the real case) also fits parseLoginReplyStrict's LOGIN_OK shape. When the
+// waiting step is tag-bearing and the tag matches AND the payload parses as that step's answer,
+// it IS the answer, not a login reply; only a login-shaped record that does not parse as the
+// waiting step's answer is routed as a login.
+inline bool pingReplyIsLoginForStep(bool is_login_strict, PingStep step, uint32_t tag, uint32_t expected,
+                                    bool step_answer_parses) {
+  if (step != PingStep::Login && step != PingStep::Trace && tag == expected && step_answer_parses) return false;
+  return is_login_strict;
+}
+
+// S556 B-I2: the RPTR scan list can Ping any row carrying the repeater's full 32-byte key (no contact row
+// needed). Returns 1 when the row can be pinged (message untouched), else fills the honest reason and 0.
+inline int pingFoundKeyNotice(uint8_t keyLen, char* out, size_t cap) {
+  if (keyLen >= meshcore::kPubKeyBytes) return 1;
+  if (out != nullptr && cap > 0)
+    snprintf(out, cap, "Ping needs the full key: this row has %u of %u bytes", (unsigned)keyLen,
+             (unsigned)meshcore::kPubKeyBytes);
+  return 0;
+}
+
+// S556 B-I3: the repeater's anonymous budget. Upstream simple_repeater keeps anon_limiter(4, 180)
+// (examples/simple_repeater/MyMesh.cpp:869; RateLimiter.h: 4 per 180 s window) and a denied anonymous request
+// gets NO reply at all (onAnonDataRecv returns when reply_len == 0, MyMesh.cpp:594). Full OM tracks the four
+// slots per repeater key so it never puts a request on the air that the repeater will refuse
+// (mesh_mc.py:687-710, `_mc_anon_rate_check`): a sliding 180 s window of the last four send times.
+constexpr int      kAnonMaxRequests = 4;
+constexpr uint32_t kAnonWindowMs    = 180000;
+constexpr int      kAnonBudgetKeys  = 8;   // Pings are one at a time; a Ping spends at most 2 slots
+
+struct AnonBudgetEntry {
+  uint8_t  key[meshcore::kPubKeyBytes] = {};
+  uint8_t  count = 0;                          // live stamps, oldest first
+  uint32_t stamps[kAnonMaxRequests] = {};      // monotonic ms
+};
+
+struct AnonBudget {
+  AnonBudgetEntry entries[kAnonBudgetKeys];
+
+  // True when one more anonymous request to `key` is allowed at `nowMs`. False and *waitSec (1..180)
+  // when all four slots inside the 180 s window are already spent.
+  bool canSend(const uint8_t key[meshcore::kPubKeyBytes], uint32_t nowMs, uint32_t* waitSec = nullptr) const;
+  // Record a request that actually went on the air (the caller reserves via canSend() first).
+  void noteSent(const uint8_t key[meshcore::kPubKeyBytes], uint32_t nowMs);
+  // Seconds until the oldest live slot expires; 0 when a request is allowed now.
+  uint32_t waitSeconds(const uint8_t key[meshcore::kPubKeyBytes], uint32_t nowMs) const;
+};
+
 struct PingConfig {
   uint8_t  key[meshcore::kPubKeyBytes] = {};
   char     name[40]                    = "";
@@ -255,7 +327,9 @@ struct PingConfig {
   uint8_t  outPath[meshcore::kMaxPath] = {};
   bool     hasSavedPassword            = false;   // a non-empty RPT2 record exists (the text is never copied here)
   uint8_t  directHashBytes             = 2;       // app pathHash() for a direct neighbour's trace hash (1..3)
-  uint32_t ourEpoch                    = 0;       // OUR clock at start, for the clock-offset row
+  // S556 B-8: OUR clock at start. The reply handlers add the elapsed time since start, so the clock-offset
+  // row compares the repeater's reply against OUR clock at the moment that reply arrived.
+  uint32_t ourEpoch                    = 0;
   bool     ourClockPlausible           = false;
   bool     ourClockTrustworthy         = false;   // GPS or mesh-adopted source
 };
@@ -315,9 +389,13 @@ struct PingResult {
   bool     anonOwnerTried     = false;
   bool     anonOwnerAnswered  = false;
   AnonOwner anonOwner;
+  bool     anonOwnerRateLimited = false;   // S556 B-I3: not sent (local 4/180 s budget exhausted)
+  uint32_t anonOwnerRetrySec    = 0;
   bool     anonRegionsTried    = false;
   bool     anonRegionsAnswered = false;
   AnonRegions anonRegions;
+  bool     anonRegionsRateLimited = false;
+  uint32_t anonRegionsRetrySec    = 0;
 
   // 4. Trace
   bool     traceTried     = false;
@@ -339,6 +417,9 @@ constexpr const char* kPingNoAnswerReachable =
     "Reached, but it has a guest password: battery and status need a login (RPTR Manage).";
 constexpr const char* kPingNoAnswerNothing =
     "No answer: the repeater did not hear us, or it has a guest password.";
+// S556 B-I3: when our own budget stopped the anonymous steps, say so instead of "no answer".
+constexpr const char* kPingRateLimited =
+    "Rate limited: the repeater allows 4 anonymous requests per 180 s.";
 const char* pingHonestResult(const PingResult& r);
 
 class PingMachine {
@@ -377,6 +458,9 @@ class PingMachine {
   bool onOwnerInfoReply(const OwnerInfo& o, uint32_t nowMs);
   bool onAnonOwnerReply(const AnonOwner& o, uint32_t nowMs);
   bool onAnonRegionsReply(const AnonRegions& regs, uint32_t nowMs);
+  // S556 B-I3: the budget table refused this anonymous Send step before anything went on the air.
+  // Marks the step rate-limited with the wait seconds and advances (false when not an anon Send step).
+  bool onAnonRateLimited(uint32_t waitSec, uint32_t nowMs);
   bool onTraceReply(const PingTrace& tr, uint32_t nowMs);
   // The reflected tag matched the waiting step but the payload did not parse: the step is a no-answer.
   bool onBadReply(uint32_t nowMs);
@@ -395,6 +479,8 @@ class PingMachine {
   void advance(uint32_t nowMs);
   void finish(uint32_t nowMs);
   void refreshProgress();
+  // S556 B-8: OUR epoch seconds at the reply instant (start epoch + elapsed monotonic ms).
+  uint32_t ourEpochAt(uint32_t nowMs) const;
 
   PingResult r_;
   PingPhase  ph_ = PingPhase::Idle;

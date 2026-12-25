@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "chat_meta.h"   // S527 rB: signalReadingText, the ONE packet-signal label
+#include "chat_page.h"   // S556 B-I2: drawChatSheet / SheetLine, the app's ONE sheet look
 #include "chrome.h"
 #include "emoji_sheet.h" // S529 M4: the picker over the Name/Owner field
 #include "launcher_page.h"
@@ -16,6 +17,11 @@
 namespace om {
 namespace ui {
 namespace {
+
+// S556 B-I2: the visible Ping sheet rows, copied out of the shared PingResult one at a time (the page's
+// main-task stack never holds the whole result). File-scope, like the Nodes page's sheet buffers.
+RxSheetLine g_rptr_ping_rows[kRxSheetMaxRows];
+SheetLine   g_rptr_ping_lines[kRxSheetMaxRows];
 
 const char* modeRight(const RptrView& v, char* buf, size_t cap) {
     if (v.mode == RptrMode::Status) {
@@ -145,7 +151,10 @@ void drawListDetail(Screen& s, const RptrView& v, int x, int rw, int top) {
                  f.inContacts ? "in contacts" : "answered the scan");
         drawText(s, Face::Kv, x, y, line, kDim);
         y += 30;
-        drawText(s, Face::Hint, x, y, "Enter = log in", kAcc);
+        // S556 B-I2: Ping starts from this list only when the row carries the repeater's full 32-byte key.
+        drawText(s, Face::Hint, x, y,
+                 f.keyLen >= rptr::kPubKeyBytes ? "Enter = log in · p = Ping" : "Enter = log in · p needs full key",
+                 kAcc);
     } else {
         drawText(s, Face::Body, x, y + 8,
                  v.found != nullptr && v.found->listening ? "Listening…" : "Press s to scan.", kDim);
@@ -595,21 +604,49 @@ void drawRptr(Screen& s, const RptrView& v) {
         drawListDetail(s, v, x, rw, work_top);
     }
 
-    HintItem hints[5];
+    // S556 B-I2: the ONE repeater Ping sheet (same rows and look as the Nodes/Map sheets), drawn over
+    // the scan list while it is open.
+    const bool ping_open = v.mode == RptrMode::List && v.ping != nullptr && v.ping_total > 0;
+    if (ping_open) {
+        int n = v.ping_total - v.ping_scroll;
+        if (n > kRxSheetMaxRows) n = kRxSheetMaxRows;
+        if (n < 0) n = 0;
+        for (int i = 0; i < n; ++i) {
+            RxSheetLine row;
+            if (!rptr::pingSheetLineAt(*v.ping, v.ping_scroll + i, &row)) row = RxSheetLine();
+            g_rptr_ping_rows[i] = row;
+            g_rptr_ping_lines[i].label   = g_rptr_ping_rows[i].label;
+            g_rptr_ping_lines[i].value   = g_rptr_ping_rows[i].value;
+            g_rptr_ping_lines[i].dim     = g_rptr_ping_rows[i].dim;
+            g_rptr_ping_lines[i].focused = false;
+        }
+        char title[40];
+        snprintf(title, sizeof(title), "%s", v.ping->name[0] != '\0' ? v.ping->name : "Ping");
+        drawChatSheet(s, title, "ping", g_rptr_ping_lines, n, 12, 56, 26);
+    }
+
+    HintItem hints[7];
     int n = 0;
-    hints[n++] = {"up/dn", "move"};
-    if (v.mode == RptrMode::List) {
+    if (ping_open) {
+        if (v.ping_scrollable) hints[n++] = {"up/dn", "scroll"};
+        hints[n++] = {"esc", "back"};
+    } else {
+        hints[n++] = {"up/dn", "move"};
+    }
+    if (!ping_open && v.mode == RptrMode::List) {
         hints[n++] = {"Enter", "log in"};
+        hints[n++] = {"p", "ping"};
         hints[n++] = {"s", "scan"};
         // S526 rE: measured on sans_hint11 (main/fonts/sans_hint11.bin): the five items are 96 + 93 + 78 +
         // 117 + 78 = 462 px; they start at x=18 and end at 480, while the bar's non-Launcher limit is
-        // right_start - 8 = 774 (800 - kTmPad - 8), so 294 px stay free and nothing is dropped.
+        // right_start - 8 = 774 (800 - kTmPad - 8), so 294 px stay free and nothing is dropped. (S556
+        // B-I2 adds `p ping`: ~78 px more, still well inside the bar.)
         hints[n++] = {"r", "forget login"};
         hints[n++] = {"esc", "back"};
-    } else if (v.mode == RptrMode::Login) {
+    } else if (!ping_open && v.mode == RptrMode::Login) {
         hints[n++] = {"Enter", "send"};
         hints[n++] = {"esc", "back"};
-    } else {
+    } else if (!ping_open) {
         // EST-470: the status view's settings rows. Left/Right is the TX power draft, the only stepper here.
         // S528 v113: the wildcard region row is read-only, and the REGIONS heading's Enter is a READ.
         bool region_ro = false;

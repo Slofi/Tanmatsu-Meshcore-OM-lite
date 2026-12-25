@@ -2215,7 +2215,9 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
         } else {
         {
             StoreLock l;
-            rxLogAnnotate(g_rx, meshcore::frameFingerprint(v), (uint8_t)RxKind::Dm, peer_name);
+            // S556 B-I4: the DM peer key was verified by dmOpen; keep its prefix so the HEARD sender
+            // survives a contact rename (and a new contact reusing the old name).
+            rxLogAnnotateSender(g_rx, meshcore::frameFingerprint(v), (uint8_t)RxKind::Dm, peer_name, peer_pub, 4);
             DmMessage m;
             memcpy(m.peer_pub, peer_pub, sizeof(m.peer_pub));
             snprintf(m.peer_name, sizeof(m.peer_name), "%s", peer_name);
@@ -2345,7 +2347,8 @@ void onPacket(const uint8_t* buf, size_t len, int rssi_dbm, int snr_db, int sign
         om::time_source::noteAdvert(ts, pub, sizeof(pub));
         {
             StoreLock l;
-            rxLogAnnotate(g_rx, meshcore::frameFingerprint(v), (uint8_t)RxKind::Advert, name);
+            // S556 B-I4: the advert signature verified `pub`; keep its prefix for the HEARD sender.
+            rxLogAnnotateSender(g_rx, meshcore::frameFingerprint(v), (uint8_t)RxKind::Advert, name, pub, 4);
             rebindRestoredDmPeer(pub, name);
             // S513/EST-437: remember the row BEFORE the upsert so "new" means "was not in the table", not
             // "the name changed". A restored contact (NVS or a DM thread from the card) is known, so its advert
@@ -3529,7 +3532,8 @@ bool nodePing(const uint8_t pub[meshcore::kPubKeyBytes]) {
     const size_t  bytes  = known ? (size_t)hops * (size_t)((c.out_path_len >> 6) + 1) : 0;
     const uint32_t tag   = uniqueTag();
     const size_t   n = ops::buildPingFrame(g_id, c.pub, secret, tag, esp_random(), known ? c.out_path : nullptr,
-                                           known ? c.out_path_len : kOutPathUnknown, frame, sizeof(frame));
+                                           known ? c.out_path_len : kOutPathUnknown, frame, sizeof(frame),
+                                           (uint8_t)om::radiosettings::pathHash());   // S556 B-11
     if (n == 0) return false;
     {
         StoreLock l;

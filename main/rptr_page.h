@@ -12,6 +12,7 @@
 #include "emoji_picker.h"   // S529 M4: the Super key's picker over the RPTR text rows
 #include "font.h"
 #include "rptr_model.h"
+#include "rptr_ping.h"      // S556 B-I2: the shared repeater Ping result sheet
 #include "screen.h"
 
 namespace om {
@@ -38,6 +39,12 @@ struct RptrView {
     // unset; the pure model then treats a contact heardAt as "never heard" rather than subtracting 1970.
     uint32_t               now_epoch = 0;
     uint32_t               now_ms = 0;
+    // S556 B-I2: the shared repeater Ping sheet, drawn over the scan list while open. `ping_scroll` is
+    // its first visible row and `ping_total` the full row count (same sheet as the Nodes/Map Ping).
+    const rptr::PingResult* ping = nullptr;
+    int  ping_scroll     = 0;
+    int  ping_total      = 0;
+    bool ping_scrollable = false;
 
     // Login sub-page.
     const char*  target = "";          // the repeater's name (or its key prefix)

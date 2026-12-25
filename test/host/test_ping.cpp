@@ -122,8 +122,9 @@ static void testClockOffsetFlag() {
 // ---------------------------------------------------------------------------------------------- parsers
 static void testLoginReplyParser() {
   using namespace om::rptr;
-  // clock | RESP_SERVER_LOGIN_OK | 0 | admin | permissions | random(4) | FW_LEVEL, then block padding.
-  uint8_t plain[32] = {};
+  // S556 B-1: clock | RESP_SERVER_LOGIN_OK | 0 | admin | permissions | random(4) | FW_LEVEL is the WHOLE
+  // 13-byte record, and encryptThenMAC pads it to one 16-byte block on the air (mc_wire.cpp:14-60).
+  uint8_t plain[16] = {};
   putLe32(plain, 1750000100u);
   plain[4] = 0;
   plain[5] = 0;
@@ -155,18 +156,20 @@ static void testLoginReplyParser() {
   CHECK(a.ok && a.legacy && a.admin);
   CHECK_EQ(a.clock, 1750000100u);
 
-  // A status-like body or a short frame is never a login answer.
-  uint8_t status_like[64] = {};
-  putLe32(status_like, 0x11223344u);
-  status_like[4] = 0;
-  status_like[5] = 0;
-  status_like[6] = 0;
-  status_like[7] = 0;
-  CHECK(!parseLoginReplyStrict(status_like, 16, &a));   // too short for the 13-byte record
-  status_like[12] = 2;
-  // len 32 with a 13-byte record would parse; make byte 6 impossible instead
-  status_like[6] = 2;
-  CHECK(!parseLoginReplyStrict(status_like, sizeof(status_like), &a));
+  // S556 B-1: the 13-byte record is accepted raw and inside its 16-byte padded block, but a shorter
+  // frame and a status reply (4+56 B stats -> 64 B padded) are never login answers, even when the
+  // stats' first bytes (battMv, txQueue) are zero and would look like LOGIN_OK's header.
+  uint8_t rec13[16] = {};
+  putLe32(rec13, 1750000100u);
+  rec13[12] = 2;
+  CHECK(parseLoginReplyStrict(rec13, 13, &a));
+  CHECK(!parseLoginReplyStrict(rec13, 12, &a));   // one byte short of the record
+  uint8_t status64[64] = {};
+  putLe32(status64, 0x11223344u);
+  status64[12] = 2;
+  CHECK(!parseLoginReplyStrict(status64, sizeof(status64), &a));   // 64 B status, zeros and all
+  status64[6] = 2;   // an impossible is_admin still fails even at 16 B
+  CHECK(!parseLoginReplyStrict(status64, 16, &a));
   CHECK(!parseLoginReplyStrict(nullptr, 0, &a));
 }
 

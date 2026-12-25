@@ -216,8 +216,23 @@ bool resolveRxPath(const ContactStore& s, const uint8_t* path, uint8_t hops, uin
     return true;
 }
 
-int rxPathSenderNode(const ContactStore& s, const char* name) {
-    if (name == nullptr || name[0] == '\0' || s.c == nullptr) return -1;
+int rxPathSenderNode(const ContactStore& s, const uint8_t* key_prefix, uint8_t key_len, const char* name) {
+    if (s.c == nullptr) return -1;
+    // S556 B-I4: a keyed row is resolved by key ONLY; it must not fall back to a name another contact may
+    // have taken after a rename or delete.
+    if (key_prefix != nullptr && key_len > 0) {
+        if (key_len > 8) key_len = 8;
+        int match = -1;
+        for (size_t i = 0; i < s.count && i < kMaxContacts; ++i) {
+            const Contact& c = s.c[i];
+            if (contactKeyIncomplete(c.pub)) continue;
+            if (memcmp(c.pub, key_prefix, key_len) != 0) continue;
+            if (match >= 0) return -1;   // two full-key contacts share the prefix: names nobody
+            match = (int)i;
+        }
+        return match;
+    }
+    if (name == nullptr || name[0] == '\0') return -1;
     int match = -1;
     for (size_t i = 0; i < s.count && i < kMaxContacts; ++i) {
         const Contact& c = s.c[i];
@@ -227,6 +242,10 @@ int rxPathSenderNode(const ContactStore& s, const char* name) {
         match = (int)i;
     }
     return match;
+}
+
+int rxPathSenderNode(const ContactStore& s, const char* name) {
+    return rxPathSenderNode(s, nullptr, 0, name);
 }
 
 }  // namespace mc
