@@ -87,9 +87,12 @@ struct PingDevice {
     bool              finishLogged = false;
     bool              cancelLogged = false;
     bool              lateLogged   = false;
+    bool              waitingSessionLogin = false;   // S556 B-9: logged once while the Manage login holds the key
 };
 PingDevice s_ping;
 uint32_t  s_pingSerial = 0;
+// S556 B-I3: our own 4-per-180-s anonymous request budget, per repeater key (sliding window).
+rptr::AnonBudget s_anonBudget;
 
 // EST-470: part 2a's settings. ONE CLI line in flight, one read ladder, one last answer for the glass.
 rptr::Settings    s_settings;
@@ -152,6 +155,15 @@ struct LinkLock {
 };
 
 uint32_t nowMs() { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+// S556 B-11: the app's Path hash setting (1..3 bytes), clamped like pingStart does. Every flooded
+// RPTR/Ping frame uses it instead of the old hardcoded 2-byte path (0x40).
+uint8_t appPathHashBytes() {
+    uint8_t ph = om::radiosettings::pathHash();
+    if (ph < 1) ph = 1;
+    if (ph > 3) ph = 3;
+    return ph;
+}
 
 // S514 (Claude): upstream puts getCurrentTimeUnique() (epoch SECONDS, strictly increasing) in the first four bytes
 // of a login (BaseChatMesh.cpp:608) and of a request (:694), and the repeater refuses anything not newer than the
@@ -395,7 +407,7 @@ bool sendCliLocked(const char* line, int row, bool is_read, uint32_t now) {
     uint8_t      frame[192];
     const size_t n = rptr::buildCli(self, s_targetKey, s_targetSecret, uniqueTimestamp(), line,
                                     s_targetPathLen == 0xFF ? nullptr : s_targetPath, s_targetPathLen, frame,
-                                    sizeof(frame));
+                                    sizeof(frame), appPathHashBytes());
     // S526 rE: `password <new>` and its echo are the only strings that must never reach a log. Every line log
     // goes through cliLogText, which maps that command to exactly "password <hidden>".
     char shown[80];
@@ -500,6 +512,19 @@ void sendPingStepLocked(uint32_t now) {
     if (s_ping.machine.phase() != rptr::PingPhase::Send) return;
     const rptr::PingStep step = s_ping.machine.step();
 
+    // S556 B-9: LOGIN_OK has no request tag, so the Ping's Login step must not go on the air while the
+    // RPTR Manage session is logging in to the SAME repeater. Stay in Send and retry on the next tick.
+    if (step == rptr::PingStep::Login && s_haveTarget &&
+        memcmp(s_targetKey, s_ping.key, meshcore::kPubKeyBytes) == 0 &&
+        !rptr::pingLoginMaySend(s_login.busy())) {
+        if (!s_ping.waitingSessionLogin) {
+            s_ping.waitingSessionLogin = true;
+            ESP_LOGI("rptr", "ping %.20s: login waits for the RPTR Manage login to this repeater",
+                     s_ping.machine.result().name);
+        }
+        return;
+    }
+
     if (step == rptr::PingStep::Trace && !s_ping.machine.tracePlanReady()) {
         if (!s_ping.machine.prepareTrace(now)) {
             ESP_LOGW("rptr", "ping %.20s: trace skipped (%s)", s_ping.machine.result().name,
@@ -530,25 +555,29 @@ void sendPingStepLocked(uint32_t now) {
     const uint8_t* route = known ? s_ping.machine.routeBytes() : nullptr;
     const uint8_t  route_len = known ? s_ping.machine.routeLen() : (uint8_t)0xFF;
 
+    const uint8_t flood_hash = appPathHashBytes();   // S556 B-11: the app's Path hash setting
     switch (step) {
         case rptr::PingStep::Login: {
             tag = uniqueTimestamp();
             flood = s_ping.machine.loginIsFlood();
             n = rptr::buildLogin(self, s_ping.key, s_ping.secret, tag, s_ping.password,
-                                 flood ? nullptr : route, flood ? 0 : route_len, frame, sizeof(frame));
+                                 flood ? nullptr : route, flood ? 0 : route_len, frame, sizeof(frame),
+                                 flood_hash);
             break;
         }
         case rptr::PingStep::Status:
             tag = uniqueTimestamp();
             flood = !known;
             n = rptr::buildStatusRequest(self, s_ping.key, s_ping.secret, tag, esp_random(),
-                                         rootPathOrNull(known, route), route_len, frame, sizeof(frame));
+                                         rootPathOrNull(known, route), route_len, frame, sizeof(frame),
+                                         flood_hash);
             break;
         case rptr::PingStep::Telemetry:
             tag = uniqueTimestamp();
             flood = !known;
             n = rptr::buildTelemetryRequest(self, s_ping.key, s_ping.secret, tag, esp_random(),
-                                            rootPathOrNull(known, route), route_len, frame, sizeof(frame));
+                                            rootPathOrNull(known, route), route_len, frame, sizeof(frame),
+                                            flood_hash);
             break;
         case rptr::PingStep::Neighbours:
             tag = uniqueTimestamp();
@@ -556,17 +585,32 @@ void sendPingStepLocked(uint32_t now) {
             n = rptr::buildNeighboursRequest(self, s_ping.key, s_ping.secret, tag,
                                              (uint8_t)rptr::kPingNeighbourCount, 0, 2,
                                              rptr::kPingNeighbourPrefix, esp_random(),
-                                             rootPathOrNull(known, route), route_len, frame, sizeof(frame));
+                                             rootPathOrNull(known, route), route_len, frame, sizeof(frame),
+                                             flood_hash);
             break;
         case rptr::PingStep::OwnerInfo:
             tag = uniqueTimestamp();
             flood = !known;
             n = rptr::buildOwnerInfoRequest(self, s_ping.key, s_ping.secret, tag, esp_random(),
-                                            rootPathOrNull(known, route), route_len, frame, sizeof(frame));
+                                            rootPathOrNull(known, route), route_len, frame, sizeof(frame),
+                                            flood_hash);
             break;
         case rptr::PingStep::AnonOwner:
         case rptr::PingStep::AnonRegions: {
             if (!known) break;   // anonymous requests are never sent on a flood route
+            // S556 B-I3: never put an anonymous request on the air that the repeater's 4-per-180-s
+            // limiter is known to refuse (MyMesh.cpp:869, denied requests get no reply at :594).
+            uint32_t retry_sec = 0;
+            if (!s_anonBudget.canSend(s_ping.key, now, &retry_sec)) {
+                ESP_LOGW("rptr", "ping %.20s: step %s not sent (anonymous rate limit, try again in %lu s)",
+                         s_ping.machine.result().name, s_ping.machine.result().stepText,
+                         (unsigned long)retry_sec);
+                s_ping.machine.onAnonRateLimited(retry_sec, now);
+                ++s_pingSerial;
+                clearPingPasswordIfLoginOverLocked();
+                finishPingLogLocked(now);
+                return;
+            }
             tag = uniqueTimestamp();
             const uint8_t type = step == rptr::PingStep::AnonOwner ? rptr::kAnonTypeOwner : rptr::kAnonTypeRegions;
             n = rptr::buildAnonRequest(self, s_ping.key, s_ping.secret, tag, type, route, route_len, frame,
@@ -604,6 +648,10 @@ void sendPingStepLocked(uint32_t now) {
         finishPingLogLocked(now);
         return;
     }
+    // S556 B-I3: only a request that actually left the radio spends a slot in the budget.
+    if (step == rptr::PingStep::AnonOwner || step == rptr::PingStep::AnonRegions)
+        s_anonBudget.noteSent(s_ping.key, now);
+    if (step == rptr::PingStep::Login) s_ping.waitingSessionLogin = false;
     const rptr::PingResult& res = s_ping.machine.result();
     const unsigned idx = res.stepIndex;
     const unsigned total = res.stepTotal;
@@ -617,12 +665,46 @@ void sendPingStepLocked(uint32_t now) {
              step == rptr::PingStep::Login ? (saved_login ? ", saved password" : ", blank password") : "");
 }
 
+// S556 B-1 + B-10: does the payload parse as the tag-bearing step's own answer? Used only to keep a
+// 16-byte zero-filled real answer (a zero-neighbour Neighbours reply) from being routed as a login.
+bool pingPlainIsStepAnswer(rptr::PingStep step, const uint8_t* plain, size_t len, uint32_t expected) {
+    switch (step) {
+        case rptr::PingStep::Status: {
+            rptr::Status st;
+            return rptr::parseStatusAnswer(plain, len, &st);
+        }
+        case rptr::PingStep::Telemetry: {
+            rptr::Telemetry t;
+            return rptr::parseTelemetryAnswer(plain, len, expected, &t);
+        }
+        case rptr::PingStep::Neighbours: {
+            rptr::Neighbours nb;
+            return rptr::parseNeighboursAnswer(plain, len, expected, rptr::kPingNeighbourPrefix, nullptr, nullptr,
+                                               &nb);
+        }
+        case rptr::PingStep::OwnerInfo: {
+            rptr::OwnerInfo o;
+            return rptr::parseOwnerInfoAnswer(plain, len, expected, &o);
+        }
+        case rptr::PingStep::AnonOwner: {
+            rptr::AnonOwner o;
+            return rptr::parseAnonOwnerAnswer(plain, len, expected, &o);
+        }
+        case rptr::PingStep::AnonRegions: {
+            rptr::AnonRegions r;
+            return rptr::parseAnonRegionsAnswer(plain, len, expected, &r);
+        }
+        default:
+            return false;
+    }
+}
+
 // 0 = not claimed by the Ping (fall through), 1 = consumed by the Ping (or dropped late),
 // 2 = belongs to the RPTR session (fall through so the session handles it).
 int takePingReply(const uint8_t* plain, size_t len, int signal_dbm, uint32_t now, const uint8_t key[32]) {
     if (plain == nullptr || len < 4 || key == nullptr) return 0;
     rptr::LoginAnswer la;
-    const bool is_login = rptr::parseLoginReplyStrict(plain, len, &la);
+    bool is_login = rptr::parseLoginReplyStrict(plain, len, &la);
     const uint32_t tag = pingLe32(plain);
 
     rptr::PingStep step = rptr::PingStep::Idle;
@@ -639,10 +721,13 @@ int takePingReply(const uint8_t* plain, size_t len, int signal_dbm, uint32_t now
         active = true;
         step = s_ping.machine.step();
         expected = s_ping.machine.expectedTag();
-        if (step == rptr::PingStep::Login)
-            want = is_login;
-        else if (step != rptr::PingStep::Trace)
-            want = tag == expected;
+        // S556 B-1 + B-10: a tag-bearing answer that parses as its own step's answer is never reclassified
+        // as a login reply; otherwise a login-shaped reply cannot pose as a tag match (its first four
+        // bytes are the repeater's clock, which can equal our epoch-second request tag).
+        const bool step_answer_parses =
+            is_login ? pingPlainIsStepAnswer(step, plain, len, expected) : false;
+        is_login = rptr::pingReplyIsLoginForStep(is_login, step, tag, expected, step_answer_parses);
+        want = rptr::pingReplyMatchesStep(true, step, is_login, tag, expected);
     } else if (ph == rptr::PingPhase::Cancelled) {
         want = s_ping.machine.cancelledMatches(is_login, tag);
     } else {
@@ -1027,6 +1112,18 @@ bool loginStartByKey(const uint8_t* prefix6, const char* password) {
         return false;
     }
 
+    // S556 B-9: LOGIN_OK has no request tag, so do not put a second login on the air while a Ping's
+    // Login step to this SAME repeater is in flight (the Ping waits for this session symmetrically).
+    lock();
+    const bool ping_login_in_flight =
+        s_ping.machine.running() && s_ping.machine.step() == rptr::PingStep::Login &&
+        memcmp(s_ping.key, f.key, meshcore::kPubKeyBytes) == 0;
+    unlock();
+    if (!rptr::sessionLoginMaySend(ping_login_in_flight)) {
+        ESP_LOGW("rptr", "login: not sent (a Ping's login to this repeater is in flight)");
+        return false;
+    }
+
     meshcore::Identity self;
     if (!mc::selfIdentity(&self)) return false;
 
@@ -1054,7 +1151,8 @@ bool loginStartByKey(const uint8_t* prefix6, const char* password) {
 
     uint8_t frame[128];
     const size_t n = rptr::buildLogin(self, f.key, secret, uniqueTimestamp(), pw,
-                                      path_len == 0xFF ? nullptr : path, path_len, frame, sizeof(frame));
+                                      path_len == 0xFF ? nullptr : path, path_len, frame, sizeof(frame),
+                                      appPathHashBytes());
     if (n == 0 || !mc::queueRptrFrame(frame, n)) {
         ESP_LOGW("rptr", "login: nothing went on the air");
         return false;
@@ -1167,7 +1265,7 @@ bool statusRequestLocked(bool login) {
     uint8_t frame[128];
     const size_t n = rptr::buildStatusRequest(self, s_targetKey, s_targetSecret, tag, esp_random(),
                                               s_targetPathLen == 0xFF ? nullptr : s_targetPath,
-                                              s_targetPathLen, frame, sizeof(frame));
+                                              s_targetPathLen, frame, sizeof(frame), appPathHashBytes());
     if (n == 0) return false;
     const bool queued = mc::queueRptrFrame(frame, n);
     if (queued) {
@@ -1189,10 +1287,14 @@ bool statusRequest(bool login) {
     return queued;
 }
 
-// S556: start ONE repeater Ping. The saved RPT2 password is used when one exists, else a BLANK password
-// (= guest). The secret and route come from the contact row. False when another Ping is running (one Ping at a
-// time device-wide), when the contact is missing / not a repeater, or when the identity cannot derive a secret.
-bool pingStart(const uint8_t pub[meshcore::kPubKeyBytes], const char* name) {
+namespace {
+
+// S556: the ONE Ping start path (B-I2 added the scan-list entry). The saved RPT2 password is used when
+// one exists, else a BLANK password (= guest). `requireRepeaterContact` is true for the NODES/Map entry
+// points; the RPTR scan list passes false because a scanned repeater with a full key needs no contact
+// row (route = flood when no stored contact route is known). False when another Ping is running, when
+// a required contact is missing / not a repeater, or when the identity cannot derive a secret.
+bool pingStartImpl(const uint8_t pub[meshcore::kPubKeyBytes], const char* name, bool requireRepeaterContact) {
     if (pub == nullptr) return false;
     lock();
     const bool busy = s_ping.machine.running();
@@ -1230,7 +1332,7 @@ bool pingStart(const uint8_t pub[meshcore::kPubKeyBytes], const char* name) {
             }
         }
     }
-    if (!found || ctype != rptr::kAdvTypeRepeater) return false;
+    if (requireRepeaterContact && (!found || ctype != rptr::kAdvTypeRepeater)) return false;
 
     // Saved RPT2 password, if any. A blank password is never stored as a saved one, and neither is logged.
     char pw[rptr::kPasswordMax + 1] = "";
@@ -1248,10 +1350,7 @@ bool pingStart(const uint8_t pub[meshcore::kPubKeyBytes], const char* name) {
     cfg.outPathLen = out_path_len;
     if (cfg.routeKnown) memcpy(cfg.outPath, out_path, sizeof(cfg.outPath));
     cfg.hasSavedPassword = saved;
-    uint8_t ph = om::radiosettings::pathHash();
-    if (ph < 1) ph = 1;
-    if (ph > 3) ph = 3;
-    cfg.directHashBytes = ph;
+    cfg.directHashBytes = appPathHashBytes();
     cfg.ourEpoch = (uint32_t)om::time_source::epochNow();
     cfg.ourClockPlausible = om::time_source::haveTime();
     cfg.ourClockTrustworthy = localClockTrustworthy();
@@ -1268,12 +1367,41 @@ bool pingStart(const uint8_t pub[meshcore::kPubKeyBytes], const char* name) {
     s_ping.finishLogged = false;
     s_ping.cancelLogged = false;
     s_ping.lateLogged   = false;
+    s_ping.waitingSessionLogin = false;
     ++s_pingSerial;
     unlock();
     memset(pw, 0, sizeof(pw));
     ESP_LOGI("rptr", "ping %.20s: started (%s password, %s route)", cfg.name, saved ? "saved" : "blank",
              cfg.routeKnown ? "direct" : "flood");
     return true;
+}
+
+}  // namespace
+
+// S556: start ONE repeater Ping from the NODES/Map entry points (the contact row must be a repeater).
+bool pingStart(const uint8_t pub[meshcore::kPubKeyBytes], const char* name) {
+    return pingStartImpl(pub, name, true);
+}
+
+// S556 B-I2: start a Ping from the RPTR scan list for any scanned repeater carrying the full 32-byte
+// key. False when the row is gone, the key is not full (the page shows pingFoundKeyNotice()), or
+// another Ping is running. Nothing is added to the radio's contact table.
+bool pingStartFoundByKey(const uint8_t* prefix6) {
+    if (prefix6 == nullptr) return false;
+    lock();
+    const int at = s_found.indexOf(prefix6);
+    rptr::Found f;
+    const bool have = at >= 0;
+    if (have) f = s_found.rows[at];
+    unlock();
+    if (!have) return false;
+    if (f.keyLen < rptr::kPubKeyBytes) return false;
+    char nm[40] = "";
+    if (f.name[0] != '\0')
+        snprintf(nm, sizeof(nm), "%s", f.name);
+    else
+        snprintf(nm, sizeof(nm), "%02x%02x%02x", f.prefix[0], f.prefix[1], f.prefix[2]);
+    return pingStartImpl(f.key, nm, false);
 }
 
 bool pingActive() {
@@ -1604,9 +1732,13 @@ bool onTrace(const meshcore::View& pkt, int signal_dbm) {
         return true;
     }
 
+    // S556 B-3: a relay's partial copy of our trace carries the same tag but has not consumed the whole
+    // planned path (Mesh.cpp:53-57). Consume it and keep the Trace step waiting; only the complete
+    // out-and-back answer finishes the step.
+    const bool partial = rptr::pingTraceIsPartialCopy(pkt, tag, plan);
     rptr::PingTrace tr;
     bool            ok = false;
-    {
+    if (!partial) {
         mc::StoreLock sl;
         ok = rptr::parsePingTraceAnswer(pkt, tag, plan, target, pingNamerFromContacts, &mc::contacts(),
                                         signal_dbm, &tr);
@@ -1614,10 +1746,14 @@ bool onTrace(const meshcore::View& pkt, int signal_dbm) {
     lock();
     if (s_ping.machine.phase() == rptr::PingPhase::Wait && s_ping.machine.step() == rptr::PingStep::Trace &&
         s_ping.machine.expectedTag() == tag) {
-        if (ok) s_ping.machine.onTraceReply(tr, nowMs());
-        else s_ping.machine.onBadReply(nowMs());
-        ++s_pingSerial;
-        finishPingLogLocked(nowMs());
+        if (partial) {
+            // still on the way: no state change, no serial bump, the deadline keeps running
+        } else {
+            if (ok) s_ping.machine.onTraceReply(tr, nowMs());
+            else s_ping.machine.onBadReply(nowMs());
+            ++s_pingSerial;
+            finishPingLogLocked(nowMs());
+        }
     }
     unlock();
     return true;
@@ -1809,6 +1945,9 @@ bool onCliAnswer(const meshcore::View& pkt) {
         // A read's answer becomes the row's VALUE - and only when it parses as that line's format.
         const bool applied = rptr::settingsApplyRead(&s_settings, s_cli.line, reply.text);
         if (applied || region_read) ++s_settingsSerial;
+        // S556 B-4: a successfully parsed read is a VALUE, not an error. In particular `get owner.info`
+        // answers "> " when the value is empty (CommonCLI.cpp:730-739); that must not leave a red notice.
+        if (applied) bad = false;
         // S529 round K: if this was Enter's one-row read and the row is now complete (Position waits for BOTH
         // halves), the shell may replay the same Enter action. The check is the row VALUE, not the reply text.
         if (applied && s_rowReadState == SettingsRowReadState::Waiting &&

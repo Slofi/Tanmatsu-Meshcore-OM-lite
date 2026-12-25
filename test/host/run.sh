@@ -65,6 +65,8 @@ NODEOPS="$(mktemp /tmp/tm-node-ops.XXXXXX)"
 NODEOPSASAN="$(mktemp /tmp/tm-node-ops-asan.XXXXXX)"
 PING="$(mktemp /tmp/tm-ping.XXXXXX)"
 PINGASAN="$(mktemp /tmp/tm-ping-asan.XXXXXX)"
+F2="$(mktemp /tmp/tm-f2.XXXXXX)"
+F2ASAN="$(mktemp /tmp/tm-f2-asan.XXXXXX)"
 EMOJI="$(mktemp /tmp/tm-emoji.XXXXXX)"
 EMOJIPICK="$(mktemp /tmp/tm-emoji-pick.XXXXXX)"
 NODESFRESH="$(mktemp /tmp/tm-nodes-fresh.XXXXXX)"
@@ -103,7 +105,7 @@ RPTRED="$(mktemp -d /tmp/tm-rptr-ed.XXXXXX)"
 CHANORACLE="$(mktemp -d /tmp/tm-chan-oracle.XXXXXX)"
 ED="$(mktemp -d /tmp/tm-ed25519.XXXXXX)"
 EDASAN="$(mktemp -d /tmp/tm-ed25519-asan.XXXXXX)"
-trap 'rm -f "$REGIONS" "$GPS" "$SPLASH" "$WELCOME" "$S552K" "$REPAINT" "$SCREENIDLE" "$TASKSTOP" "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$PING" "$PINGASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$POSS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$CHATSIZE" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
+trap 'rm -f "$REGIONS" "$GPS" "$SPLASH" "$WELCOME" "$S552K" "$REPAINT" "$SCREENIDLE" "$TASKSTOP" "$CORE" "$MC" "$CLK" "$STORE" "$HIST" "$LAYOUT" "$MAP" "$MAPPACKS" "$MAPZOOM" "$TXQ" "$STATUSBAR" "$CARDS" "$META" "$MENU" "$DM" "$ADV" "$MCASAN" "$DMASAN" "$DMSEND" "$DMSENDASAN" "$CONTACT" "$SCOPE" "$GUARD" "$SET" "$RADIO" "$CHANADMIN" "$NODESMAP" "$NODESSEARCH" "$NODEMENU" "$SOUND" "$SOUNDGAIN" "$VOLUME" "$BRIGHT" "$RPTR" "$RPTRASAN" "$NODEOPS" "$NODEOPSASAN" "$PING" "$PINGASAN" "$F2" "$F2ASAN" "$EMOJI" "$EMOJIPICK" "$NODESFRESH" "$NODESFRESHASAN" "$NODETABLE" "$NODESTORE" "$NODESTOREASAN" "$NODEVIEW" "$NODESMAPN" "$MSGPOPUP" "$MSGLED" "$WIFIBOOT" "$RXLOG" "$MAPFOCUS" "$POSS" "$MAPPANEL" "$FRAMESTATS" "$SCANP" "$RXPATH" "$SCREENPOWER" "$TRACEANIM" "$SELECT" "$CHATSIZE" "$MENTIONS" "$MENTIONSASAN" "$TEXTED" "$SPLIT" "$LIMITS" "$COUNTER" "$OUTBOX"; rm -rf "$ED" "$EDASAN" "$RPTRED" "$CHANORACLE"' EXIT
 
 # -O2 and -Werror matter: the device build is stricter, so a host build must not be looser.
 "$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core \
@@ -579,6 +581,37 @@ ASAN_OPTIONS=detect_leaks=1 "$NODEOPSASAN"
     -lmbedcrypto \
     -o "$PINGASAN"
 ASAN_OPTIONS=detect_leaks=1 "$PINGASAN"
+
+# S556 round F2: the repeater Ping / Trace / HEARD fixes. Sealed 13-byte LOGIN_OK in its 16-byte block and
+# the status answer that must NOT pass as login (B-1/B-10); complete-only out-and-back TRACE with partial
+# relay copies keeping the step waiting (B-3); empty owner read (B-4); clock offset at reply arrival (B-8);
+# overlapping-login serialisation (B-9); 21-byte HEARD labels + key-prefix sender resolution (B-5/B-I4);
+# Path-hash flood setting 1/2/3 B on every flooded RPTR frame (B-11); anonymous 4-per-180-s budget and its
+# honest wording (B-I3); full-key gate for Ping from the scan list (B-I2). ASan/UBSan runs the same binary.
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O2 -I ../../core -I ../../core/ed25519 \
+    test_f2.cpp \
+    ../../core/rptr_ping.cpp ../../core/rptr_model.cpp ../../core/rptr_wire.cpp ../../core/node_ops.cpp \
+    ../../core/chat_meta.cpp ../../core/mc_store.cpp ../../core/clock.cpp \
+    ../../core/mc_wire.cpp ../../core/mc_crypto_psa.cpp ../../core/mc_identity.cpp ../../core/mc_dm.cpp \
+    ../../core/rx_log.cpp ../../core/rx_path.cpp ../../core/map_nodes.cpp ../../core/map_pack.cpp \
+    ../../core/map_view.cpp \
+    "$ED"/*.o \
+    -lmbedcrypto -lm \
+    -o "$F2"
+"$F2"
+
+"$CXX" -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -I ../../core -I ../../core/ed25519 \
+    test_f2.cpp \
+    ../../core/rptr_ping.cpp ../../core/rptr_model.cpp ../../core/rptr_wire.cpp ../../core/node_ops.cpp \
+    ../../core/chat_meta.cpp ../../core/mc_store.cpp ../../core/clock.cpp \
+    ../../core/mc_wire.cpp ../../core/mc_crypto_psa.cpp ../../core/mc_identity.cpp ../../core/mc_dm.cpp \
+    ../../core/rx_log.cpp ../../core/rx_path.cpp ../../core/map_nodes.cpp ../../core/map_pack.cpp \
+    ../../core/map_view.cpp \
+    "$RPTRED"/*.o \
+    -lmbedcrypto -lm \
+    -o "$F2ASAN"
+ASAN_OPTIONS=detect_leaks=1 "$F2ASAN"
 
 # SOUNDS (S514/EST-450 + S528 rD): the event -> L2 default mapping (including Boot Off here vs the
 # L2's Bell TK-TK and the new Mention = Chime Bright), the 400 ms rate gate at exact instants and across

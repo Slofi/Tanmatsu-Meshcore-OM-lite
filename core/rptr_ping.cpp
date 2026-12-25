@@ -125,6 +125,14 @@ bool validPathLenByte(uint8_t path_len) {
 // ---------------------------------------------------------------------------------------------- login reply
 bool parseLoginReplyStrict(const uint8_t* plain, size_t len, LoginAnswer* out) {
   if (plain == nullptr || out == nullptr || len < 4) return false;
+  // S556 B-1: encryptThenMAC zero-pads to whole 16-byte blocks and returns the block-aligned plaintext
+  // (mc_wire.cpp:14-35, 39-60). Upstream handleLoginReq's WHOLE record is 13 bytes: clock(4) +
+  // RESP_SERVER_LOGIN_OK(1) + 0(1) + is_admin(1) + permissions(1) + random(4) + FIRMWARE_VER_LEVEL(1)
+  // (MyMesh.cpp:135-144), so it arrives as 16 bytes. A legacy "OK" record (4+2) is 16 bytes too.
+  // A longer plaintext is another answer: RepeaterStats is 4+56 = 60 bytes -> 64 padded, and its first
+  // body bytes (battery mV, tx queue) can be zero, so the block bound is what keeps B-10's step matching
+  // from ever calling that a login answer.
+  if (len > meshcore::kBlockBytes) return false;
   const uint32_t clock = le32(plain);
   LoginAnswer a;
   // Legacy repeaters answered the two bytes "OK" (BaseChatMesh's companion MyMesh.cpp:695-710).
@@ -139,7 +147,7 @@ bool parseLoginReplyStrict(const uint8_t* plain, size_t len, LoginAnswer* out) {
   }
   // Current MeshCore (MyMesh.cpp:135-144):
   //   clock(4) | RESP_SERVER_LOGIN_OK(0) | 0 | is_admin | permissions | random(4) | FIRMWARE_VER_LEVEL
-  if (len < 4 + 13) return false;
+  if (len < 13) return false;
   if (plain[4] != 0 || plain[5] != 0) return false;
   if (plain[6] > 1) return false;
   if ((plain[7] & 0xFC) != 0) return false;   // low two bits are the ACL role (ClientACL.h:7-11)
@@ -230,6 +238,14 @@ bool parseNeighboursAnswer(const uint8_t* plain, size_t len, uint32_t expected_t
   const size_t remain = n - 4;
   const size_t entry = (size_t)prefix_len + 4 + 1;
   if ((size_t)results * entry > remain) return false;   // every declared entry must be present
+  if (results == 0) {
+    // S556 B-1/B-10: a zero-result answer ends after total/results; the rest of the block-aligned
+    // plaintext is zero padding. A login reply carries a random 4-byte blob there, so it cannot
+    // pose as a zero-neighbour answer.
+    for (size_t i = 0; i < remain; ++i) {
+      if (p[i] != 0) return false;
+    }
+  }
 
   out->valid   = true;
   out->total   = total;
@@ -402,11 +418,13 @@ bool buildOutAndBackTracePath(uint8_t hashSize, const uint8_t* relays, uint8_t r
   return true;
 }
 
-bool parsePingTraceAnswer(const meshcore::View& pkt, uint32_t expected_tag, const TracePlan& plan,
-                          const char* targetName, PingNamer namer, void* namer_ctx, int signal_dbm,
-                          PingTrace* out) {
-  if (out == nullptr) return false;
-  *out = PingTrace();
+namespace {
+
+// The shared TRACE head check, plus the upstream end-of-path test (Mesh.cpp:53-57):
+//   offset = pkt->path_len << path_sz;  if (offset >= hashes_len) -> onTraceRecv.
+// `pkt.path_len` on a TRACE is the count of appended SNR bytes (Mesh.cpp:58), not a hash-count encoding.
+bool traceHead(const meshcore::View& pkt, uint32_t expected_tag, const TracePlan& plan, size_t* hashes_len,
+               uint32_t* offset) {
   if (pkt.type() != 0x09 || pkt.route() != kRouteDirect) return false;
   if (pkt.payload == nullptr || pkt.payload_len < 9) return false;
   if (plan.entries == 0 || plan.hashSize == 0 || plan.pathBytes == 0) return false;
@@ -414,8 +432,37 @@ bool parsePingTraceAnswer(const meshcore::View& pkt, uint32_t expected_tag, cons
   const uint8_t flags    = pkt.payload[8];
   const uint8_t hashSize = (uint8_t)(1u << (flags & 0x03u));
   if (hashSize != plan.hashSize) return false;
-  const size_t hashes_len = (size_t)pkt.payload_len - 9;
-  if (hashes_len < (size_t)plan.entries * plan.hashSize) return false;
+  const size_t n = (size_t)pkt.payload_len - 9;
+  if (n < (size_t)plan.entries * plan.hashSize) return false;
+  if (hashes_len != nullptr) *hashes_len = n;
+  if (offset != nullptr) *offset = (uint32_t)pkt.path_len << (flags & 0x03u);
+  return true;
+}
+
+}  // namespace
+
+bool pingTracePathComplete(const meshcore::View& pkt, uint32_t expected_tag, const TracePlan& plan) {
+  size_t hashes_len = 0;
+  uint32_t offset = 0;
+  if (!traceHead(pkt, expected_tag, plan, &hashes_len, &offset)) return false;
+  return offset >= (uint32_t)hashes_len;
+}
+
+bool pingTraceIsPartialCopy(const meshcore::View& pkt, uint32_t expected_tag, const TracePlan& plan) {
+  size_t hashes_len = 0;
+  uint32_t offset = 0;
+  if (!traceHead(pkt, expected_tag, plan, &hashes_len, &offset)) return false;
+  return offset < (uint32_t)hashes_len;
+}
+
+bool parsePingTraceAnswer(const meshcore::View& pkt, uint32_t expected_tag, const TracePlan& plan,
+                          const char* targetName, PingNamer namer, void* namer_ctx, int signal_dbm,
+                          PingTrace* out) {
+  if (out == nullptr) return false;
+  *out = PingTrace();
+  // S556 B-3: only a COMPLETE out-and-back answer is accepted; a relay's partial copy keeps the step waiting
+  // (Mesh.cpp:53-57's end-of-path rule).
+  if (!pingTracePathComplete(pkt, expected_tag, plan)) return false;
 
   // The received TRACE frame's header path holds one SNR byte per forwarding entry (Mesh.cpp:50-58 increments
   // pkt->path_len directly), so pkt.path_len is that count (<= 63, never a hash-count encoding).
@@ -525,9 +572,93 @@ void pingClockInfo(uint32_t repeaterClock, uint32_t ourEpoch, bool ourClockPlaus
 const char* pingHonestResult(const PingResult& r) {
   if (r.loginOk) return "";
   if (!r.finished) return "";
+  if (r.anyAnswered) return r.hasSavedPassword ? kPingNoAnswerSaved : kPingNoAnswerReachable;
+  // S556 B-I3: our own budget stopped every anonymous step, so the repeater was never asked.
+  if (r.anonOwnerRateLimited || r.anonRegionsRateLimited) return kPingRateLimited;
   if (r.hasSavedPassword) return kPingNoAnswerSaved;
-  if (r.anyAnswered) return kPingNoAnswerReachable;
   return kPingNoAnswerNothing;
+}
+
+// ------------------------------------------------------------------------------------- anonymous budget (B-I3)
+namespace {
+
+// Live stamps are the ones inside the sliding 180 s window, oldest first. Returns the live count.
+int pruneStamps(const AnonBudgetEntry& e, uint32_t nowMs, uint32_t* live) {
+  int n = 0;
+  for (int i = 0; i < (int)e.count && i < kAnonMaxRequests; ++i) {
+    if ((uint32_t)(nowMs - e.stamps[i]) < kAnonWindowMs) live[n++] = e.stamps[i];
+  }
+  return n;
+}
+
+const AnonBudgetEntry* findBudgetKey(const AnonBudget& b, const uint8_t key[meshcore::kPubKeyBytes]) {
+  if (key == nullptr) return nullptr;
+  for (int i = 0; i < kAnonBudgetKeys; ++i) {
+    if (b.entries[i].count > 0 && memcmp(b.entries[i].key, key, meshcore::kPubKeyBytes) == 0)
+      return &b.entries[i];
+  }
+  return nullptr;
+}
+
+// The entry for `key`: the existing one, a free slot, or the slot whose newest stamp is oldest (LRU).
+AnonBudgetEntry& slotFor(AnonBudget& b, const uint8_t key[meshcore::kPubKeyBytes]) {
+  int free_slot = -1;
+  int oldest_slot = 0;
+  uint32_t oldest_newest = 0;
+  bool have_oldest = false;
+  for (int i = 0; i < kAnonBudgetKeys; ++i) {
+    AnonBudgetEntry& e = b.entries[i];
+    if (e.count > 0 && memcmp(e.key, key, meshcore::kPubKeyBytes) == 0) return e;
+    if (e.count == 0) {
+      if (free_slot < 0) free_slot = i;
+      continue;
+    }
+    const uint32_t newest = e.stamps[e.count - 1];
+    if (!have_oldest || (int32_t)(newest - oldest_newest) < 0) {
+      oldest_newest = newest;
+      oldest_slot = i;
+      have_oldest = true;
+    }
+  }
+  return b.entries[free_slot >= 0 ? free_slot : oldest_slot];
+}
+
+}  // namespace
+
+uint32_t AnonBudget::waitSeconds(const uint8_t key[meshcore::kPubKeyBytes], uint32_t nowMs) const {
+  const AnonBudgetEntry* e = findBudgetKey(*this, key);
+  if (e == nullptr) return 0;
+  uint32_t live[kAnonMaxRequests];
+  const int n = pruneStamps(*e, nowMs, live);
+  if (n < kAnonMaxRequests) return 0;
+  const uint32_t elapsed = (uint32_t)(nowMs - live[0]);
+  const uint32_t remain = kAnonWindowMs > elapsed ? kAnonWindowMs - elapsed : 1;
+  return (remain + 999u) / 1000u;
+}
+
+bool AnonBudget::canSend(const uint8_t key[meshcore::kPubKeyBytes], uint32_t nowMs, uint32_t* waitSec) const {
+  const uint32_t wait = waitSeconds(key, nowMs);
+  if (waitSec != nullptr) *waitSec = wait;
+  return wait == 0;
+}
+
+void AnonBudget::noteSent(const uint8_t key[meshcore::kPubKeyBytes], uint32_t nowMs) {
+  if (key == nullptr) return;
+  AnonBudgetEntry& e = slotFor(*this, key);
+  if (e.count == 0 || memcmp(e.key, key, meshcore::kPubKeyBytes) != 0) {
+    e = AnonBudgetEntry();
+    memcpy(e.key, key, meshcore::kPubKeyBytes);
+  }
+  uint32_t live[kAnonMaxRequests];
+  int n = pruneStamps(e, nowMs, live);
+  if (n >= kAnonMaxRequests) {
+    // Defensive: never called when canSend() refused. Keep the newest four.
+    for (int i = 1; i < n; ++i) live[i - 1] = live[i];
+    n = kAnonMaxRequests - 1;
+  }
+  memcpy(e.stamps, live, (size_t)n * sizeof(uint32_t));
+  e.stamps[n++] = nowMs;
+  e.count = (uint8_t)n;
 }
 
 // ------------------------------------------------------------------------------------------- step machine
@@ -691,6 +822,12 @@ void PingMachine::noteSendFailed(uint32_t nowMs) {
   advance(nowMs);
 }
 
+uint32_t PingMachine::ourEpochAt(uint32_t nowMs) const {
+  // S556 B-8: our clock at the instant this reply arrived, not the one captured at Ping start.
+  const uint32_t elapsed = nowMs >= r_.startedMs ? nowMs - r_.startedMs : 0;
+  return our_epoch_ + elapsed / 1000u;
+}
+
 bool PingMachine::onLoginReply(const LoginAnswer& a, int signalDbm, bool haveSignal, uint32_t nowMs) {
   if (ph_ != PingPhase::Wait || st_ != PingStep::Login) return false;
   r_.loginAnswered = true;
@@ -709,7 +846,7 @@ bool PingMachine::onLoginReply(const LoginAnswer& a, int signalDbm, bool haveSig
     r_.loginHaveSignal = haveSignal && signalDbm != 0;
     r_.loginSignalDbm  = (signalDbm >= -128 && signalDbm <= 127) ? (int8_t)signalDbm : 0;
     if (r_.loginClockValid) {
-      pingClockInfo(r_.loginClock, our_epoch_, our_plausible_, our_trustworthy_, &r_.clock);
+      pingClockInfo(r_.loginClock, ourEpochAt(nowMs), our_plausible_, our_trustworthy_, &r_.clock);
     }
     r_.anyAnswered = true;
   }
@@ -781,7 +918,7 @@ bool PingMachine::onAnonOwnerReply(const AnonOwner& o, uint32_t nowMs) {
     r_.anonOwner = o;
     r_.anyAnswered = true;
     if (o.clockValid && (!r_.clock.have || !r_.loginClockValid)) {
-      pingClockInfo(o.clock, our_epoch_, our_plausible_, our_trustworthy_, &r_.clock);
+      pingClockInfo(o.clock, ourEpochAt(nowMs), our_plausible_, our_trustworthy_, &r_.clock);
     }
     advance(nowMs);
   } else {
@@ -798,12 +935,28 @@ bool PingMachine::onAnonRegionsReply(const AnonRegions& regs, uint32_t nowMs) {
     r_.anonRegions = regs;
     r_.anyAnswered = true;
     if (regs.clockValid && (!r_.clock.have || !r_.loginClockValid)) {
-      pingClockInfo(regs.clock, our_epoch_, our_plausible_, our_trustworthy_, &r_.clock);
+      pingClockInfo(regs.clock, ourEpochAt(nowMs), our_plausible_, our_trustworthy_, &r_.clock);
     }
     advance(nowMs);
   } else {
     advance(nowMs);
   }
+  return true;
+}
+
+bool PingMachine::onAnonRateLimited(uint32_t waitSec, uint32_t nowMs) {
+  // S556 B-I3: nothing was transmitted; the step is honestly limited, not "no answer".
+  if (ph_ != PingPhase::Send) return false;
+  if (st_ != PingStep::AnonOwner && st_ != PingStep::AnonRegions) return false;
+  if (waitSec < 1) waitSec = 1;
+  if (st_ == PingStep::AnonOwner) {
+    r_.anonOwnerRateLimited = true;
+    r_.anonOwnerRetrySec = waitSec;
+  } else {
+    r_.anonRegionsRateLimited = true;
+    r_.anonRegionsRetrySec = waitSec;
+  }
+  advance(nowMs);
   return true;
 }
 
@@ -1144,9 +1297,14 @@ static void emitPingRows(const PingResult& r, F&& add) {
   }
 
   // Anonymous OWNER (only when the login got no answer and the route is direct).
-  const bool anon_owner_known = r.anonOwnerAnswered || !r.active || r.step != PingStep::AnonOwner;
-  if (r.anonOwnerTried && anon_owner_known) {
-    if (r.anonOwnerAnswered) {
+  const bool anon_owner_known = r.anonOwnerAnswered || r.anonOwnerRateLimited || !r.active ||
+                                r.step != PingStep::AnonOwner;
+  if ((r.anonOwnerTried || r.anonOwnerRateLimited) && anon_owner_known) {
+    if (r.anonOwnerRateLimited) {
+      char val[64];
+      snprintf(val, sizeof(val), "rate limited, try again in %u s", (unsigned)r.anonOwnerRetrySec);
+      add("Owner info", val, true);
+    } else if (r.anonOwnerAnswered) {
       add("Owner name", r.anonOwner.name[0] ? r.anonOwner.name : "(empty)", !r.anonOwner.name[0]);
       if (r.anonOwner.owner[0])
         addLongValue("Owner info", r.anonOwner.owner, false);
@@ -1158,9 +1316,14 @@ static void emitPingRows(const PingResult& r, F&& add) {
   }
 
   // Anonymous REGIONS: a proper list, one row per name.
-  const bool reg_known = r.anonRegionsAnswered || !r.active || r.step != PingStep::AnonRegions;
-  if (r.anonRegionsTried && reg_known) {
-    if (r.anonRegionsAnswered) {
+  const bool reg_known = r.anonRegionsAnswered || r.anonRegionsRateLimited || !r.active ||
+                         r.step != PingStep::AnonRegions;
+  if ((r.anonRegionsTried || r.anonRegionsRateLimited) && reg_known) {
+    if (r.anonRegionsRateLimited) {
+      char val[64];
+      snprintf(val, sizeof(val), "rate limited, try again in %u s", (unsigned)r.anonRegionsRetrySec);
+      add("Regions", val, true);
+    } else if (r.anonRegionsAnswered) {
       char val[24];
       if (r.anonRegions.count == 0)
         snprintf(val, sizeof(val), "none");

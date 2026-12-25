@@ -61,10 +61,12 @@ using HopNamer = bool (*)(const uint8_t* hash, uint8_t hash_len, void* ctx, char
 
 // --- PING -------------------------------------------------------------------------------------------
 // The request frame, REUSING rptr::buildStatusRequest: `secret` is identitySharedSecret(self, dest). A known
-// route makes a DIRECT frame, no route a flood (BaseChatMesh.cpp:690-715). 0 = refused.
+// route makes a DIRECT frame, no route a flood (BaseChatMesh.cpp:690-715). S556 B-11: a flood's path_len
+// byte comes from the app's Path hash setting (`flood_hash_bytes` 1..3, default 2 for old callers). 0 = refused.
 size_t buildPingFrame(const meshcore::Identity& self, const uint8_t dest_pub[meshcore::kPubKeyBytes],
                       const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint32_t random_blob,
-                      const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap);
+                      const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap,
+                      uint8_t flood_hash_bytes = rptr::kDefaultFloodHashBytes);
 
 // Open the ping's RESPONSE with the EST-453 parser and require the 4-byte timestamp every answer starts with.
 bool openPingResponse(const meshcore::Identity& self, const uint8_t from_pub[meshcore::kPubKeyBytes],

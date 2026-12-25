@@ -20,9 +20,11 @@ void putLe32(uint8_t* p, uint32_t v) {
 
 size_t buildPingFrame(const meshcore::Identity& self, const uint8_t dest_pub[meshcore::kPubKeyBytes],
                       const uint8_t secret[meshcore::kSecretBytes], uint32_t tag, uint32_t random_blob,
-                      const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap) {
+                      const uint8_t* path, uint8_t path_len, uint8_t* out, size_t cap,
+                      uint8_t flood_hash_bytes) {
     // sendRequest() builds exactly the EST-453 status request; a second builder would be a second format.
-    return rptr::buildStatusRequest(self, dest_pub, secret, tag, random_blob, path, path_len, out, cap);
+    return rptr::buildStatusRequest(self, dest_pub, secret, tag, random_blob, path, path_len, out, cap,
+                                    flood_hash_bytes);
 }
 
 bool openPingResponse(const meshcore::Identity& self, const uint8_t from_pub[meshcore::kPubKeyBytes],

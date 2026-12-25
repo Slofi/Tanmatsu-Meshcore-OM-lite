@@ -1086,7 +1086,7 @@ void drawMap(Screen& s, const MapView& v) {
                 if (r->hops > 0 && !mc::resolveRxPath(*v.store, r->path, r->hops, r->hash_size, &p, v.my_set,
                                                       v.my_lat_e6, v.my_lon_e6))
                     return;
-                const int sender = mc::rxPathSenderNode(*v.store, r->label);
+                const int sender = mc::rxPathSenderNode(*v.store, r->sender_key, r->sender_key_len, r->label);
                 (void)drawPath(s, v, p, sender, drawW, true, true, v.show_names, typeColour(r->type));
             };
             // The HEARD tab's selection draws on its own tab; switching to NODES hides it (the NODES selection

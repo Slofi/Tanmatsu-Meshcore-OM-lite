@@ -1964,6 +1964,10 @@ om::rptr::Settings g_rptr_set_copy;                  // main task only: one copy
 // leaving the view drops it. It is never persisted and never holds a password.
 bool         g_rptr_enter_pending = false;
 int          g_rptr_enter_row = -1;
+// S556 B-I2: the shared repeater Ping sheet opened from the RPTR scan list (`p` on a row with a full key).
+bool         g_rptr_ping_open = false;
+int          g_rptr_ping_scroll = 0;
+om::rptr::PingResult g_rptr_ping_view;   // main task only; filled under the link lock, same as the other copies
 
 // S529 M3/M4: the Super key's emoji picker. One RAM-only state for the whole app; its recent list is
 // deliberately never written to NVS. S529 M4: `g_emoji_target` is the ACTIVE field the picker was opened on
@@ -5851,6 +5855,19 @@ extern "C" void app_main(void) {
         rv.region_name_edit = g_rptr_region_name_edit;
         rv.region_name_text = g_rptr_region_name;
         rv.region_name_cursor = g_rptr_region_name_cursor;
+        // S556 B-I2: the shared Ping sheet from the scan list. One snapshot under the link lock; the
+        // page draws the visible window and scrolls with Up/Down (same rows as Nodes/Map).
+        if (g_rptr_ping_open) {
+            om::rptrlink::pingSnapshot(&g_rptr_ping_view);
+            const int total = om::rptr::pingSheetLineCount(g_rptr_ping_view);
+            const int max_scroll = total > om::ui::kRxSheetMaxRows ? total - om::ui::kRxSheetMaxRows : 0;
+            if (g_rptr_ping_scroll < 0) g_rptr_ping_scroll = 0;
+            if (g_rptr_ping_scroll > max_scroll) g_rptr_ping_scroll = max_scroll;
+            rv.ping            = &g_rptr_ping_view;
+            rv.ping_scroll     = g_rptr_ping_scroll;
+            rv.ping_total      = total;
+            rv.ping_scrollable = max_scroll > 0;
+        }
         if (g_rptr_mode == 1) {
             if (g_rptr_note[0] != '\0')
                 rv.note = g_rptr_note;
@@ -7186,7 +7203,25 @@ extern "C" void app_main(void) {
                                     // on this task waited forever: 's' froze the screen task on 2026-12-02.
                                     om::rptrlink::unlock();
                                 }
-                                if (k == tm::Key::Up || k == tm::Key::Down) {
+                                if (g_rptr_ping_open) {
+                                    // S556 B-I2: the Ping sheet from the scan list is modal over the list: Esc stops
+                                    // waiting and closes it (the log says packets already sent cannot be recalled);
+                                    // Up/Down scroll when the result is longer than 8 rows.
+                                    if (k == tm::Key::Esc) {
+                                        om::rptrlink::pingCancel();
+                                        g_rptr_ping_open   = false;
+                                        g_rptr_ping_scroll = 0;
+                                    } else if (k == tm::Key::Up || k == tm::Key::Down) {
+                                        om::rptrlink::pingSnapshot(&g_rptr_ping_view);
+                                        const int total = om::rptr::pingSheetLineCount(g_rptr_ping_view);
+                                        const int max_scroll =
+                                            total > om::ui::kRxSheetMaxRows ? total - om::ui::kRxSheetMaxRows : 0;
+                                        g_rptr_ping_scroll += (k == tm::Key::Down ? 1 : -1);
+                                        if (g_rptr_ping_scroll < 0) g_rptr_ping_scroll = 0;
+                                        if (g_rptr_ping_scroll > max_scroll) g_rptr_ping_scroll = max_scroll;
+                                    }
+                                    dirty = true;
+                                } else if (k == tm::Key::Up || k == tm::Key::Down) {
                                     if (at >= 0) {
                                         const int want = at + (k == tm::Key::Up ? -1 : 1);
                                         if (want >= 0 && want < n) {
@@ -7292,6 +7327,39 @@ extern "C" void app_main(void) {
                                         g_rptr_note[0] = '\0';
                                     }
                                     // S530 P4: a key that is gone does nothing at all (not even opening login).
+                                    dirty = true;
+                                } else if (is_char && ch == 'p') {
+                                    // S556 B-I2: Ping the focused scan row. Any row with the repeater's full 32-byte
+                                    // key can be pinged without being a contact; a short key says why not.
+                                    char    notice[96] = "";
+                                    uint8_t prefix6[6] = {};
+                                    uint8_t key_len    = 0;
+                                    bool    row_ok     = false;
+                                    {
+                                        om::rptrlink::lock();
+                                        const om::rptr::FoundList& fl = om::rptrlink::found();
+                                        const int at = om::rptr::rptrFocusRow(fl, g_rptr_focus_key_valid,
+                                                                             g_rptr_focus_key);
+                                        if (at >= 0) {
+                                            const om::rptr::Found& f = fl.rows[at];
+                                            memcpy(prefix6, f.prefix, sizeof(prefix6));
+                                            key_len = f.keyLen;
+                                            row_ok  = true;
+                                        }
+                                        om::rptrlink::unlock();
+                                    }
+                                    if (row_ok) {
+                                        if (om::rptr::pingFoundKeyNotice(key_len, notice, sizeof(notice)) == 0) {
+                                            om::ui::noticeSet(notice, 3000);
+                                        } else if (om::rptrlink::pingActive() || om::mc::nodePingActive()) {
+                                            om::ui::noticeSet("Ping already running", 3000);
+                                        } else if (om::rptrlink::pingStartFoundByKey(prefix6)) {
+                                            g_rptr_ping_open   = true;
+                                            g_rptr_ping_scroll = 0;
+                                        } else {
+                                            om::ui::noticeSet("Ping not sent (radio busy)", 3000);
+                                        }
+                                    }
                                     dirty = true;
                                 } else if (k == tm::Key::Esc) {
                                     handled = false;   // the normal OM Lite back path
@@ -8792,7 +8860,8 @@ extern "C" void app_main(void) {
                         if (r == nullptr || r->fp == 0) return;
                         map_menu_fp     = r->fp;
                         map_menu_sender = -1;
-                        const int sn = om::mc::rxPathSenderNode(om::mc::contacts(), r->label);
+                        const int sn = om::mc::rxPathSenderNode(om::mc::contacts(), r->sender_key, r->sender_key_len,
+                                                                 r->label);
                         if (sn >= 0) {
                             const om::mc::Contact& c = om::mc::contacts().c[sn];
                             if (om::map::positionDrawable(c.has_position, c.lat_e6, c.lon_e6))
@@ -8903,7 +8972,8 @@ extern "C" void app_main(void) {
                                 }
                             }
                         }
-                        const int sn = om::mc::rxPathSenderNode(om::mc::contacts(), r->label);
+                        const int sn = om::mc::rxPathSenderNode(om::mc::contacts(), r->sender_key, r->sender_key_len,
+                                                                 r->label);
                         if (sn >= 0) {
                             const om::mc::Contact& c = om::mc::contacts().c[sn];
                             if (om::map::positionDrawable(c.has_position, c.lat_e6, c.lon_e6)) {
@@ -8951,7 +9021,10 @@ extern "C" void app_main(void) {
                         else snprintf(d.heard, sizeof(d.heard), "unknown");
                         map_sheet_count = om::ui::rxDetailSheetLines(d, map_sheet_lines, om::ui::kRxSheetMaxRows);
                         snprintf(map_sheet_title, sizeof(map_sheet_title), "Details");
-                        snprintf(map_sheet_sub, sizeof(map_sheet_sub), "%s \xC2\xB7 %s", d.heard,
+                        // S556 B-5: d.from now holds a full 31-byte name; bound both fields so the
+                        // 48-byte sub fits (12 + 3 + 31 = 46).
+                        snprintf(map_sheet_sub, sizeof(map_sheet_sub), "%.12s \xC2\xB7 %.31s",
+                                 d.heard[0] != '\0' ? d.heard : "unknown",
                                  d.from[0] != '\0' ? d.from : "unknown");
                         map_sheet = 2;
                         map_sheet_scroll = 0;
@@ -10133,6 +10206,14 @@ extern "C" void app_main(void) {
                 }
                 g_rptr_keep_focus_on_entry = false;
                 om::ui::rptrListResetScroll();
+                dirty = true;
+            }
+            // S556 B-I2: leaving the RPTR page closes its Ping sheet and stops waiting (same rule as the
+            // Nodes Ping sheet's Esc: packets already sent cannot be recalled).
+            if (page_now == tm::Page::Rptr && core.router().current() != tm::Page::Rptr && g_rptr_ping_open) {
+                om::rptrlink::pingCancel();
+                g_rptr_ping_open   = false;
+                g_rptr_ping_scroll = 0;
                 dirty = true;
             }
             // S526 review (Claude): pick mode belongs to the Map page. Enter/Esc end it (endMapPick); any OTHER

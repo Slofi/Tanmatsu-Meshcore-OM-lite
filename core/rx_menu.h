@@ -191,7 +191,7 @@ inline void rxCopiesMark(uint8_t copies, char* out, size_t cap) {
 struct RxDetailInfo {
     uint8_t type       = 0;
     char    heard[16]  = "";
-    char    from[24]   = "";
+    char    from[32]   = "";   // S556 B-5: meshcore::kMaxNameChars (31) + NUL
     uint8_t hops       = 0;
     uint8_t hash_size  = 0;
     int8_t  signal_dbm = 0;

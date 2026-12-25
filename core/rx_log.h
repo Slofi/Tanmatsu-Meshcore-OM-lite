@@ -18,13 +18,17 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>   // memcpy in the inline rxLogAnnotateSender
 
 namespace om {
 namespace mc {
 
 constexpr size_t   kRxLogCap    = 200;              // OM's own in-memory limit
 constexpr size_t   kRxRowPath   = 64;               // MeshCore's kMaxPath
-constexpr size_t   kRxLabelBytes = 20;              // the row's own label field
+// S556 B-5: MeshCore's kMaxNameChars is 31 (mc_wire.h:38) and contact names are up to 23 + NUL
+// (mc_store.h kNameBytes = 24). The old 20-byte field cut a legal sender name, and the HEARD
+// sender lookup compares the full name, so the row lost its sender. 32 = 31 + NUL.
+constexpr size_t   kRxLabelBytes = 32;              // the row's own label field
 constexpr uint32_t kRxMaxAgeS   = 24u * 3600u;      // the passive store's 24 h rule
 
 // The row's coarse kind. The panel colours by this, not by the 11 payload types: 11 colours on 200 px is noise.
@@ -48,6 +52,11 @@ struct RxRow {
     uint8_t  copies = 1;            // total copies heard, 1 = the row itself only
     uint8_t  kind = (uint8_t)RxKind::Other;
     char     label[kRxLabelBytes] = {0};
+    // S556 B-I4: the sender's public-key prefix when the frame proved a key (DM peer, advert signer).
+    // 0 = none (a group text carries only its self-declared sender name). The sender lookup uses this
+    // before the label, so a contact rename or a new contact with the old name cannot re-point the row.
+    uint8_t  sender_key[4] = {0};
+    uint8_t  sender_key_len = 0;
 };
 
 using RxMemAlloc = void* (*)(size_t bytes);
@@ -89,6 +98,26 @@ RxRow*       rxLogAt(RxLog& l, size_t i);
 
 // Find a row by fingerprint; true and its logical index when found.
 bool rxLogFind(const RxLog& l, uint32_t fp, size_t* out_index);
+
+// S556 B-I4: annotate a row whose sender key was VERIFIED (DM peer, advert signer). The key prefix
+// (1..4 bytes) is kept beside the display label; false when the row is gone. A group text has no
+// key on the wire and keeps using rxLogAnnotate()'s name only.
+inline bool rxLogAnnotateSender(RxLog& l, uint32_t fp, uint8_t kind, const char* label,
+                                const uint8_t* key, uint8_t key_len) {
+    if (!rxLogAnnotate(l, fp, kind, label)) return false;
+    size_t idx = 0;
+    if (!rxLogFind(l, fp, &idx)) return false;
+    RxRow* r = rxLogAt(l, idx);
+    if (r == nullptr) return false;
+    if (key != nullptr && key_len > 0) {
+        if (key_len > sizeof(r->sender_key)) key_len = (uint8_t)sizeof(r->sender_key);
+        memcpy(r->sender_key, key, key_len);
+        r->sender_key_len = key_len;
+    } else {
+        r->sender_key_len = 0;
+    }
+    return true;
+}
 
 // The filtered view: messages + DMs + adverts by default, every kind when `all`. Newest first. These three are
 // the whole panel's read API — the page never walks the ring's physical slots.

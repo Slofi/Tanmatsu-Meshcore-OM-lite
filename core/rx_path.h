@@ -55,8 +55,11 @@ struct RxPathResult {
 bool resolveRxPath(const ContactStore& s, const uint8_t* path, uint8_t hops, uint8_t hash_size,
                    RxPathResult* out, bool have_me = false, int32_t me_lat_e6 = 0, int32_t me_lon_e6 = 0);
 
-// The sender end, when the store can prove it: exactly ONE complete-key contact with this exact name. Empty
-// names, no match and two matches all answer -1 (the same "never guess" rule as pathHopLabel).
+// The sender end, when the store can prove it. S556 B-I4: a row whose sender key was verified (DM peer,
+// advert signer) resolves by that key prefix ONLY, so a rename or a new contact reusing the old name cannot
+// re-point it. A row without a key (a group text names its sender on the wire) resolves by exact name:
+// exactly ONE complete-key contact with that name; no match and two matches answer -1.
+int rxPathSenderNode(const ContactStore& s, const uint8_t* key_prefix, uint8_t key_len, const char* name);
 int rxPathSenderNode(const ContactStore& s, const char* name);
 
 // The link cost the DP minimises. Exposed for the host test's exact 80 km boundary.

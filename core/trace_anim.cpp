@@ -120,9 +120,9 @@ bool traceBuildRoute(const mc::ContactStore& store, const mc::RxRow& row, TraceR
     out->fp     = row.fp;
     out->direct = row.hops == 0;
 
-    // The sender: the resolver's own "exactly one complete-key contact with this exact name" rule. An advert's
-    // name and a message's sender name both go through it; no match or two matches = no sender point.
-    const int sender = mc::rxPathSenderNode(store, row.label);
+    // S556 B-I4: the sender resolves by the row's verified key prefix when it has one (DM/advert), else by
+    // the exact sender name (a group text); no match or two matches = no sender point.
+    const int sender = mc::rxPathSenderNode(store, row.sender_key, row.sender_key_len, row.label);
     if (sender >= 0 && (size_t)sender < store.count &&
         om::map::positionDrawable(store.c[sender].has_position, store.c[sender].lat_e6, store.c[sender].lon_e6)) {
         appendPoint(out, store.c[sender].lat_e6, store.c[sender].lon_e6);
