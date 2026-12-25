@@ -586,6 +586,89 @@ static void testAnonBudgetAndWording() {
   CHECK(!m2.onAnonRateLimited(10, 0));
 }
 
+// S556: LOGIN_OK's permissions byte may carry any bits above the role. Upstream keeps them (setperm,
+// ClientACL.cpp:139 applyPermissions; login only replaces the role, MyMesh.cpp:122-123) and sends the whole
+// byte (MyMesh.cpp:140). The low two bits are the role (PERM_ACL_ROLE_MASK, ClientACL.h:7; isAdmin() at
+// ClientACL.h:41). Relaxing that byte must not let a zero-neighbour or status answer pose as a login.
+static void testLoginPermissionsAboveRoleAndStepMatching() {
+  using namespace om::rptr;
+  const uint32_t tag = 1750000100u;
+
+  uint8_t login[16] = {};
+  putLe32(login, tag);
+  login[4] = 0;
+  login[5] = 0;
+  login[6] = 1;
+  login[7] = 0xFF;   // role admin (3) plus every upper bit an admin could have set
+  login[8] = 0xAA;
+  login[12] = 2;
+  LoginAnswer la;
+  CHECK(parseLoginReplyStrict(login, sizeof(login), &la));
+  CHECK(la.ok && !la.legacy);
+  CHECK(la.admin);                        // role bits 11 = PERM_ACL_ADMIN
+  CHECK_EQ(la.permissions, 0xFF);         // kept as sent
+  CHECK_EQ(la.permissions & 0x03, 3u);    // the role is the low two bits
+  CHECK_EQ(la.fwLevel, 2);
+
+  // A byte with only upper bits: guest role, even if the is_admin byte says 1. Role comes from the low bits.
+  login[7] = 0xFC;
+  login[6] = 1;
+  CHECK(parseLoginReplyStrict(login, sizeof(login), &la));
+  CHECK(!la.admin);
+  CHECK_EQ(la.permissions, 0xFC);
+
+  // The other checks are still kept: length 13..16, plain[4], plain[5], plain[6]<=1.
+  uint8_t rec[17] = {};
+  putLe32(rec, tag);
+  rec[6] = 1;
+  rec[7] = 0x07;
+  rec[12] = 2;
+  CHECK(parseLoginReplyStrict(rec, 13, &la));
+  CHECK(!parseLoginReplyStrict(rec, 12, &la));
+  CHECK(!parseLoginReplyStrict(rec, 17, &la));
+  rec[6] = 2;
+  CHECK(!parseLoginReplyStrict(rec, 13, &la));
+  rec[6] = 0;
+  rec[4] = 1;
+  CHECK(!parseLoginReplyStrict(rec, 13, &la));
+  rec[4] = 0;
+  rec[5] = 1;
+  CHECK(!parseLoginReplyStrict(rec, 13, &la));
+
+  // Zero-neighbour answer: 16 bytes of tag + zeros is BOTH a valid Neighbours answer and login-shaped.
+  uint8_t nb0[16] = {};
+  putLe32(nb0, tag);
+  Neighbours nb;
+  CHECK(parseNeighboursAnswer(nb0, sizeof(nb0), tag, 4, nullptr, nullptr, &nb));
+  CHECK(nb.valid && nb.total == 0 && nb.results == 0);
+  CHECK(parseLoginReplyStrict(nb0, sizeof(nb0), &la));   // still login-shaped
+  // ...but it parses as the waiting Neighbours answer, so F2's rule keeps it out of the login path.
+  CHECK(!pingReplyIsLoginForStep(true, PingStep::Neighbours, tag, tag, true));
+  CHECK(pingReplyMatchesStep(true, PingStep::Neighbours, false, tag, tag));
+
+  // A real login with upper permission bits is NOT a Neighbours answer (random blob where padding must be 0).
+  uint8_t login16[16] = {};
+  putLe32(login16, tag);
+  login16[6] = 1;
+  login16[7] = 0x07;
+  login16[8] = 0xAA;
+  login16[12] = 2;
+  CHECK(parseLoginReplyStrict(login16, sizeof(login16), &la));
+  CHECK(!parseNeighboursAnswer(login16, sizeof(login16), tag, 4, nullptr, nullptr, &nb));
+  CHECK(pingReplyIsLoginForStep(true, PingStep::Neighbours, tag, tag, false));
+
+  // Status answer: 4 + 56 B stats -> 64 B padded, still never a login (block bound), and the Status step
+  // takes it as its own tag-bearing answer, not as a login.
+  uint8_t status64[64] = {};
+  putLe32(status64, tag);
+  Status st;
+  CHECK(parseStatusAnswer(status64, sizeof(status64), &st));
+  CHECK(!parseLoginReplyStrict(status64, sizeof(status64), &la));
+  CHECK(!pingReplyIsLoginForStep(false, PingStep::Status, tag, tag, true));
+  CHECK(pingReplyMatchesStep(true, PingStep::Status, false, tag, tag));
+  CHECK(!pingReplyMatchesStep(true, PingStep::Status, true, tag, tag));
+}
+
 int main() {
   testSealedLoginReply();
   testTracePartialRejected();
@@ -593,6 +676,7 @@ int main() {
   testClockOffsetAtReplyTime();
   testLoginSerialization();
   testStepMatchingRejectsLoginShape();
+  testLoginPermissionsAboveRoleAndStepMatching();
   testHeardSenderLabelAndKey();
   testFloodPathHashSetting();
   testFoundPingGate();

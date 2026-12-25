@@ -262,15 +262,34 @@ void testPending() {
     // The same ACK twice: the slot is cleared, so the second one matches nothing (MyMesh.cpp:431).
     CHECK(!meshcore::dmPendingAck(t, ack, &id));
 
-    // The oldest is reused when the table is full, so a new send is never lost.
+    // The entry with the smallest deadline is reused when the table is full, so a new send is never lost.
+    // S556 A-I6: dmPendingBegin reports the evicted message id so the caller can give that message up
+    // (NotConfirmed + Error sound + Update record) instead of leaving it Sending forever.
     for (uint32_t i = 0; i < meshcore::kDmPendingSlots; i++) {
-        uint8_t a[4] = {(uint8_t)i, 1, 2, 3};
-        CHECK(meshcore::dmPendingBegin(t, g_a, 100 + i, a, 1000u * (i + 1), false, 0));
+        uint8_t  a[4] = {(uint8_t)i, 1, 2, 3};
+        uint32_t evicted = 0xEE;
+        CHECK(meshcore::dmPendingBegin(t, g_a, 100 + i, a, 1000u * (i + 1), false, 0, &evicted));
+        CHECK(evicted == 0u);   // a free slot evicts nothing
     }
-    uint8_t fresh[4] = {0xAA, 0xBB, 0xCC, 0xDD};
-    CHECK(meshcore::dmPendingBegin(t, g_a, 999, fresh, 5000, false, 0));
+    uint8_t  fresh[4] = {0xAA, 0xBB, 0xCC, 0xDD};
+    uint32_t evicted  = 0;
+    CHECK(meshcore::dmPendingBegin(t, g_a, 999, fresh, 5000, false, 0, &evicted));
+    CHECK(evicted == 100u);   // slot 0 had the earliest deadline (1000 ms)
+    CHECK(meshcore::dmPendingCount(t) == (int)meshcore::kDmPendingSlots);
+
+    // With the next-smallest deadline now the earliest (101 at 2000 ms), the next eviction reports 101.
+    uint8_t more[4] = {0x11, 0x22, 0x33, 0x44};
+    evicted = 0;
+    CHECK(meshcore::dmPendingBegin(t, g_a, 1000, more, 9000, false, 0, &evicted));
+    CHECK(evicted == 101u);
+
+    // The two evicted entries' ACKs no longer match; the new sends' do.
+    uint8_t gone[4] = {0, 1, 2, 3};
+    CHECK(!meshcore::dmPendingAck(t, gone, &id));
     CHECK(meshcore::dmPendingAck(t, fresh, &id));
     CHECK(id == 999);
+    CHECK(meshcore::dmPendingAck(t, more, &id));
+    CHECK(id == 1000);
 }
 
 // S524: deleting a thread must refuse while OUR DM to that peer is still waiting for its ACK or a retry.

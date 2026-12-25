@@ -156,7 +156,9 @@ bool dmOpenPath(const Identity& self, const View& pkt, const uint8_t* peer_pubs,
 }
 
 bool dmPendingBegin(DmPendingTable& t, const uint8_t peer_pub[kPubKeyBytes], uint32_t msg_id,
-                    const uint8_t ack[4], uint32_t timeout_ms, bool direct, uint32_t now_ms) {
+                    const uint8_t ack[4], uint32_t timeout_ms, bool direct, uint32_t now_ms,
+                    uint32_t* evicted_msg_id) {
+    if (evicted_msg_id != nullptr) *evicted_msg_id = 0;
     if (peer_pub == nullptr || ack == nullptr) return false;
 
     int at = -1;
@@ -172,6 +174,9 @@ bool dmPendingBegin(DmPendingTable& t, const uint8_t peer_pub[kPubKeyBytes], uin
         for (size_t i = 1; i < kDmPendingSlots; i++) {
             if (t.slot[i].deadline_ms < t.slot[at].deadline_ms) at = (int)i;
         }
+        // S556 A-I6: the evicted message loses its only timeout entry; report it so the caller gives it up
+        // honestly instead of leaving it Sending forever.
+        if (evicted_msg_id != nullptr) *evicted_msg_id = t.slot[at].msg_id;
     }
 
     DmPending& e = t.slot[at];

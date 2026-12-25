@@ -1158,8 +1158,6 @@ void adjustTxPower(int delta) {
     if (!om::radiosettings::setTxPower(v)) om::ui::noticeSet("TX power not saved", 3000);
 }
 
-void generalStepTxPower(tm::Core&, const tm::SettingRow&) { adjustTxPower(1); }
-
 // The General rows that change something. The frame only REPORTS the row; these handlers are what
 // actually touch the store, so a wrong row id can never silently write the wrong value.
 void generalAdvertNow(tm::Core&, const tm::SettingRow&) {

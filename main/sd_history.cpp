@@ -11,6 +11,7 @@
 #include "esp_log.h"
 
 #include "mc_history.h"
+#include "time_source.h"      // S556 A-I3: the wall time on the NotConfirmed Update written back at restore
 #include "chrome.h"           // S552 K6: the task-safe one-shot notice
 #include "sd_history_notice.h" // S552 K6: the transition rule and its exact words
 
@@ -280,7 +281,9 @@ bool appendDm(const uint8_t pub[32], const mc::DmMessage& m, uint32_t log_id) {
 }
 
 size_t loadDm(const uint8_t pub[32], const char* peer_name, mc::DmMessage* out, size_t max_out,
-              uint32_t* out_max_log_id) {
+              uint32_t* out_max_log_id, uint32_t* out_downgraded_ids, size_t max_downgraded_ids,
+              size_t* out_downgraded_count) {
+    if (out_downgraded_count != nullptr) *out_downgraded_count = 0;
     if (!g_ready || pub == nullptr || out == nullptr || max_out == 0) return 0;
     char path[96];
     pathForDm(path, sizeof(path), pub);
@@ -293,8 +296,9 @@ size_t loadDm(const uint8_t pub[32], const char* peer_name, mc::DmMessage* out, 
         free(buf);
         return 0;
     }
-    const size_t n =
-        mc::historyLoadDm(buf + start, (size_t)size - (size_t)start, pub, peer_name, out, max_out, out_max_log_id);
+    const size_t n = mc::historyLoadDm(buf + start, (size_t)size - (size_t)start, pub, peer_name, out, max_out,
+                                       out_max_log_id, out_downgraded_ids, max_downgraded_ids,
+                                       out_downgraded_count);
     free(buf);
     ESP_LOGI(TAG, "history: %u DM(s) from %s", (unsigned)n, path);
     return n;
@@ -391,10 +395,17 @@ size_t restoreDmThreads(mc::DmRing& ring, mc::ContactStore& contacts) {
         char label[24];
         snprintf(label, sizeof(label), "%.*s", 8, name + 3);
 
-        // The label is the thread's own fallback name; dmRestoreThread() replaces it with the first incoming
-        // record's name when there is one, and computes the file's next id itself.
-        const size_t n = loadDm(pub, label, loaded, mc::kMaxDms, nullptr);
+        // S556 A-I3: historyLoadDm turns an outgoing Sending record into NotConfirmed (no live pending entry
+        // after a reboot); collect its log id(s) so the state is written back the same way a live give-up is.
+        uint32_t     downgraded[mc::kMaxDms];
+        size_t       downgraded_n = 0;
+        const size_t n = loadDm(pub, label, loaded, mc::kMaxDms, nullptr, downgraded, mc::kMaxDms, &downgraded_n);
         if (n == 0) continue;
+        for (size_t i = 0; i < downgraded_n; ++i) {
+            // Silent restore: no sound here (unlike a live dmTick give-up). Best effort, like other state writes.
+            (void)appendDmState(pub, downgraded[i], om::ui::DmState::NotConfirmed,
+                                (uint32_t)om::time_source::epochNow());
+        }
         // The Meta record names the last READ log id. It is read before the messages are pushed: core/mc_history
         // maps that log id onto the seq dmPush gives the records.
         const mc::SeenPoint sp = loadDmSeen(pub);

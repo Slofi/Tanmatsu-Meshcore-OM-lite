@@ -150,9 +150,16 @@ bool parseLoginReplyStrict(const uint8_t* plain, size_t len, LoginAnswer* out) {
   if (len < 13) return false;
   if (plain[4] != 0 || plain[5] != 0) return false;
   if (plain[6] > 1) return false;
-  if ((plain[7] & 0xFC) != 0) return false;   // low two bits are the ACL role (ClientACL.h:7-11)
+  // S556: the low two bits are the ACL role (PERM_ACL_ROLE_MASK, ClientACL.h:7; isAdmin() tests them at
+  // ClientACL.h:41). Upstream keeps any upper permission bits an admin gave with setperm
+  // (ClientACL.cpp:139 applyPermissions) and only replaces the role on login
+  // (MyMesh.cpp:122-123: permissions &= ~0x03; permissions |= perms), and the reply carries that whole
+  // byte (MyMesh.cpp:140). So accept any byte here; role = plain[7] & 0x03, and keep the byte as sent.
+  constexpr uint8_t kPermAclRoleMask = 0x03;
+  constexpr uint8_t kPermAclAdmin    = 0x03;   // PERM_ACL_ADMIN (ClientACL.h:11)
+  const uint8_t     role             = (uint8_t)(plain[7] & kPermAclRoleMask);
   a.ok          = true;
-  a.admin       = plain[6] != 0;
+  a.admin       = role == kPermAclAdmin;
   a.permissions = plain[7];
   a.fwLevel     = plain[12];
   a.clock       = clock;

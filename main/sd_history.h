@@ -50,8 +50,11 @@ mc::SeenPoint loadSeen(uint8_t channel, uint8_t hash, const char* name);
 // a record does not carry the peer's key (the L2 works the same way), so the 32-byte key is supplied by the caller
 // and the first four bytes of it are what names the file.
 bool appendDm(const uint8_t pub[32], const mc::DmMessage& m, uint32_t log_id);
+// S556 A-I3: `out_downgraded_ids`/`max_downgraded_ids`/`out_downgraded_count` pass through to
+// historyLoadDm for the Sending -> NotConfirmed restore rule (the caller writes those Updates back).
 size_t loadDm(const uint8_t pub[32], const char* peer_name, mc::DmMessage* out, size_t max_out,
-              uint32_t* out_max_log_id = nullptr);
+              uint32_t* out_max_log_id = nullptr, uint32_t* out_downgraded_ids = nullptr,
+              size_t max_downgraded_ids = 0, size_t* out_downgraded_count = nullptr);
 bool appendDmSeen(const uint8_t pub[32], uint32_t seen_log_id, uint16_t unread);
 
 // S513/EST-439: append the delivered mark to a DM's log as the L2's Update record (history_log.h Type::Update),

@@ -359,6 +359,8 @@ bool markOwnFrame(const uint8_t* frame, size_t len);
 // path must not transmit, because a send inside receive handling is how the S501 two-writers race started.
 // S513/EST-441: every frame that passes here is registered as ours BEFORE it can reach the radio — this is the
 // path a DM, a retry, an ACK and a path return all take, and the echo of any of them must be recognised.
+// S556 A-I1: TxQueue keeps a reserved slot for Frame and pops Frames ahead of Texts, so a reply is never
+// refused while four user texts are waiting (texts keep their typed order).
 bool queueFrame(const uint8_t* frame, size_t len) {
     if (g_tx_lock == nullptr || frame == nullptr || len == 0) return false;
     markOwnFrame(frame, len);
@@ -441,6 +443,29 @@ void markDmDelivered(uint32_t seq) {
         }
     }
     ESP_LOGI(TAG, "DM: message %u DELIVERED (log id %u)", (unsigned)seq, (unsigned)m->log_id);
+}
+
+// S556 A-I3/A-I6: the ONE give-up path for an outgoing DM that can no longer be confirmed (dmTick's last
+// attempt timed out, or its pending slot was evicted by a full 8-slot table). It becomes NotConfirmed, the
+// Update record is appended the same way Delivered is, and a live give-up plays the Error sound once (the
+// silent history restore never calls this with sound=true). Returns true only when a message in the ring
+// actually changed.
+bool markDmNotConfirmed(uint32_t msg_id, bool sound) {
+    bool changed = false;
+    {
+        StoreLock l;
+        DmMessage* m = findDmBySeq(msg_id);
+        if (m != nullptr) {
+            m->delivery = om::ui::DmState::NotConfirmed;
+            changed      = true;
+            if (m->log_id != 0) {
+                (void)sdhistory::appendDmState(m->peer_pub, m->log_id, m->delivery,
+                                               (uint32_t)om::time_source::epochNow());
+            }
+        }
+    }
+    if (changed && sound) om::audioout::playEvent(tm::soundcfg::Event::Error);
+    return changed;
 }
 
 // Radio task: a 4-byte ACK crc from the air. The table decides WHICH message it proves (four bytes only, as
@@ -2803,8 +2828,10 @@ bool queueDm(const uint8_t pub[32], const char* text) {
     }
 
     // The caller gets false only when nothing was stored and nothing was queued, so its text is still its own.
+    // S556 A-I1: a DM is a Frame, so it uses the reserved Frame slot; frameFull() is the honest pre-check
+    // (four queued texts still leave room for it).
     xSemaphoreTake(g_tx_lock, portMAX_DELAY);
-    const bool queue_full = g_txq.full();
+    const bool queue_full = g_txq.frameFull();
     xSemaphoreGive(g_tx_lock);
     if (queue_full) {
         ESP_LOGW(TAG, "DM: the send queue is full; \"%s\" was NOT queued", text);
@@ -2878,12 +2905,20 @@ bool queueDm(const uint8_t pub[32], const char* text) {
     }
 
     const uint32_t airtime = meshcore::dmAirtimeMillis(c.frame_len, om::radiosettings::plan());
+    uint32_t       evicted = 0;
     xSemaphoreTake(g_dm_lock, portMAX_DELAY);
     meshcore::dmPendingBegin(g_dm_pending, pub, seq, c.expected_ack,
                              c.flood ? meshcore::dmFloodTimeoutMillis(airtime)
                                      : meshcore::dmDirectTimeoutMillis(airtime, path_len),
-                             !c.flood, monotonicMs());
+                             !c.flood, monotonicMs(), &evicted);
     xSemaphoreGive(g_dm_lock);
+    // S556 A-I6: the 8-slot table was full, so the entry with the smallest deadline lost its timeout. Give
+    // that message the same give-up path as dmTick instead of leaving it "sending..." forever.
+    if (evicted != 0) {
+        const bool changed = markDmNotConfirmed(evicted, true);
+        ESP_LOGI(TAG, "DM: pending table full; message %u evicted (%s)", (unsigned)evicted,
+                 changed ? "marked no confirmation" : "already left the ring");
+    }
 
     // The pending entry exists BEFORE the frame can leave, so an ACK that arrives quickly still finds it.
     if (!queueFrame(c.frame, c.frame_len)) {
@@ -3025,11 +3060,29 @@ void quiesce() {
         g_dm_pending = meshcore::DmPendingTable{};
         xSemaphoreGive(g_dm_lock);
     }
+    // S556 A-I3: the pending table is wiped with the queue, so an outgoing DM left as Sending can never get
+    // its ACK or retry. Give it the same NotConfirmed state and Update record as a live give-up (and the
+    // Error sound when something really changed); incoming lines and Delivered/NotConfirmed/Failed stay put.
+    int became_unconfirmed = 0;
     {
         StoreLock l;
+        for (size_t i = 0; i < g_dms.count; ++i) {
+            DmMessage* m = dmAt(g_dms, i);
+            if (m == nullptr || !om::mc::dmNeedsNotConfirmed(m->outgoing, m->delivery)) continue;
+            m->delivery = om::ui::DmState::NotConfirmed;
+            ++became_unconfirmed;
+            if (m->log_id != 0) {
+                (void)sdhistory::appendDmState(m->peer_pub, m->log_id, m->delivery,
+                                               (uint32_t)om::time_source::epochNow());
+            }
+        }
         ops::pingCancel(g_ping);
         g_trace_pending = false;
         g_trace_job     = ops::TraceJob{};
+    }
+    if (became_unconfirmed > 0) {
+        om::audioout::playEvent(tm::soundcfg::Event::Error);
+        ESP_LOGI(TAG, "quiesce: %d outgoing DM(s) marked no confirmation", became_unconfirmed);
     }
     if (unsent > 0 || unconfirmed > 0) {
         char detail[64];
@@ -3070,26 +3123,14 @@ bool dmTick() {
     if (due.action == meshcore::DmTimeoutAction::None) return false;
 
     if (due.action == meshcore::DmTimeoutAction::GiveUp) {
-        bool changed = false;
-        bool unconfirmed = false;
-        {
-            StoreLock l;
-            DmMessage* m = findDmBySeq(due.msg_id);
-            if (m != nullptr) {
-                m->delivery = om::ui::DmState::NotConfirmed;
-                changed      = true;
-                unconfirmed  = true;
-                if (m->log_id != 0) {
-                    (void)sdhistory::appendDmState(m->peer_pub, m->log_id, m->delivery,
-                                                   (uint32_t)om::time_source::epochNow());
-                }
-                ESP_LOGI(TAG, "DM: message %u has NO CONFIRMATION after %u attempts", (unsigned)due.msg_id,
-                         (unsigned)meshcore::kDmMaxAttempts);
-            }
+        // S514/EST-450: a DM with no confirmation is the ticket's second error case. A stale timeout whose
+        // message has already left the ring changes nothing, so it is silent too. S556 A-I3/A-I6 share this
+        // exact path with quiesce() and pending-table eviction through markDmNotConfirmed().
+        const bool changed = markDmNotConfirmed(due.msg_id, true);
+        if (changed) {
+            ESP_LOGI(TAG, "DM: message %u has NO CONFIRMATION after %u attempts", (unsigned)due.msg_id,
+                     (unsigned)meshcore::kDmMaxAttempts);
         }
-        // S514/EST-450: a DM with no confirmation is the ticket's second error case. A stale timeout
-        // whose message has already left the ring changes nothing, so it is silent too.
-        if (unconfirmed) om::audioout::playEvent(tm::soundcfg::Event::Error);
         return changed;
     }
 

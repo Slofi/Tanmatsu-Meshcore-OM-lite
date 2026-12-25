@@ -23,7 +23,7 @@ void copyText(char* dst, size_t cap, const char* src) {
 bool TxQueue::pushText(uint8_t channel, const char* sender, const char* text) {
     if (text == nullptr || text[0] == '\0') return false;   // nothing to send is not a request
     if (full()) return false;                              // the caller keeps its text and says so
-    TxRequest& r = q_[(head_ + len_) % kTxQueueSlots];
+    TxRequest& r = q_[(head_ + len_) % kTxQueueCapacity];
     r            = TxRequest{};   // no stale text from an earlier request survives in the slot
     r.kind       = TxKind::Text;
     r.channel    = channel;
@@ -35,7 +35,7 @@ bool TxQueue::pushText(uint8_t channel, const char* sender, const char* text) {
 
 bool TxQueue::pushAdvert(const char* sender, bool zero_hop, bool manual, bool share_position) {
     if (full()) return false;   // never: an advert does not displace anything, least of all a message
-    TxRequest& r = q_[(head_ + len_) % kTxQueueSlots];
+    TxRequest& r = q_[(head_ + len_) % kTxQueueCapacity];
     r            = TxRequest{};
     r.kind       = TxKind::Advert;
     r.advert_zero_hop       = zero_hop;
@@ -49,8 +49,9 @@ bool TxQueue::pushAdvert(const char* sender, bool zero_hop, bool manual, bool sh
 bool TxQueue::pushFrame(TxKind kind, const uint8_t* frame, size_t len) {
     if (kind != TxKind::Frame) return false;   // this entry point is only for built frames
     if (frame == nullptr || len == 0 || len > kTxFrameBytes) return false;
-    if (full()) return false;                  // the caller keeps the reply and logs the refusal
-    TxRequest& r = q_[(head_ + len_) % kTxQueueSlots];
+    // S556 A-I1: a Frame uses the reserved slot, so four queued Texts never refuse an ACK / PATH return.
+    if (frameFull()) return false;             // only a ring full of Frames refuses another one
+    TxRequest& r = q_[(head_ + len_) % kTxQueueCapacity];
     r            = TxRequest{};                // no stale frame bytes survive in the slot
     r.kind       = TxKind::Frame;
     memcpy(r.frame, frame, len);
@@ -61,15 +62,26 @@ bool TxQueue::pushFrame(TxKind kind, const uint8_t* frame, size_t len) {
 
 bool TxQueue::pop(TxRequest* out) {
     if (len_ == 0 || out == nullptr) return false;
-    *out = q_[head_];   // copied out by value: the slot is free for the next push
-    head_ = (head_ + 1) % kTxQueueSlots;
+    // S556 A-I1: the first Frame in the ring goes ahead of queued Texts (and Adverts); frames stay FIFO
+    // among themselves. With no Frame this is the old FIFO pop at head_.
+    size_t pick = 0;
+    for (size_t i = 0; i < len_; ++i) {
+        if (q_[(head_ + i) % kTxQueueCapacity].kind == TxKind::Frame) {
+            pick = i;
+            break;
+        }
+    }
+    *out = q_[(head_ + pick) % kTxQueueCapacity];   // copied out by value: the slot is free for the next push
+    for (size_t i = pick; i + 1 < len_; ++i) {
+        q_[(head_ + i) % kTxQueueCapacity] = q_[(head_ + i + 1) % kTxQueueCapacity];
+    }
     --len_;
     return true;
 }
 
 bool TxQueue::hasText() const {
     for (size_t i = 0; i < len_; i++) {
-        if (q_[(head_ + i) % kTxQueueSlots].kind == TxKind::Text) return true;
+        if (q_[(head_ + i) % kTxQueueCapacity].kind == TxKind::Text) return true;
     }
     return false;
 }
@@ -78,9 +90,22 @@ bool TxQueue::hasText() const {
 size_t TxQueue::textCount() const {
     size_t n = 0;
     for (size_t i = 0; i < len_; i++) {
-        if (q_[(head_ + i) % kTxQueueSlots].kind == TxKind::Text) ++n;
+        if (q_[(head_ + i) % kTxQueueCapacity].kind == TxKind::Text) ++n;
     }
     return n;
+}
+
+// S556 A-I1: the four message slots are for Texts and Adverts; Frames use the separate reserved slot.
+size_t TxQueue::ordinaryCount() const {
+    size_t n = 0;
+    for (size_t i = 0; i < len_; i++) {
+        if (q_[(head_ + i) % kTxQueueCapacity].kind != TxKind::Frame) ++n;
+    }
+    return n;
+}
+
+bool TxQueue::full() const {
+    return len_ == kTxQueueCapacity || ordinaryCount() >= kTxQueueSlots;
 }
 
 }  // namespace mc

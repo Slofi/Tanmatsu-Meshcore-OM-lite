@@ -127,9 +127,12 @@ int historyEncodeDmState(uint32_t log_id, om::ui::DmState state, uint32_t ack_wa
 }
 
 size_t historyLoadDm(const uint8_t* data, size_t len, const uint8_t peer_pub[32], const char* peer_name,
-                     DmMessage* out, size_t max_out, uint32_t* out_max_log_id) {
-    if (out == nullptr || max_out == 0 || peer_pub == nullptr) return 0;
+                     DmMessage* out, size_t max_out, uint32_t* out_max_log_id,
+                     uint32_t* out_downgraded_ids, size_t max_downgraded_ids,
+                     size_t* out_downgraded_count) {
     if (out_max_log_id != nullptr) *out_max_log_id = 0;
+    if (out_downgraded_count != nullptr) *out_downgraded_count = 0;
+    if (out == nullptr || max_out == 0 || peer_pub == nullptr) return 0;
     if (data == nullptr) return 0;
     size_t   kept       = 0;
     size_t   pos        = 0;
@@ -193,6 +196,19 @@ size_t historyLoadDm(const uint8_t* data, size_t len, const uint8_t peer_pub[32]
             out[max_out - 1] = m;
         }
     }
+    // S556 A-I3: a restored outgoing DM has no live pending entry (the pending table is RAM-only), so a
+    // Sending record can never get its ACK or retry. Show it as NotConfirmed, the same state a dmTick give-up
+    // writes, and report its log id so the caller writes the Update back with appendDmState. Restore is silent;
+    // incoming lines and Delivered / NotConfirmed / Failed are never touched.
+    size_t downgraded_ids = 0;
+    for (size_t i = 0; i < kept; ++i) {
+        if (!dmNeedsNotConfirmed(out[i].outgoing, out[i].delivery)) continue;
+        out[i].delivery = om::ui::DmState::NotConfirmed;
+        if (out_downgraded_ids != nullptr && out[i].log_id != 0 && downgraded_ids < max_downgraded_ids) {
+            out_downgraded_ids[downgraded_ids++] = out[i].log_id;
+        }
+    }
+    if (out_downgraded_count != nullptr) *out_downgraded_count = downgraded_ids;
     if (out_max_log_id != nullptr) *out_max_log_id = max_log_id;
     return kept;
 }
